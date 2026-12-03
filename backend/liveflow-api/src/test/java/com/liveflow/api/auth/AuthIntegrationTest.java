@@ -25,11 +25,9 @@ import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -43,7 +41,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
-import javax.crypto.spec.SecretKeySpec;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -62,11 +59,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.security.crypto.argon2.Argon2PasswordEncoder;
-import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
-import org.springframework.security.oauth2.jwt.JwsHeader;
-import org.springframework.security.oauth2.jwt.JwtClaimsSet;
-import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
-import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -74,6 +66,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -87,15 +80,15 @@ import static org.mockito.Mockito.doThrow;
 class AuthIntegrationTest {
 
     private static final String LOGIN_SOURCE = "liveflow:auth:{login}:source:127.0.0.1";
+    private static final String ANONYMOUS_SOURCE = "liveflow:auth:csrf-pre:source:127.0.0.1";
     private static final String REGISTRATION_SOURCE = "liveflow:auth:registration:source:127.0.0.1";
     private static final String REGISTRATION_PASSWORD = "Abcdefg1!_";
     private static final String PROFILE_PATH = "/api/v1/users/me/profile";
     private static final String ROOM_CREATE_PATH = "/api/v1/rooms";
     private static final String ROOM_READ_PATH = "/api/v1/users/me/room";
-    private static final byte[] KEY = new SecureRandom().generateSeed(32);
-    private static final byte[] CSRF_KEY = new SecureRandom().generateSeed(32);
     private static final String PRE_SESSION = "__Host-lf_pre";
     private static final String PRE_CSRF = "__Host-lf_csrf_pre";
+    private static final String SESSION_COOKIE = "__Host-lf_session";
     private static final String SESSION_CSRF = "__Host-lf_csrf";
     private static final String PUBLIC_ORIGIN = "https://liveflow.example";
     private static final HttpClient HTTP = HttpClient.newHttpClient();
@@ -105,9 +98,8 @@ class AuthIntegrationTest {
 
     @DynamicPropertySource
     static void settings(DynamicPropertyRegistry registry) {
-        registry.add("liveflow.auth.signing-key", () -> Base64.getEncoder().encodeToString(KEY));
-        registry.add("liveflow.auth.csrf.signing-key", () -> Base64.getEncoder().encodeToString(CSRF_KEY));
         registry.add("liveflow.auth.csrf.allowed-origins", () -> PUBLIC_ORIGIN);
+        registry.add("liveflow.resilience.rate-limit.anonymous-session.max-creates", () -> 30);
         registry.add("spring.data.redis.database", () -> 15);
         registry.add("liveflow.resilience.rate-limit.registration.max-attempts", () -> 10);
         registry.add("liveflow.resilience.rate-limit.registration.window-seconds", () -> 600);
@@ -154,23 +146,23 @@ class AuthIntegrationTest {
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
                 + " VALUES (?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))", username, hash);
         userId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, username);
-        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE));
+        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE, ANONYMOUS_SOURCE));
     }
 
     @AfterEach
     void removeAccount() {
-        redis.delete("liveflow:auth:session:{" + userId + "}");
+        redis.delete("liveflow:auth:session:v3:{" + userId + "}");
         jdbc.update("DELETE FROM room_messages WHERE sender_user_id = ?", userId);
         jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", userId);
         jdbc.update("DELETE FROM users WHERE id = ?", userId);
         for (String name : registeredNames) {
             for (Long id : jdbc.queryForList("SELECT id FROM users WHERE username = ?", Long.class, name)) {
-                redis.delete("liveflow:auth:session:{" + id + "}");
+                redis.delete("liveflow:auth:session:v3:{" + id + "}");
                 jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", id);
                 jdbc.update("DELETE FROM users WHERE id = ?", id);
             }
         }
-        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE));
+        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE, ANONYMOUS_SOURCE));
     }
 
     @Test
@@ -192,10 +184,16 @@ class AuthIntegrationTest {
         assertThat(second.get("userId")).isNotEqualTo(first.get("userId"));
         failure(upper.send("POST", "login", credentials(lower, REGISTRATION_PASSWORD), null, true),
                 401, "AUTH_INVALID_CREDENTIALS");
-        String firstAccess = access(upper.login(mixed, REGISTRATION_PASSWORD));
-        String secondAccess = access(lowerBrowser.login(lower, longestPassword));
-        assertThat(json.readTree(upper.send("GET", "me", null, firstAccess, false).body())).isEqualTo(first);
-        assertThat(json.readTree(lowerBrowser.send("GET", "me", null, secondAccess, false).body())).isEqualTo(second);
+        String firstSessionId = sessionId(upper.login(mixed, REGISTRATION_PASSWORD));
+        String secondSessionId = sessionId(lowerBrowser.login(lower, longestPassword));
+        JsonNode upperSession = json.readTree(upper.send("GET", "me", null, firstSessionId, false).body());
+        JsonNode lowerSession = json.readTree(lowerBrowser.send("GET", "me", null, secondSessionId, false).body());
+        for (String field : List.of("userId", "username")) {
+            assertThat(upperSession.get(field)).isEqualTo(first.get(field));
+            assertThat(lowerSession.get(field)).isEqualTo(second.get(field));
+        }
+        assertThat(sessionId(upperSession)).isEqualTo(firstSessionId);
+        assertThat(sessionId(lowerSession)).isEqualTo(secondSessionId);
     }
 
     @Test
@@ -259,7 +257,7 @@ class AuthIntegrationTest {
         var denied = browser.send("POST", "register", body, null, true);
         failure(denied, 429, "AUTH_RATE_LIMITED");
         assertThat(Long.parseLong(denied.headers().firstValue("Retry-After").orElseThrow())).isBetween(1L, 600L);
-        assertThat(access(browser.login())).isNotEmpty();
+        assertThat(sessionId(browser.login())).isNotEmpty();
     }
 
     @Test
@@ -283,7 +281,7 @@ class AuthIntegrationTest {
     private JsonNode registered(HttpResponse<String> response) {
         assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store");
-        assertThat(response.headers().allValues("Set-Cookie")).noneMatch(cookie -> cookie.startsWith("lf_refresh="));
+        assertThat(response.headers().allValues("Set-Cookie")).noneMatch(cookie -> cookie.startsWith(SESSION_COOKIE + "="));
         return json.readTree(response.body());
     }
 
@@ -294,14 +292,15 @@ class AuthIntegrationTest {
         failure(browser.send("POST", "login", credentials(password), null, false), 403, "AUTH_CSRF_INVALID");
         failure(browser.send("GET", "csrf", null, null, false), 400, "INVALID_REQUEST");
         var bootstrap = browser.send("GET", "csrf?scope=pre-auth", null, null, false);
-        assertThat(bootstrap.statusCode()).isEqualTo(204);
+        assertThat(bootstrap.statusCode()).isEqualTo(200);
+        assertThat(browser.preCsrf).matches("[A-Za-z0-9_-]{43}");
         assertThat(bootstrap.headers().firstValue("Cache-Control")).contains("no-store");
         assertThat(bootstrap.headers().allValues("Set-Cookie")).anySatisfy(cookie ->
                 assertThat(cookie).startsWith(PRE_SESSION + "=").contains("Secure", "HttpOnly", "SameSite=Lax", "Path=/")
                         .doesNotContain("Domain="));
-        assertThat(bootstrap.headers().allValues("Set-Cookie")).anySatisfy(cookie ->
-                assertThat(cookie).startsWith(PRE_CSRF + "=").contains("Secure", "SameSite=Lax", "Path=/")
-                        .doesNotContain("HttpOnly", "Domain="));
+        assertThat(bootstrap.headers().allValues("Set-Cookie")).hasSize(1);
+        String oldAnonymousCookie = browser.cookies.get(PRE_SESSION);
+        String oldAnonymousToken = browser.preCsrf;
         failure(browser.send("POST", "login", "{}", null, true), 400, "INVALID_REQUEST");
         failure(browser.send("POST", "login", credentials("wrong"), null, true), 401, "AUTH_INVALID_CREDENTIALS");
 
@@ -309,33 +308,37 @@ class AuthIntegrationTest {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.headers().firstValue("Cache-Control")).contains("no-store");
         assertThat(response.headers().allValues("Set-Cookie")).anySatisfy(cookie ->
-                assertThat(cookie).startsWith("lf_refresh=").contains("HttpOnly", "SameSite=Lax", "Path=/api/v1/auth"));
+                assertThat(cookie).startsWith(SESSION_COOKIE + "=").contains("Secure", "HttpOnly", "SameSite=Lax", "Path=/")
+                        .doesNotContain("Domain="));
         JsonNode token = json.readTree(response.body());
-        assertThat(token.get("expiresIn").asInt()).isEqualTo(900);
-        var me = browser.send("GET", "me", null, access(token), false);
+        assertThat(token.properties()).extracting(Map.Entry::getKey)
+                .containsExactlyInAnyOrder("userId", "username", "sessionId", "sessionExpiresAt");
+        var me = browser.send("GET", "me", null, null, false);
         assertThat(me.statusCode()).isEqualTo(200);
         assertThat(json.readTree(me.body()).get("userId").asString()).isEqualTo(Long.toString(userId));
 
         String session = token.get("sessionId").asString();
-        assertThat(browser.cookies).containsKey(SESSION_CSRF).doesNotContainKeys(PRE_SESSION, PRE_CSRF);
-        assertThat(response.headers().allValues("Set-Cookie")).anySatisfy(cookie ->
-                assertThat(cookie).startsWith(SESSION_CSRF + "=").contains("Secure", "SameSite=Lax", "Path=/")
-                        .doesNotContain("HttpOnly", "Domain="));
-        String originalCsrf = browser.cookies.get(SESSION_CSRF);
-        failure(browser.send("GET", "me", null, expiredToken(session), false), 401, "AUTH_ACCESS_EXPIRED");
-        failure(browser.send("GET", "me", null, "invalid", false), 401, "AUTH_ACCESS_INVALID");
+        assertThat(browser.cookies).doesNotContainKeys(PRE_SESSION, PRE_CSRF, SESSION_CSRF);
+        browser.sessionCsrf(session);
+        var used = new Browser();
+        used.cookies.put(PRE_SESSION, oldAnonymousCookie);
+        used.preCsrf = oldAnonymousToken;
+        failure(used.send("POST", "login", credentials(password), null, true), 403, "AUTH_CSRF_INVALID");
+        assertThat(json.readTree(me.body())).isEqualTo(token);
+        assertThat(me.headers().firstValue("Cache-Control")).contains("no-store");
+        var oldClient = new Browser();
+        oldClient.cookies.put("lf_refresh", "legacy-refresh");
+        failure(oldClient.sendPath("GET", "/api/v1/auth/me", null, null, false,
+                Map.of("Authorization", "Bearer legacy-token")), 401, "AUTH_REQUIRED");
+        failure(browser.sendPath("GET", PROFILE_PATH, null, null, false), 400, "INVALID_REQUEST");
+        failure(browser.sendPath("GET", PROFILE_PATH, null, "invalid", false), 400, "INVALID_REQUEST");
 
-        var refresh = browser.send("POST", "refresh", null, null, true);
-        assertThat(refresh.statusCode()).isEqualTo(200);
-        JsonNode renewed = json.readTree(refresh.body());
-        assertThat(renewed.get("sessionId")).isEqualTo(token.get("sessionId"));
-        assertThat(renewed.get("sessionExpiresAt")).isEqualTo(token.get("sessionExpiresAt"));
-        assertThat(browser.cookies.get(SESSION_CSRF)).isEqualTo(originalCsrf);
-
-        var logout = browser.send("POST", "logout", logoutBody(session), null, true);
+        String originalCookie = browser.cookies.get(SESSION_COOKIE);
+        var logout = browser.send("POST", "logout", logoutBody(session), session, true);
         assertThat(logout.statusCode()).isEqualTo(204);
-        assertThat(browser.cookies).doesNotContainKeys("lf_refresh", SESSION_CSRF);
-        failure(browser.send("GET", "me", null, access(renewed), false), 401, "AUTH_SESSION_INACTIVE");
+        assertThat(logout.headers().allValues("Set-Cookie")).isEmpty();
+        assertThat(browser.cookies.get(SESSION_COOKIE)).isEqualTo(originalCookie);
+        failure(browser.send("GET", "me", null, null, false), 401, "AUTH_SESSION_INACTIVE");
     }
 
     @Test
@@ -349,121 +352,196 @@ class AuthIntegrationTest {
         failure(rejectedOrigin, 403, "AUTH_CSRF_INVALID");
         assertThat(rejectedOrigin.headers().allValues("Set-Cookie")).isEmpty();
         browser.csrf();
-        String anonymous = browser.cookies.get(PRE_CSRF);
+        String anonymous = browser.preCsrf;
         browser.csrf();
-        assertThat(browser.cookies.get(PRE_CSRF)).isEqualTo(anonymous);
+        assertThat(browser.preCsrf).isEqualTo(anonymous);
         JsonNode old = browser.login();
-        String oldCsrf = browser.cookies.get(SESSION_CSRF);
+        String oldCsrf = browser.sessionToken;
         var oldDevice = new Browser();
         oldDevice.cookies.putAll(browser.cookies);
         JsonNode current = browser.login();
-        String bearer = access(current);
-        String sessionCsrf = browser.cookies.get(SESSION_CSRF);
+        String targetSessionId = sessionId(current);
+        String sessionCsrf = browser.sessionToken;
         String body = profileBody("会话边界", "blue", "");
 
         for (String invalid : List.of(anonymous, oldCsrf, "invalid")) {
-            browser.cookies.put(SESSION_CSRF, invalid);
-            failure(browser.sendPath("PUT", PROFILE_PATH, body, bearer, true), 403, "AUTH_CSRF_INVALID");
+            browser.sessionToken = invalid;
+            failure(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, true), 403, "AUTH_CSRF_INVALID");
         }
+        browser.sessionToken = sessionCsrf;
+        failure(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, false,
+                Map.of("X-CSRF-TOKEN", "mismatch")), 403, "AUTH_CSRF_INVALID");
         browser.cookies.put(SESSION_CSRF, sessionCsrf);
-        failure(browser.sendPath("PUT", PROFILE_PATH, body, bearer, false,
-                Map.of("X-XSRF-TOKEN", "mismatch")), 403, "AUTH_CSRF_INVALID");
-        failure(browser.sendPath("PUT", PROFILE_PATH, body, bearer, true,
+        failure(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, false,
+                Map.of("X-XSRF-TOKEN", sessionCsrf)), 403, "AUTH_CSRF_INVALID");
+        browser.cookies.remove(SESSION_CSRF);
+        failure(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, true,
+                Map.of("X-CSRF-TOKEN", sessionCsrf)), 403, "AUTH_CSRF_INVALID");
+        failure(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, true,
                 Map.of("Origin", "null", "Referer", PUBLIC_ORIGIN + "/profile")), 403, "AUTH_CSRF_INVALID");
-        failure(browser.sendPath("PUT", PROFILE_PATH, body, bearer, true,
+        failure(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, true,
                 Map.of("Referer", "https://other.example/profile")), 403, "AUTH_CSRF_INVALID");
+        failure(browser.sendPath("PUT", PROFILE_PATH, body, sessionId(old), true), 409, "AUTH_SESSION_CHANGED");
+        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("旧页面房间"), sessionId(old), true),
+                409, "AUTH_SESSION_CHANGED");
+        failure(browser.sendPath("POST", messagePath(UUID.randomUUID().toString(), "ws-ticket"), null,
+                sessionId(old), true), 409, "AUTH_SESSION_CHANGED");
         assertThat(profileCount(userId)).isZero();
-        failure(oldDevice.send("POST", "refresh", null, null, true), 401, "AUTH_REFRESH_INVALID");
-        failure(oldDevice.send("GET", "me", null, access(old), false), 401, "AUTH_SESSION_REPLACED");
-        assertThat(browser.sendPath("PUT", PROFILE_PATH, body, bearer, true,
+        failure(oldDevice.send("GET", "me", null, sessionId(old), false), 401, "AUTH_SESSION_INACTIVE");
+        assertThat(browser.sendPath("PUT", PROFILE_PATH, body, targetSessionId, true,
                 Map.of("Referer", PUBLIC_ORIGIN + "/profile")).statusCode()).isEqualTo(200);
     }
 
     @Test
-    void csrfReissueIsReadOnlyAndPreservesReplayRevocation() throws Exception {
+    void csrfReissueAndReadsPreserveAbsoluteDeadline() throws Exception {
         var browser = new Browser();
         JsonNode login = browser.login();
-        String bearer = access(login);
-        String refresh = browser.cookies.get("lf_refresh");
-        String originalCsrf = browser.cookies.remove(SESSION_CSRF);
-        failure(browser.send("GET", "csrf?scope=session", null, "invalid", false), 401, "AUTH_ACCESS_INVALID");
-        assertThat(browser.cookies).doesNotContainKey(SESSION_CSRF);
-        browser.sessionCsrf(null);
-        assertThat(browser.cookies.get("lf_refresh")).isEqualTo(refresh);
-        var accepted = browser.send("POST", "refresh", null, null, true);
-        assertThat(accepted.statusCode()).isEqualTo(200);
-        assertThat(browser.cookies.get("lf_refresh")).isNotEqualTo(refresh);
+        String target = sessionId(login);
+        String credential = browser.cookies.get(SESSION_COOKIE);
+        String originalToken = browser.sessionToken;
+        browser.sessionToken = null;
+        var wrongTarget = browser.send("GET", "csrf?scope=session", null, UUID.randomUUID().toString(), false);
+        failure(wrongTarget, 409, "AUTH_SESSION_CHANGED");
+        assertThat(wrongTarget.headers().allValues("Set-Cookie")).isEmpty();
+        browser.sessionCsrf(target);
+        assertThat(browser.sessionToken).isEqualTo(originalToken);
+        assertThat(browser.cookies.get(SESSION_COOKIE)).isEqualTo(credential);
+        assertThat(json.readTree(browser.send("GET", "me", null, null, false).body())).isEqualTo(login);
 
-        var replay = new Browser();
-        replay.cookies.put("lf_refresh", refresh);
-        var reissue = replay.send("GET", "csrf?scope=session", null, null, false);
-        failure(reissue, 401, "AUTH_REFRESH_INVALID");
-        assertThat(reissue.headers().allValues("Set-Cookie")).isEmpty();
-        failure(replay.send("POST", "refresh", null, null, true), 403, "AUTH_CSRF_INVALID");
-        assertThat(browser.send("GET", "me", null, bearer, false).statusCode()).isEqualTo(200);
-        replay.cookies.put(SESSION_CSRF, originalCsrf);
-        failure(replay.send("POST", "refresh", null, null, true), 401, "AUTH_REFRESH_REUSED");
-        failure(browser.send("GET", "me", null, bearer, false), 401, "AUTH_SESSION_INACTIVE");
+        String key = "liveflow:auth:session:v3:{" + userId + "}";
+        redis.opsForHash().put(key, "expiresAtMs", Long.toString(Instant.now().toEpochMilli() - 1));
+        failure(browser.send("GET", "me", null, null, false), 401, "AUTH_SESSION_INACTIVE");
+        var expired = browser.send("GET", "csrf?scope=session", null, target, false);
+        failure(expired, 401, "AUTH_SESSION_INACTIVE");
+        assertThat(expired.headers().allValues("Set-Cookie")).isEmpty();
+    }
+
+    @Test
+    void anonymousReuseDoesNotConsumeIndependentCreationQuota() throws Exception {
+        var browser = new Browser();
+        browser.csrf();
+        String token = browser.preCsrf;
+        String cookie = browser.cookies.get(PRE_SESSION);
+        for (int i = 1; i < 30; i++) new Browser().csrf();
+
+        var limited = new Browser().send("GET", "csrf?scope=pre-auth", null, null, false);
+        failure(limited, 429, "AUTH_RATE_LIMITED");
+        assertThat(limited.headers().firstValue("Retry-After")).isPresent();
+        assertThat(limited.headers().allValues("Set-Cookie")).isEmpty();
+        browser.csrf();
+        assertThat(browser.preCsrf).isEqualTo(token);
+        assertThat(browser.cookies.get(PRE_SESSION)).isEqualTo(cookie);
+        assertThat(redis.opsForValue().get(ANONYMOUS_SOURCE)).isEqualTo("30");
+    }
+
+    @Test
+    void concurrentLoginsWithSameAnonymousSessionConsumeItOnlyOnce() throws Exception {
+        var first = new Browser();
+        var second = new Browser();
+        first.csrf();
+        second.cookies.put(PRE_SESSION, first.cookies.get(PRE_SESSION));
+        second.csrf();
+        assertThat(second.preCsrf).isEqualTo(first.preCsrf);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = executor.<HttpResponse<String>>invokeAll(List.of(
+                    () -> first.send("POST", "login", credentials(password), null, true),
+                    () -> second.send("POST", "login", credentials(password), null, true)));
+            var left = results.getFirst().get();
+            var right = results.getLast().get();
+            assertThat(List.of(left.statusCode(), right.statusCode())).containsExactlyInAnyOrder(200, 403);
+            failure(left.statusCode() == 403 ? left : right, 403, "AUTH_CSRF_INVALID");
+        }
+    }
+
+    @Test
+    void anonymousStoreFailureAndUnconfirmedLoginDoNotDeliverCredentials() throws Exception {
+        var browser = new Browser();
+        browser.csrf();
+        doThrow(new AuthFailure(AuthFailure.Code.AUTH_SERVICE_UNAVAILABLE)).when(sessions)
+                .replace(org.mockito.ArgumentMatchers.any(), anyString());
+        var login = browser.send("POST", "login", credentials(password), null, true);
+        failure(login, 503, "AUTH_SERVICE_UNAVAILABLE");
+        assertThat(login.headers().allValues("Set-Cookie")).isEmpty();
+        failure(browser.send("POST", "login", credentials(password), null, true), 403, "AUTH_CSRF_INVALID");
+        browser.csrf();
+        doThrow(new AuthFailure(AuthFailure.Code.AUTH_SERVICE_UNAVAILABLE)).when(sessions).findAnonymous(anyString());
+        var unavailable = browser.send("GET", "csrf?scope=pre-auth", null, null, false);
+        failure(unavailable, 503, "AUTH_SERVICE_UNAVAILABLE");
+        assertThat(unavailable.headers().allValues("Set-Cookie")).isEmpty();
     }
 
     @Test
     void newLoginAndStaleExitKeepNewSession() throws Exception {
         var oldDevice = new Browser();
-        JsonNode oldToken = oldDevice.login();
+        String oldSession = sessionId(oldDevice.login());
         var newDevice = new Browser();
-        JsonNode newToken = newDevice.login();
-        String oldSession = oldToken.get("sessionId").asString();
-        failure(oldDevice.send("GET", "me", null, access(oldToken), false), 401, "AUTH_SESSION_REPLACED");
-        failure(oldDevice.send("POST", "refresh", null, null, true), 401, "AUTH_REFRESH_INVALID");
-        failure(oldDevice.send("POST", "logout", logoutBody(oldSession), null, true), 401, "AUTH_REFRESH_INVALID");
-        String newCookie = newDevice.cookies.get("lf_refresh");
-        failure(newDevice.send("POST", "logout", logoutBody(oldSession), null, true), 409, "AUTH_SESSION_CHANGED");
-        assertThat(newDevice.cookies.get("lf_refresh")).isEqualTo(newCookie);
-        assertThat(newDevice.send("GET", "me", null, access(newToken), false).statusCode()).isEqualTo(200);
+        String newSession = sessionId(newDevice.login());
+        failure(oldDevice.send("GET", "me", null, null, false), 401, "AUTH_SESSION_INACTIVE");
+        failure(oldDevice.send("POST", "logout", logoutBody(oldSession), oldSession, true), 401, "AUTH_SESSION_INACTIVE");
+
+        String newCookie = newDevice.cookies.get(SESSION_COOKIE);
+        var oldExit = newDevice.send("POST", "logout", logoutBody(oldSession), oldSession, true);
+        failure(oldExit, 409, "AUTH_SESSION_CHANGED");
+        assertThat(oldExit.headers().allValues("Set-Cookie")).isEmpty();
+        failure(newDevice.send("POST", "logout", logoutBody(oldSession), newSession, true),
+                409, "AUTH_SESSION_CHANGED");
+        assertThat(newDevice.cookies.get(SESSION_COOKIE)).isEqualTo(newCookie);
+        assertThat(newDevice.send("GET", "me", null, newSession, false).statusCode()).isEqualTo(200);
     }
 
     @Test
-    void concurrentRefreshAndConsumedTokenLogout() throws Exception {
-        var browser = new Browser();
-        JsonNode initial = browser.login();
-        var sameCookie = new Browser();
-        sameCookie.cookies.putAll(browser.cookies);
+    void concurrentLoginsLeaveOneUsableCredential() throws Exception {
+        var first = new Browser();
+        var second = new Browser();
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            first.csrf();
+            second.csrf();
             var results = executor.<HttpResponse<String>>invokeAll(List.of(
-                    () -> browser.send("POST", "refresh", null, null, true),
-                    () -> sameCookie.send("POST", "refresh", null, null, true)));
-            var first = results.get(0).get();
-            var second = results.get(1).get();
-            assertThat(List.of(first.statusCode(), second.statusCode())).containsExactlyInAnyOrder(200, 401);
-            failure(first.statusCode() == 401 ? first : second, 401, "AUTH_REFRESH_REUSED");
-            failure(browser.send("GET", "me", null, access(initial), false), 401, "AUTH_SESSION_INACTIVE");
+                    () -> first.send("POST", "login", credentials(password), null, true),
+                    () -> second.send("POST", "login", credentials(password), null, true)));
+            assertThat(results.get(0).get().statusCode()).isEqualTo(200);
+            assertThat(results.get(1).get().statusCode()).isEqualTo(200);
+            String firstId = sessionId(json.readTree(results.get(0).get().body()));
+            String secondId = sessionId(json.readTree(results.get(1).get().body()));
+            assertThat(firstId).isNotEqualTo(secondId);
+            assertThat(List.of(first.send("GET", "me", null, firstId, false).statusCode(),
+                    second.send("GET", "me", null, secondId, false).statusCode()))
+                    .containsExactlyInAnyOrder(200, 401);
         }
-        JsonNode login = browser.login();
-        var priorRefresh = new Browser();
-        priorRefresh.cookies.putAll(browser.cookies);
-        assertThat(browser.send("POST", "refresh", null, null, true).statusCode()).isEqualTo(200);
-        var revoked = priorRefresh.send("POST", "logout", logoutBody(login.get("sessionId").asString()), null, true);
-        assertThat(revoked.statusCode()).isEqualTo(204);
-        failure(browser.send("GET", "me", null, access(login), false), 401, "AUTH_SESSION_INACTIVE");
+    }
+
+    @Test
+    void loginBetweenLogoutAuthenticationAndRevokePreservesReplacement() throws Exception {
+        var oldDevice = new Browser();
+        String oldSession = sessionId(oldDevice.login());
+        var newDevice = new Browser();
+        var replacement = new java.util.concurrent.CompletableFuture<String>();
+        doAnswer(invocation -> {
+            replacement.complete(sessionId(newDevice.login()));
+            return invocation.callRealMethod();
+        }).when(sessions).revoke(eq(userId), eq(UUID.fromString(oldSession)), anyString());
+
+        var exit = oldDevice.send("POST", "logout", logoutBody(oldSession), oldSession, true);
+        failure(exit, 401, "AUTH_SESSION_INACTIVE");
+        assertThat(exit.headers().allValues("Set-Cookie")).isEmpty();
+        assertThat(newDevice.send("GET", "me", null, replacement.get(5, TimeUnit.SECONDS), false).statusCode())
+                .isEqualTo(200);
     }
 
     @Test
     void unavailableSessionDependencyMapsTo503() throws Exception {
         var browser = new Browser();
-        JsonNode login = browser.login();
+        String target = sessionId(browser.login());
         doThrow(new AuthFailure(AuthFailure.Code.AUTH_SERVICE_UNAVAILABLE)).when(sessions)
-                .requireCurrent(userId, UUID.fromString(login.get("sessionId").asString()));
-        failure(browser.send("GET", "me", null, access(login), false), 503, "AUTH_SERVICE_UNAVAILABLE");
-        doThrow(new AuthFailure(AuthFailure.Code.AUTH_SERVICE_UNAVAILABLE)).when(sessions)
-                .currentExpiry(org.mockito.ArgumentMatchers.eq(userId), org.mockito.ArgumentMatchers.any(),
-                        org.mockito.ArgumentMatchers.anyString());
-        failure(browser.send("GET", "csrf?scope=session", null, null, false), 503, "AUTH_SERVICE_UNAVAILABLE");
+                .authenticate(eq(userId), anyString());
+        failure(browser.send("GET", "me", null, null, false), 503, "AUTH_SERVICE_UNAVAILABLE");
+        failure(browser.send("GET", "csrf?scope=session", null, target, false), 503, "AUTH_SERVICE_UNAVAILABLE");
     }
 
     @Test
     void loginChecksBothFixedWindowsAndReturnsTheLongestWait() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
         browser.csrf();
         String account = "liveflow:auth:{login}:account:" + username;
         String otherCase = "liveflow:auth:{login}:account:" + username.toUpperCase(Locale.ROOT);
@@ -499,14 +577,14 @@ class AuthIntegrationTest {
         redis.opsForValue().set(account, "1");
         failure(browser.send("POST", "login", credentials(password), null, true), 503, "AUTH_SERVICE_UNAVAILABLE");
         assertThat(redis.opsForValue().get(LOGIN_SOURCE)).isEqualTo("2");
-        assertThat(browser.send("GET", "me", null, bearer, false).statusCode()).isEqualTo(200);
+        assertThat(browser.send("GET", "me", null, targetSessionId, false).statusCode()).isEqualTo(200);
         redis.delete(List.of(account, otherCase));
     }
 
     @Test
     void rateLimitedLoginKeepsCurrentSession() throws Exception {
         var browser = new Browser();
-        String access = access(browser.login());
+        String access = sessionId(browser.login());
         browser.csrf();
         for (int attempt = 0; attempt < 4; attempt++) {
             failure(browser.send("POST", "login", credentials("wrong"), null, true), 401,
@@ -520,9 +598,9 @@ class AuthIntegrationTest {
     void profileDefaultsSaveAndReset() throws Exception {
         var browser = new Browser();
         failure(browser.sendPath("GET", PROFILE_PATH, null, null, false), 401, "AUTH_REQUIRED");
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
 
-        var defaults = profile(browser.sendPath("GET", PROFILE_PATH, null, bearer, false));
+        var defaults = profile(browser.sendPath("GET", PROFILE_PATH, null, targetSessionId, false));
         assertThat(defaults.get("userId").asString()).isEqualTo(Long.toString(userId));
         assertThat(defaults.get("username").asString()).isEqualTo(username);
         assertThat(defaults.get("displayName").asString()).isEqualTo(username);
@@ -531,13 +609,13 @@ class AuthIntegrationTest {
 
         String nickname = "叶".repeat(23) + "🌊";
         var saved = profile(browser.sendPath("PUT", PROFILE_PATH, profileBody(" " + nickname + " ", "blue",
-                "  第一行\r\n第二行  "), bearer, true));
+                "  第一行\r\n第二行  "), targetSessionId, true));
         assertThat(saved.get("displayName").asString()).isEqualTo(nickname);
         assertThat(saved.get("bio").asString()).isEqualTo("第一行\n第二行");
-        assertThat(profile(browser.sendPath("GET", PROFILE_PATH, null, bearer, false))).isEqualTo(saved);
+        assertThat(profile(browser.sendPath("GET", PROFILE_PATH, null, targetSessionId, false))).isEqualTo(saved);
 
         var created = jdbc.queryForObject("SELECT created_at FROM user_profiles WHERE user_id = ?", String.class, userId);
-        var reset = profile(browser.sendPath("PUT", PROFILE_PATH, profileBody("", "default", ""), bearer, true));
+        var reset = profile(browser.sendPath("PUT", PROFILE_PATH, profileBody("", "default", ""), targetSessionId, true));
         assertThat(reset).isEqualTo(defaults);
         assertThat(profileCount(userId)).isOne();
         assertThat(jdbc.queryForObject("SELECT created_at FROM user_profiles WHERE user_id = ?", String.class, userId))
@@ -547,9 +625,9 @@ class AuthIntegrationTest {
     @Test
     void invalidProfileBodyCsrfAndReplacedSessionCannotWrite() throws Exception {
         var oldBrowser = new Browser();
-        String oldBearer = access(oldBrowser.login());
+        String oldSessionId = sessionId(oldBrowser.login());
         String valid = profileBody("有效昵称", "blue", "");
-        failure(oldBrowser.sendPath("PUT", PROFILE_PATH, valid, oldBearer, false), 403, "AUTH_CSRF_INVALID");
+        failure(oldBrowser.sendPath("PUT", PROFILE_PATH, valid, oldSessionId, false), 403, "AUTH_CSRF_INVALID");
         for (String body : List.of("{", "null", "[]", "{}", """
                 {"nickname":null,"avatarKey":"default","bio":""}
                 """, """
@@ -557,24 +635,25 @@ class AuthIntegrationTest {
                 """, """
                 {"nickname":123,"avatarKey":"default","bio":""}
                 """, profileBody("一", "unknown", "字".repeat(161)))) {
-            failure(oldBrowser.sendPath("PUT", PROFILE_PATH, body, oldBearer, true), 400, "INVALID_REQUEST");
+            failure(oldBrowser.sendPath("PUT", PROFILE_PATH, body, oldSessionId, true), 400, "INVALID_REQUEST");
         }
         assertThat(profileCount(userId)).isZero();
 
         var currentBrowser = new Browser();
-        String currentBearer = access(currentBrowser.login());
-        var saved = profile(currentBrowser.sendPath("PUT", PROFILE_PATH, valid, currentBearer, true));
-        failure(oldBrowser.sendPath("PUT", PROFILE_PATH, profileBody("旧会话", "green", ""), oldBearer, true),
-                401, "AUTH_SESSION_REPLACED");
-        assertThat(profile(currentBrowser.sendPath("GET", PROFILE_PATH, null, currentBearer, false))).isEqualTo(saved);
+        String currentSessionId = sessionId(currentBrowser.login());
+        var saved = profile(currentBrowser.sendPath("PUT", PROFILE_PATH, valid, currentSessionId, true));
+        failure(oldBrowser.sendPath("PUT", PROFILE_PATH, profileBody("旧会话", "green", ""), oldSessionId, true),
+                401, "AUTH_SESSION_INACTIVE");
+        assertThat(profile(currentBrowser.sendPath("GET", PROFILE_PATH, null, currentSessionId, false))).isEqualTo(saved);
     }
 
     @Test
     void concurrentFirstProfileSavesStayCompleteAndIsolated() throws Exception {
         var firstBrowser = new Browser();
-        String bearer = access(firstBrowser.login());
+        String targetSessionId = sessionId(firstBrowser.login());
         var secondBrowser = new Browser();
-        secondBrowser.sessionCsrf(bearer);
+        secondBrowser.cookies.put(SESSION_COOKIE, firstBrowser.cookies.get(SESSION_COOKIE));
+        secondBrowser.sessionCsrf(targetSessionId);
         String otherName = username + "_other";
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
                 + " SELECT ?, password_hash, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3) FROM users WHERE id = ?",
@@ -582,32 +661,32 @@ class AuthIntegrationTest {
         long otherId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, otherName);
         try {
             var otherBrowser = new Browser();
-            String otherBearer = access(otherBrowser.login(otherName));
+            String otherSessionId = sessionId(otherBrowser.login(otherName));
             var otherSaved = profile(otherBrowser.sendPath("PUT", PROFILE_PATH, profileBody("另一账号", "orange", ""),
-                    otherBearer, true));
+                    otherSessionId, true));
             var start = new CyclicBarrier(2);
             try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
                 var writes = executor.<HttpResponse<String>>invokeAll(List.of(
                         () -> {
                             start.await(5, java.util.concurrent.TimeUnit.SECONDS);
                             return firstBrowser.sendPath("PUT", PROFILE_PATH, profileBody("第一份", "blue", "甲"),
-                                    bearer, true);
+                                    targetSessionId, true);
                         },
                         () -> {
                             start.await(5, java.util.concurrent.TimeUnit.SECONDS);
                             return secondBrowser.sendPath("PUT", PROFILE_PATH, profileBody("第二份", "green", "乙"),
-                                    bearer, true);
+                                    targetSessionId, true);
                         }));
                 var first = profile(writes.get(0).get());
                 var second = profile(writes.get(1).get());
                 assertThat(first.get("nickname").asString()).isEqualTo("第一份");
                 assertThat(second.get("nickname").asString()).isEqualTo("第二份");
-                assertThat(profile(firstBrowser.sendPath("GET", PROFILE_PATH, null, bearer, false))).isIn(first, second);
+                assertThat(profile(firstBrowser.sendPath("GET", PROFILE_PATH, null, targetSessionId, false))).isIn(first, second);
                 assertThat(profileCount(userId)).isOne();
             }
-            assertThat(profile(otherBrowser.sendPath("GET", PROFILE_PATH, null, otherBearer, false))).isEqualTo(otherSaved);
+            assertThat(profile(otherBrowser.sendPath("GET", PROFILE_PATH, null, otherSessionId, false))).isEqualTo(otherSaved);
         } finally {
-            redis.delete("liveflow:auth:session:{" + otherId + "}");
+            redis.delete("liveflow:auth:session:v3:{" + otherId + "}");
             jdbc.update("DELETE FROM users WHERE id = ?", otherId);
         }
     }
@@ -615,37 +694,37 @@ class AuthIntegrationTest {
     @Test
     void unavailableProfileStorageMapsTo503() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
         doThrow(new DataAccessResourceFailureException("test")).when(profiles).read(userId);
-        failure(browser.sendPath("GET", PROFILE_PATH, null, bearer, false), 503, "PROFILE_SERVICE_UNAVAILABLE");
+        failure(browser.sendPath("GET", PROFILE_PATH, null, targetSessionId, false), 503, "PROFILE_SERVICE_UNAVAILABLE");
     }
 
     @Test
     void roomValidatesInputAndPersistsNormalizedTitle() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        assertThat(roomResponse(browser.sendPath("GET", ROOM_READ_PATH, null, bearer, false), 200)
+        String targetSessionId = sessionId(browser.login());
+        assertThat(roomResponse(browser.sendPath("GET", ROOM_READ_PATH, null, targetSessionId, false), 200)
                 .get("room").isNull()).isTrue();
         for (String body : List.of("{}", "null", "[]", "{", "{\"title\":null}", "{\"title\":42}",
                 "{\"title\":\"room\",\"ownerUserId\":42}", "{\"title\":\"a\",\"title\":\"b\"}",
                 "{\"title\":\"a\"}{}", roomBody("　 "), roomBody("\n房间"), roomBody("房间\u0080"),
                 roomBody("房\u2028间"), roomBody("🎥".repeat(41)))) {
-            failure(browser.sendPath("POST", ROOM_CREATE_PATH, body, bearer, true), 400, "INVALID_REQUEST");
+            failure(browser.sendPath("POST", ROOM_CREATE_PATH, body, targetSessionId, true), 400, "INVALID_REQUEST");
         }
         assertThat(roomCount(userId)).isZero();
         String title = "🎥".repeat(40);
         JsonNode created = roomResponse(browser.sendPath("POST", ROOM_CREATE_PATH,
-                roomBody("　" + title + " "), bearer, true), 201);
+                roomBody("　" + title + " "), targetSessionId, true), 201);
         assertThat(created.get("title").asString()).isEqualTo(title);
         assertThat(created.get("roomId").isString()).isTrue();
         String roomId = created.get("roomId").asString();
         assertThat(UUID.fromString(roomId).version()).isEqualTo(4);
         assertThat(roomId).isEqualTo(UUID.fromString(roomId).toString());
-        var details = roomResponse(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, bearer, false), 200);
+        var details = roomResponse(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, targetSessionId, false), 200);
         assertThat(details).isEqualTo(json.readTree(json.writeValueAsString(
                 Map.of("roomId", roomId, "title", title, "ownerName", username))));
         assertThat(created.get("createdAt").asString()).matches(".+\\.\\d{3}Z");
-        assertThat(roomResponse(browser.sendPath("GET", ROOM_READ_PATH, null, bearer, false), 200).get("room"))
+        assertThat(roomResponse(browser.sendPath("GET", ROOM_READ_PATH, null, targetSessionId, false), 200).get("room"))
                 .isEqualTo(created);
         assertThat(roomCount(userId)).isOne();
     }
@@ -653,25 +732,26 @@ class AuthIntegrationTest {
     @Test
     void roomRequiresCurrentSessionAndCsrf() throws Exception {
         var browser = new Browser();
-        String oldBearer = access(browser.login());
-        failure(browser.sendPath("GET", ROOM_READ_PATH, null, null, false), 401, "AUTH_REQUIRED");
-        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), null, true), 401, "AUTH_REQUIRED");
-        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), oldBearer, false), 403, "AUTH_CSRF_INVALID");
+        String oldSessionId = sessionId(browser.login());
+        failure(new Browser().sendPath("GET", ROOM_READ_PATH, null, null, false), 401, "AUTH_REQUIRED");
+        failure(new Browser().sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), null, true), 401, "AUTH_REQUIRED");
+        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), oldSessionId, false), 403, "AUTH_CSRF_INVALID");
         var current = new Browser();
-        String currentBearer = access(current.login());
-        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), oldBearer, true),
-                401, "AUTH_SESSION_REPLACED");
+        String currentSessionId = sessionId(current.login());
+        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), oldSessionId, true),
+                401, "AUTH_SESSION_INACTIVE");
         assertThat(roomCount(userId)).isZero();
-        assertThat(roomResponse(current.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), currentBearer, true), 201)
+        assertThat(roomResponse(current.sendPath("POST", ROOM_CREATE_PATH, roomBody("间"), currentSessionId, true), 201)
                 .get("title").asString()).isEqualTo("间");
     }
 
     @Test
     void roomConcurrentCreatesKeepOneWinnerAndAllowSameTitleForOtherAccount() throws Exception {
         var first = new Browser();
-        String bearer = access(first.login());
+        String targetSessionId = sessionId(first.login());
         var second = new Browser();
-        second.sessionCsrf(bearer);
+        second.cookies.put(SESSION_COOKIE, first.cookies.get(SESSION_COOKIE));
+        second.sessionCsrf(targetSessionId);
         String otherName = username + "_room";
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
                 + " SELECT ?, password_hash, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3) FROM users WHERE id = ?",
@@ -684,11 +764,11 @@ class AuthIntegrationTest {
                 var attempts = executor.<HttpResponse<String>>invokeAll(List.of(
                         () -> {
                             start.await(5, java.util.concurrent.TimeUnit.SECONDS);
-                            return first.sendPath("POST", ROOM_CREATE_PATH, roomBody("第一个名称"), bearer, true);
+                            return first.sendPath("POST", ROOM_CREATE_PATH, roomBody("第一个名称"), targetSessionId, true);
                         },
                         () -> {
                             start.await(5, java.util.concurrent.TimeUnit.SECONDS);
-                            return second.sendPath("POST", ROOM_CREATE_PATH, roomBody("第二个名称"), bearer, true);
+                            return second.sendPath("POST", ROOM_CREATE_PATH, roomBody("第二个名称"), targetSessionId, true);
                         }));
                 var left = attempts.get(0).get();
                 var right = attempts.get(1).get();
@@ -700,22 +780,22 @@ class AuthIntegrationTest {
             }
             assertThat(roomCount(userId)).isOne();
             var other = new Browser();
-            String otherBearer = access(other.login(otherName));
-            assertThat(roomResponse(other.sendPath("GET", ROOM_READ_PATH, null, otherBearer, false), 200)
+            String otherSessionId = sessionId(other.login(otherName));
+            assertThat(roomResponse(other.sendPath("GET", ROOM_READ_PATH, null, otherSessionId, false), 200)
                     .get("room").isNull()).isTrue();
             // 另一个账号可读取分享的房间，本人查询仍按各自归属。
             var shared = roomResponse(other.sendPath("GET", ROOM_CREATE_PATH + "/" + winner.get("roomId").asString(),
-                    null, otherBearer, false), 200);
+                    null, otherSessionId, false), 200);
             assertThat(shared.get("roomId")).isEqualTo(winner.get("roomId"));
             JsonNode sameTitle = roomResponse(other.sendPath("POST", ROOM_CREATE_PATH,
-                    roomBody(winner.get("title").asString()), otherBearer, true), 201);
+                    roomBody(winner.get("title").asString()), otherSessionId, true), 201);
             assertThat(sameTitle.get("roomId")).isNotEqualTo(winner.get("roomId"));
-            assertThat(roomResponse(first.sendPath("GET", ROOM_READ_PATH, null, bearer, false), 200).get("room"))
+            assertThat(roomResponse(first.sendPath("GET", ROOM_READ_PATH, null, targetSessionId, false), 200).get("room"))
                     .isEqualTo(winner);
-            assertThat(roomResponse(other.sendPath("GET", ROOM_READ_PATH, null, otherBearer, false), 200).get("room"))
+            assertThat(roomResponse(other.sendPath("GET", ROOM_READ_PATH, null, otherSessionId, false), 200).get("room"))
                     .isEqualTo(sameTitle);
         } finally {
-            redis.delete("liveflow:auth:session:{" + otherId + "}");
+            redis.delete("liveflow:auth:session:v3:{" + otherId + "}");
             jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", otherId);
             jdbc.update("DELETE FROM users WHERE id = ?", otherId);
         }
@@ -724,10 +804,10 @@ class AuthIntegrationTest {
     @Test
     void roomStorageFailureMapsTo503AndFailedReadBackRollsBackInsert() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
         doThrow(new DataAccessResourceFailureException("test")).when(rooms).find(userId);
-        failure(browser.sendPath("GET", ROOM_READ_PATH, null, bearer, false), 503, "ROOM_SERVICE_UNAVAILABLE");
-        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("房间"), bearer, true),
+        failure(browser.sendPath("GET", ROOM_READ_PATH, null, targetSessionId, false), 503, "ROOM_SERVICE_UNAVAILABLE");
+        failure(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("房间"), targetSessionId, true),
                 503, "ROOM_SERVICE_UNAVAILABLE");
         assertThat(roomCount(userId)).isZero();
     }
@@ -738,15 +818,15 @@ class AuthIntegrationTest {
         String roomId = "7ea8af2a-721f-4f2a-8ff5-03e2fd31ee3c";
         failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, null, false),
                 401, "AUTH_REQUIRED");
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
         for (String invalid : List.of("73", roomId.toUpperCase(Locale.ROOT), roomId.replace("-4f2a-", "-1f2a-"))) {
-            failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + invalid, null, bearer, false),
+            failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + invalid, null, targetSessionId, false),
                     400, "INVALID_REQUEST");
         }
-        failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, bearer, false),
+        failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, targetSessionId, false),
                 404, "ROOM_NOT_FOUND");
         doThrow(new DataAccessResourceFailureException("test")).when(rooms).findDetails(roomId);
-        failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, bearer, false),
+        failure(browser.sendPath("GET", ROOM_CREATE_PATH + "/" + roomId, null, targetSessionId, false),
                 503, "ROOM_SERVICE_UNAVAILABLE");
     }
 
@@ -754,7 +834,7 @@ class AuthIntegrationTest {
     void roomDirectoryUsesLiteralSearchAndStablePageBoundaries() throws Exception {
         var browser = new Browser();
         failure(browser.sendPath("GET", ROOM_CREATE_PATH, null, null, false), 401, "AUTH_REQUIRED");
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
         var others = new ArrayList<Long>();
         String prefix = username + " Live 字";
         String first = "7ea8af2a-721f-4f2a-8ff5-03e2fd31ee3c";
@@ -766,13 +846,13 @@ class AuthIntegrationTest {
             String otherName = registrationName("Viewer_");
             long otherId = directoryAccount(otherName, others);
             roomResponse(browser.sendPath("PUT", PROFILE_PATH, profileBody("目录房主", "default", ""),
-                    bearer, true), 200);
+                    targetSessionId, true), 200);
             jdbc.update(insert, first, userId, prefix + " 50%_!", timestamp);
             jdbc.update(insert, second, otherId, prefix + " 50abc", timestamp);
 
             String query = ROOM_CREATE_PATH + "?limit=1&q="
                     + URLEncoder.encode("　" + prefix.toLowerCase(Locale.ROOT) + " ", StandardCharsets.UTF_8);
-            JsonNode firstPage = roomResponse(browser.sendPath("GET", query, null, bearer, false), 200);
+            JsonNode firstPage = roomResponse(browser.sendPath("GET", query, null, targetSessionId, false), 200);
             JsonNode item = firstPage.get("items").get(0);
             assertThat(item.get("roomId").asString()).isEqualTo(first);
             assertThat(item.get("ownerName").asString()).isEqualTo("目录房主");
@@ -785,31 +865,31 @@ class AuthIntegrationTest {
             long newerId = directoryAccount(registrationName("New_"), others);
             jdbc.update(insert, newer, newerId, prefix + " 新房间", "2026-11-23 08:30:00.124");
             JsonNode secondPage = roomResponse(browser.sendPath("GET", query + "&cursor=" + cursor,
-                    null, bearer, false), 200);
+                    null, targetSessionId, false), 200);
             JsonNode secondItem = secondPage.get("items").get(0);
             assertThat(secondItem.get("roomId").asString()).isEqualTo(second);
             assertThat(secondItem.get("isMine").asBoolean()).isFalse();
             assertThat(secondItem.get("ownerName").asString()).isEqualTo(otherName);
             assertThat(secondPage.get("nextCursor").isNull()).isTrue();
-            assertThat(roomResponse(browser.sendPath("GET", query, null, bearer, false), 200)
+            assertThat(roomResponse(browser.sendPath("GET", query, null, targetSessionId, false), 200)
                     .get("items").get(0).get("roomId").asString()).isEqualTo(newer);
 
             JsonNode literal = roomResponse(browser.sendPath("GET", ROOM_CREATE_PATH + "?q=50%25_%21",
-                    null, bearer, false), 200).get("items");
+                    null, targetSessionId, false), 200).get("items");
             assertThat(literal).anyMatch(row -> first.equals(row.get("roomId").asString()));
             assertThat(literal).noneMatch(row -> second.equals(row.get("roomId").asString()));
             JsonNode single = roomResponse(browser.sendPath("GET", ROOM_CREATE_PATH + "?q=%E5%AD%97",
-                    null, bearer, false), 200).get("items");
+                    null, targetSessionId, false), 200).get("items");
             assertThat(single).anyMatch(row -> first.equals(row.get("roomId").asString()));
-            roomResponse(browser.sendPath("GET", ROOM_CREATE_PATH, null, bearer, false), 200);
+            roomResponse(browser.sendPath("GET", ROOM_CREATE_PATH, null, targetSessionId, false), 200);
 
             for (String invalid : List.of("q=a&q=b", "unused=1", "q=%0A", "q=" + "a".repeat(41),
                     "limit=", "limit=0", "limit=25", "cursor=", "cursor=bad", "q=other&cursor=" + cursor)) {
-                failure(browser.sendPath("GET", ROOM_CREATE_PATH + "?" + invalid, null, bearer, false),
+                failure(browser.sendPath("GET", ROOM_CREATE_PATH + "?" + invalid, null, targetSessionId, false),
                         400, "INVALID_REQUEST");
             }
             doThrow(new DataAccessResourceFailureException("test")).when(rooms).list(userId, null, null, null, 13);
-            failure(browser.sendPath("GET", ROOM_CREATE_PATH, null, bearer, false), 503, "ROOM_SERVICE_UNAVAILABLE");
+            failure(browser.sendPath("GET", ROOM_CREATE_PATH, null, targetSessionId, false), 503, "ROOM_SERVICE_UNAVAILABLE");
         } finally {
             for (long id : others) {
                 jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", id);
@@ -830,7 +910,7 @@ class AuthIntegrationTest {
     @Test
     void uuidConflictRetriesOnceWithANewId() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
+        String targetSessionId = sessionId(browser.login());
         String occupied = UUID.randomUUID().toString();
         String otherName = registrationName("Uuid_");
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
@@ -848,7 +928,7 @@ class AuthIntegrationTest {
                 return jdbc.update(insert, generated.size() == 1 ? occupied : newId, userId, invocation.getArgument(2));
             }).when(rooms).insert(eq(userId), anyString(), anyString());
             JsonNode created = roomResponse(browser.sendPath("POST", ROOM_CREATE_PATH,
-                    roomBody("新房间"), bearer, true), 201);
+                    roomBody("新房间"), targetSessionId, true), 201);
             assertThat(generated).hasSize(2).doesNotHaveDuplicates();
             assertThat(created.get("roomId").asString()).isEqualTo(generated.getLast());
             assertThat(roomCount(userId)).isOne();
@@ -863,25 +943,25 @@ class AuthIntegrationTest {
         browser.csrf();
         String missing = UUID.randomUUID().toString();
         failure(browser.sendPath("POST", messagePath(missing, "ws-ticket"), null, null, true), 401, "AUTH_REQUIRED");
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
-        failure(browser.sendPath("POST", messagePath(room, "ws-ticket"), null, bearer, false), 403, "AUTH_CSRF_INVALID");
-        failure(browser.sendPath("POST", messagePath(missing, "ws-ticket"), null, bearer, true), 404, "ROOM_NOT_FOUND");
-        failure(browser.sendPath("POST", messagePath("73", "ws-ticket"), null, bearer, true), 400, "INVALID_REQUEST");
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
+        failure(browser.sendPath("POST", messagePath(room, "ws-ticket"), null, targetSessionId, false), 403, "AUTH_CSRF_INVALID");
+        failure(browser.sendPath("POST", messagePath(missing, "ws-ticket"), null, targetSessionId, true), 404, "ROOM_NOT_FOUND");
+        failure(browser.sendPath("POST", messagePath("73", "ws-ticket"), null, targetSessionId, true), 400, "INVALID_REQUEST");
         String valid = messageBody(UUID.randomUUID().toString(), "你好");
-        failure(browser.sendPath("POST", messagePath(room, "messages"), valid, bearer, false), 403, "AUTH_CSRF_INVALID");
-        failure(browser.sendPath("POST", messagePath(missing, "messages"), valid, bearer, true), 404, "ROOM_NOT_FOUND");
+        failure(browser.sendPath("POST", messagePath(room, "messages"), valid, targetSessionId, false), 403, "AUTH_CSRF_INVALID");
+        failure(browser.sendPath("POST", messagePath(missing, "messages"), valid, targetSessionId, true), 404, "ROOM_NOT_FOUND");
         for (String invalid : List.of("{}", "{", "{\"clientMessageId\":\"bad\",\"content\":\"a\"}",
                 messageBody(UUID.randomUUID().toString(), "\n你好"), messageBody(UUID.randomUUID().toString(), "🎥".repeat(101)))) {
-            failure(browser.sendPath("POST", messagePath(room, "messages"), invalid, bearer, true), 400, "INVALID_REQUEST");
+            failure(browser.sendPath("POST", messagePath(room, "messages"), invalid, targetSessionId, true), 400, "INVALID_REQUEST");
         }
     }
 
     @Test
     void roomTicketIsSingleUseAndExpiredAndWrongOriginConnectionsCannotJoin() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         assertThrows(java.util.concurrent.ExecutionException.class, () ->
                 HTTP.newWebSocketBuilder().header("Origin", "https://example.invalid")
                         .buildAsync(URI.create("ws://127.0.0.1:" + port + "/ws/rooms"), new SocketClient())
@@ -894,7 +974,7 @@ class AuthIntegrationTest {
             assertThat(malformed.next().get("code").asString()).isEqualTo("INVALID_REQUEST");
         }
 
-        String expired = ticket(browser, bearer, room);
+        String expired = ticket(browser, targetSessionId, room);
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                 .digest(expired.getBytes(StandardCharsets.US_ASCII)));
         String key = "liveflow:rooms:ws-ticket:" + digest;
@@ -905,7 +985,7 @@ class AuthIntegrationTest {
             assertThat(socket.next().get("code").asString()).isEqualTo("TICKET_INVALID");
         }
 
-        String shared = ticket(browser, bearer, room);
+        String shared = ticket(browser, targetSessionId, room);
         try (var first = connectRoom(); var second = connectRoom()) {
             var a = first.authenticate(shared);
             var b = second.authenticate(shared);
@@ -919,35 +999,41 @@ class AuthIntegrationTest {
     void concurrentRoomMessageDuplicatesBroadcastOnceAndStayInTheRoom() throws Exception {
         var browser = new Browser();
         var login = browser.login();
-        String bearer = access(login);
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(login);
+        String room = createRoomFor(browser, targetSessionId);
         String otherName = registrationName("Msg_");
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
                 + " SELECT ?, password_hash, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3) FROM users WHERE id = ?", otherName, userId);
         long otherId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, otherName);
         var viewer = new Browser();
-        String viewerBearer = access(viewer.login(otherName));
-        String otherRoom = createRoomFor(viewer, viewerBearer);
-        try (var sender = readyRoom(browser, bearer, room);
-                var receiver = readyRoom(viewer, viewerBearer, room);
-                var isolated = readyRoom(viewer, viewerBearer, otherRoom);
+        String viewerSessionId = sessionId(viewer.login(otherName));
+        String otherRoom = createRoomFor(viewer, viewerSessionId);
+        try (var sender = readyRoom(browser, targetSessionId, room);
+                var receiver = readyRoom(viewer, viewerSessionId, room);
+                var isolated = readyRoom(viewer, viewerSessionId, otherRoom);
                 ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var secondTab = new Browser();
-            secondTab.sessionCsrf(bearer);
+            secondTab.cookies.put(SESSION_COOKIE, browser.cookies.get(SESSION_COOKIE));
+            secondTab.sessionCsrf(targetSessionId);
+            // 开始并发发送前同步更新准入快照，避免使用建立连接前的采样结果。
+            streams.observeAdmissionPartitions();
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                    assertThatCode(() -> producer.requireAdmission(room)).doesNotThrowAnyException());
             String id = UUID.randomUUID().toString();
             String path = messagePath(room, "messages");
             var start = new CyclicBarrier(2);
             var submissions = executor.<HttpResponse<String>>invokeAll(List.of(
                     () -> {
                         start.await(3, TimeUnit.SECONDS);
-                        return browser.sendPath("POST", path, messageBody(id, "　你好 "), bearer, true);
+                        return browser.sendPath("POST", path, messageBody(id, "　你好 "), targetSessionId, true);
                     },
                     () -> {
                         start.await(3, TimeUnit.SECONDS);
-                        return secondTab.sendPath("POST", path, messageBody(id, "你好"), bearer, true);
+                        return secondTab.sendPath("POST", path, messageBody(id, "你好"), targetSessionId, true);
                     }));
             var responses = List.of(submissions.getFirst().get(), submissions.getLast().get());
-            assertThat(responses).anySatisfy(response -> assertThat(response.statusCode()).isEqualTo(202));
+            assertThat(responses).anySatisfy(response ->
+                    assertThat(response.statusCode()).as(response.body()).isEqualTo(202));
             for (var response : responses) {
                 if (response.statusCode() != 202) failure(response, 503, "MESSAGE_SUBMISSION_UNKNOWN");
             }
@@ -965,10 +1051,10 @@ class AuthIntegrationTest {
                     + login.get("sessionId").asString() + ":" + room + ":" + id;
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
                     assertThat(redis.opsForHash().get(key, "phase")).isEqualTo("QUEUED"));
-            assertThat(roomResponse(browser.sendPath("POST", path, messageBody(id, "你好"), bearer, true), 202))
+            assertThat(roomResponse(browser.sendPath("POST", path, messageBody(id, "你好"), targetSessionId, true), 202))
                     .isEqualTo(queued);
             String receiptPath = queuedResponse.headers().firstValue("Location").orElseThrow();
-            JsonNode receipt = awaitJson(browser, bearer, receiptPath, result -> "accepted".equals(result.get("status").asString()));
+            JsonNode receipt = awaitJson(browser, targetSessionId, receiptPath, result -> "accepted".equals(result.get("status").asString()));
             JsonNode event = nextMessage(sender);
             assertThat(event.get("roomSeq").asString()).isEqualTo("1");
             assertThat(event.get("messageId")).isEqualTo(receipt.get("messageId"));
@@ -977,10 +1063,10 @@ class AuthIntegrationTest {
             assertThat(event.has("userId")).isFalse();
             assertThat(event.get("content").asString()).isEqualTo("你好");
             assertThat(nextMessage(receiver)).isEqualTo(event);
-            failure(browser.sendPath("POST", path, messageBody(id, "已修改"), bearer, true), 409, "MESSAGE_ID_CONFLICT");
-            var otherReceipt = roomResponse(viewer.sendPath("GET", receiptPath, null, viewerBearer, false), 200);
+            failure(browser.sendPath("POST", path, messageBody(id, "已修改"), targetSessionId, true), 409, "MESSAGE_ID_CONFLICT");
+            var otherReceipt = roomResponse(viewer.sendPath("GET", receiptPath, null, viewerSessionId, false), 200);
             assertThat(otherReceipt.get("status").asString()).isEqualTo("unconfirmed");
-            var history = awaitJson(browser, bearer, path + "?afterSeq=0&throughSeq=2",
+            var history = awaitJson(browser, targetSessionId, path + "?afterSeq=0&throughSeq=2",
                     result -> "1".equals(result.get("latestStoredSeq").asString()));
             assertThat(history.get("throughSeq").asString()).isEqualTo("1");
             assertThat(history.get("items").size()).isEqualTo(1);
@@ -988,7 +1074,7 @@ class AuthIntegrationTest {
 
             String deniedId = UUID.randomUUID().toString();
             var limited = browser.sendPath("POST", messagePath(otherRoom, "messages"),
-                    messageBody(deniedId, "不同房间"), bearer, true);
+                    messageBody(deniedId, "不同房间"), targetSessionId, true);
             failure(limited, 429, "MESSAGE_RATE_LIMITED");
             assertThat(limited.headers().firstValue("Retry-After")).hasValueSatisfying(
                     value -> assertThat(Integer.parseInt(value)).isBetween(1, 10));
@@ -997,15 +1083,15 @@ class AuthIntegrationTest {
                 // 该用例关注广播、历史和分页。独立用例验证真实的 10 秒冷却。
                 redis.expire(cooldownKey(), Duration.ZERO);
                 roomResponse(secondTab.sendPath("POST", path, messageBody(UUID.randomUUID().toString(), "下一条"),
-                        bearer, true), 202);
+                        targetSessionId, true), 202);
                 assertThat(nextMessage(sender).get("roomSeq").asString()).isEqualTo(Integer.toString(i + 2));
             }
-            var recent = awaitJson(browser, bearer, path + "?limit=2",
+            var recent = awaitJson(browser, targetSessionId, path + "?limit=2",
                     result -> "5".equals(result.get("latestStoredSeq").asString()));
             assertThat(recent.get("items").get(0).get("roomSeq").asString()).isEqualTo("4");
-            var first = roomResponse(browser.sendPath("GET", path + "?limit=2&afterSeq=0&throughSeq=5", null, bearer, false), 200);
+            var first = roomResponse(browser.sendPath("GET", path + "?limit=2&afterSeq=0&throughSeq=5", null, targetSessionId, false), 200);
             assertThat(first.get("nextAfterSeq").asString()).isEqualTo("2");
-            var second = roomResponse(browser.sendPath("GET", path + "?limit=2&afterSeq=2&throughSeq=5", null, bearer, false), 200);
+            var second = roomResponse(browser.sendPath("GET", path + "?limit=2&afterSeq=2&throughSeq=5", null, targetSessionId, false), 200);
             assertThat(second.get("nextAfterSeq").asString()).isEqualTo("4");
             assertThat(isolated.frames.poll(250, TimeUnit.MILLISECONDS)).isNull();
         } finally {
@@ -1017,14 +1103,14 @@ class AuthIntegrationTest {
     void roomSocketClosesOnSessionReplacementAndFailedRecheck() throws Exception {
         var browser = new Browser();
         JsonNode login = browser.login();
-        String bearer = access(login);
-        String room = createRoomFor(browser, bearer);
-        try (var old = readyRoom(browser, bearer, room)) {
+        String targetSessionId = sessionId(login);
+        String room = createRoomFor(browser, targetSessionId);
+        try (var old = readyRoom(browser, targetSessionId, room)) {
             var next = new Browser();
             JsonNode replacement = next.login();
-            String current = access(replacement);
+            String current = sessionId(replacement);
             failure(browser.sendPath("POST", messagePath(room, "messages"),
-                    messageBody(UUID.randomUUID().toString(), "旧会话"), bearer, true), 401, "AUTH_SESSION_REPLACED");
+                    messageBody(UUID.randomUUID().toString(), "旧会话"), targetSessionId, true), 401, "AUTH_SESSION_INACTIVE");
             assertThat(old.next().get("code").asString()).isEqualTo("AUTH_SESSION_REPLACED");
             assertThat(old.closeCode.get(4, TimeUnit.SECONDS)).isEqualTo(1008);
             try (var unavailable = readyRoom(next, current, room)) {
@@ -1183,8 +1269,8 @@ class AuthIntegrationTest {
     void uncertainKafkaAcknowledgementKeepsCooldownAndCanBeReadWithoutRepublishing() throws Exception {
         var browser = new Browser();
         JsonNode login = browser.login();
-        String bearer = access(login);
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(login);
+        String room = createRoomFor(browser, targetSessionId);
         String endpoint = messagePath(room, "messages");
         String id = UUID.randomUUID().toString();
         var calls = new java.util.concurrent.atomic.AtomicInteger();
@@ -1199,7 +1285,7 @@ class AuthIntegrationTest {
         }).when(producer).publish(org.mockito.ArgumentMatchers.argThat(
                 event -> event != null && id.equals(event.clientMessageId())));
 
-        var unknown = browser.sendPath("POST", endpoint, messageBody(id, "原弹幕"), bearer, true);
+        var unknown = browser.sendPath("POST", endpoint, messageBody(id, "原弹幕"), targetSessionId, true);
         failure(unknown, 503, "MESSAGE_SUBMISSION_UNKNOWN");
         assertThat(unknown.headers().firstValue("Retry-After")).isEmpty();
         var reference = json.readTree(unknown.body());
@@ -1208,17 +1294,17 @@ class AuthIntegrationTest {
         String prefix = MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:message:{" + userId + "}:submit:"
                 + login.get("sessionId").asString() + ":" + room + ":";
         String deniedId = UUID.randomUUID().toString();
-        failure(browser.sendPath("POST", endpoint, messageBody(deniedId, "新弹幕"), bearer, true),
+        failure(browser.sendPath("POST", endpoint, messageBody(deniedId, "新弹幕"), targetSessionId, true),
                 429, "MESSAGE_RATE_LIMITED");
         assertThat(redis.hasKey(prefix + deniedId)).isFalse();
-        failure(browser.sendPath("POST", endpoint, messageBody(id, "改正文"), bearer, true), 409, "MESSAGE_ID_CONFLICT");
+        failure(browser.sendPath("POST", endpoint, messageBody(id, "改正文"), targetSessionId, true), 409, "MESSAGE_ID_CONFLICT");
         redis.opsForHash().put(prefix + id, "leaseUntilMs", "0");
-        var duplicate = browser.sendPath("POST", endpoint, messageBody(id, "原弹幕"), bearer, true);
+        var duplicate = browser.sendPath("POST", endpoint, messageBody(id, "原弹幕"), targetSessionId, true);
         failure(duplicate, 503, "MESSAGE_SUBMISSION_UNKNOWN");
         assertThat(json.readTree(duplicate.body())).isEqualTo(reference);
-        var receipt = awaitJson(browser, bearer, endpoint + "/submissions/" + reference.get("submissionId").asString(),
+        var receipt = awaitJson(browser, targetSessionId, endpoint + "/submissions/" + reference.get("submissionId").asString(),
                 value -> "accepted".equals(value.get("status").asString()));
-        var history = awaitJson(browser, bearer, endpoint,
+        var history = awaitJson(browser, targetSessionId, endpoint,
                 value -> "1".equals(value.get("latestStoredSeq").asString()));
         assertThat(history.get("items").size()).isOne();
         assertThat(history.get("items").get(0).get("messageId")).isEqualTo(receipt.get("messageId"));
@@ -1230,8 +1316,8 @@ class AuthIntegrationTest {
     void transactionalKafkaReplayReturnsCanonicalMessageAndRebuildsReceipts() throws Exception {
         var browser = new Browser();
         JsonNode login = browser.login();
-        String bearer = access(login);
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(login);
+        String room = createRoomFor(browser, targetSessionId);
         UUID session = UUID.fromString(login.get("sessionId").asString());
         String user = Long.toString(userId);
         String client = UUID.randomUUID().toString();
@@ -1251,21 +1337,21 @@ class AuthIntegrationTest {
         }
 
         String prefix = messages + "/submissions/";
-        var accepted = awaitJson(browser, bearer, prefix + first.submissionId(),
+        var accepted = awaitJson(browser, targetSessionId, prefix + first.submissionId(),
                 value -> value.get("status").asString().equals("accepted"));
-        var replay = awaitJson(browser, bearer, prefix + repeat.submissionId(),
+        var replay = awaitJson(browser, targetSessionId, prefix + repeat.submissionId(),
                 value -> value.get("status").asString().equals("accepted"));
         assertThat(replay.get("messageId")).isEqualTo(accepted.get("messageId"));
         assertThat(replay.get("roomSeq").asString()).isEqualTo("1");
         assertThat(replay.get("sentAt")).isEqualTo(accepted.get("sentAt"));
-        var conflict = awaitJson(browser, bearer, prefix + changed.submissionId(),
+        var conflict = awaitJson(browser, targetSessionId, prefix + changed.submissionId(),
                 value -> "rejected".equals(value.get("status").asString()));
         assertThat(conflict.get("code").asString()).isEqualTo("MESSAGE_ID_CONFLICT");
-        var rejection = awaitJson(browser, bearer, prefix + expired.submissionId(),
+        var rejection = awaitJson(browser, targetSessionId, prefix + expired.submissionId(),
                 value -> "rejected".equals(value.get("status").asString()));
         assertThat(rejection.get("code").asString()).isEqualTo("MESSAGE_SUBMISSION_EXPIRED");
 
-        var latest = awaitJson(browser, bearer, messages, value -> value.get("latestStoredSeq").asString().equals("1"));
+        var latest = awaitJson(browser, targetSessionId, messages, value -> value.get("latestStoredSeq").asString().equals("1"));
         assertThat(latest.get("items").size()).isOne();
         assertThat(latest.get("items").get(0).get("senderName").asString()).isEqualTo(username);
 
@@ -1274,15 +1360,15 @@ class AuthIntegrationTest {
         redis.delete(receiptKey);
         redis.delete(MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:message:receipt-projection:" + MESSAGE_TEST_NAMESPACE);
         maintenance.restoreReceipts();
-        assertThat(awaitJson(browser, bearer, prefix + first.submissionId(),
+        assertThat(awaitJson(browser, targetSessionId, prefix + first.submissionId(),
                 value -> value.get("status").asString().equals("accepted"))).isEqualTo(accepted);
         assertThat(redis.getExpire(receiptKey)).isBetween(1740L, 1800L);
 
         String wrongRoom = messagePath(UUID.randomUUID().toString(), "messages/submissions/" + first.submissionId());
-        assertThat(roomResponse(browser.sendPath("GET", wrongRoom, null, bearer, false), 200)
+        assertThat(roomResponse(browser.sendPath("GET", wrongRoom, null, targetSessionId, false), 200)
                 .get("status").asString()).isEqualTo("unconfirmed");
         var newBrowser = new Browser();
-        String replacement = access(newBrowser.login());
+        String replacement = sessionId(newBrowser.login());
         assertThat(roomResponse(newBrowser.sendPath("GET", prefix + first.submissionId(), null, replacement, false), 200)
                 .get("status").asString()).isEqualTo("unconfirmed");
     }
@@ -1290,16 +1376,16 @@ class AuthIntegrationTest {
     @Test
     void historyAllowsSparsePagesAndCleanUpByAcceptanceTime() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         String path = messagePath(room, "messages");
-        var empty = roomResponse(browser.sendPath("GET", path, null, bearer, false), 200);
+        var empty = roomResponse(browser.sendPath("GET", path, null, targetSessionId, false), 200);
         assertThat(empty.get("latestStoredSeq").asString()).isEqualTo("0");
         assertThat(empty.get("throughSeq").asString()).isEqualTo("0");
         assertThat(empty.get("items").size()).isZero();
         for (String query : List.of("?limit=0", "?afterSeq=01", "?throughSeq=1", "?limit=1&limit=2", "?other=a",
                 "?afterSeq=9223372036854775807", "?afterSeq=5&throughSeq=2")) {
-            failure(browser.sendPath("GET", path + query, null, bearer, false), 400, "INVALID_REQUEST");
+            failure(browser.sendPath("GET", path + query, null, targetSessionId, false), 400, "INVALID_REQUEST");
         }
 
         var high = historyEvent(room, 103, UUID.randomUUID(), "先到", Instant.now());
@@ -1307,21 +1393,21 @@ class AuthIntegrationTest {
         var middle = historyEvent(room, 102, UUID.randomUUID(), "稍晚", Instant.now());
         history.append(List.of(new HistoryRecord(high, 0)));
         String range = path + "?afterSeq=100&throughSeq=103";
-        var sparse = roomResponse(browser.sendPath("GET", range, null, bearer, false), 200);
+        var sparse = roomResponse(browser.sendPath("GET", range, null, targetSessionId, false), 200);
         assertThat(sparse.get("items").get(0).get("roomSeq").asString()).isEqualTo("103");
         assertThat(sparse.get("items").size()).isOne();
         assertThat(sparse.get("nextAfterSeq").isNull()).isTrue();
         assertThat(history.append(List.of(new HistoryRecord(late, 1), new HistoryRecord(high, 2),
                 new HistoryRecord(middle, 3))).inserted()).containsExactly(late, middle);
-        var first = roomResponse(browser.sendPath("GET", range + "&limit=1", null, bearer, false), 200);
+        var first = roomResponse(browser.sendPath("GET", range + "&limit=1", null, targetSessionId, false), 200);
         assertThat(first.get("nextAfterSeq").asString()).isEqualTo("101");
         assertThat(first.get("throughSeq").asString()).isEqualTo("103");
         assertThat(first.get("latestStoredSeq").asString()).isEqualTo("103");
-        var bounded = roomResponse(browser.sendPath("GET", path + "?afterSeq=101&throughSeq=102", null, bearer, false), 200);
+        var bounded = roomResponse(browser.sendPath("GET", path + "?afterSeq=101&throughSeq=102", null, targetSessionId, false), 200);
         assertThat(bounded.get("items").get(0).get("roomSeq").asString()).isEqualTo("102");
         assertThat(bounded.get("throughSeq").asString()).isEqualTo("102");
         assertThat(bounded.get("latestStoredSeq").asString()).isEqualTo("103");
-        var pastEnd = roomResponse(browser.sendPath("GET", path + "?afterSeq=104", null, bearer, false), 200);
+        var pastEnd = roomResponse(browser.sendPath("GET", path + "?afterSeq=104", null, targetSessionId, false), 200);
         assertThat(pastEnd.get("items").size()).isZero();
         assertThat(pastEnd.get("throughSeq").asString()).isEqualTo("103");
 
@@ -1329,19 +1415,19 @@ class AuthIntegrationTest {
         var expired = historyEvent(room, 103, high.messageId(), high.content(), Instant.now().minus(Duration.ofHours(24)));
         jdbc.update("UPDATE room_messages SET sent_at = ? WHERE room_id = ? AND room_seq = 103",
                 java.time.LocalDateTime.ofInstant(Instant.parse(expired.sentAt()), java.time.ZoneOffset.UTC), room);
-        var beforeCleanup = roomResponse(browser.sendPath("GET", path, null, bearer, false), 200);
+        var beforeCleanup = roomResponse(browser.sendPath("GET", path, null, targetSessionId, false), 200);
         assertThat(beforeCleanup.get("items").size()).isEqualTo(2);
         history.clean(() -> false);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM room_messages WHERE room_id = ?", Integer.class, room))
                 .isEqualTo(3);
         history.clean(() -> true);
         assertThat(history.append(List.of(new HistoryRecord(expired, 4))).inserted()).isEmpty();
-        var oldCursor = roomResponse(browser.sendPath("GET", path + "?afterSeq=0", null, bearer, false), 200);
+        var oldCursor = roomResponse(browser.sendPath("GET", path + "?afterSeq=0", null, targetSessionId, false), 200);
         assertThat(oldCursor.get("items").size()).isEqualTo(2);
         assertThat(oldCursor.get("latestStoredSeq").asString()).isEqualTo("103");
         jdbc.update("UPDATE room_messages SET sent_at = UTC_TIMESTAMP(3) - INTERVAL 25 HOUR WHERE room_id = ?", room);
         history.clean(() -> true);
-        var fullyExpired = roomResponse(browser.sendPath("GET", path, null, bearer, false), 200);
+        var fullyExpired = roomResponse(browser.sendPath("GET", path, null, targetSessionId, false), 200);
         assertThat(fullyExpired.get("items").size()).isZero();
         assertThat(fullyExpired.get("latestStoredSeq").asString()).isEqualTo("103");
     }
@@ -1349,13 +1435,13 @@ class AuthIntegrationTest {
     @Test
     void historyPagesBackwardAcrossMissingAndExpiredSequences() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         var otherBrowser = new Browser();
         String otherName = registrationName("History_");
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
                 + " SELECT ?, password_hash, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3) FROM users WHERE id = ?", otherName, userId);
-        String otherRoom = createRoomFor(otherBrowser, access(otherBrowser.login(otherName)));
+        String otherRoom = createRoomFor(otherBrowser, sessionId(otherBrowser.login(otherName)));
         String path = messagePath(room, "messages");
         Instant now = Instant.now();
         var records = IntStream.rangeClosed(1, 203).filter(seq -> seq != 102)
@@ -1366,14 +1452,14 @@ class AuthIntegrationTest {
         jdbc.update("UPDATE room_messages SET sent_at = UTC_TIMESTAMP(3) - INTERVAL 24 HOUR"
                 + " WHERE room_id = ? AND room_seq = 1", room);
 
-        var recent = roomResponse(browser.sendPath("GET", path, null, bearer, false), 200);
+        var recent = roomResponse(browser.sendPath("GET", path, null, targetSessionId, false), 200);
         assertThat(recent.get("items").size()).isEqualTo(100);
         assertThat(recent.get("items").get(0).get("roomSeq").asString()).isEqualTo("104");
         assertThat(recent.get("items").get(99).get("roomSeq").asString()).isEqualTo("203");
         assertThat(recent.get("nextBeforeSeq").asString()).isEqualTo("104");
         assertThat(recent.get("nextAfterSeq").isNull()).isTrue();
 
-        var older = roomResponse(browser.sendPath("GET", path + "?beforeSeq=104", null, bearer, false), 200);
+        var older = roomResponse(browser.sendPath("GET", path + "?beforeSeq=104", null, targetSessionId, false), 200);
         assertThat(older.get("items").size()).isEqualTo(100);
         var actual = IntStream.range(0, 100)
                 .mapToObj(i -> older.get("items").get(i).get("roomSeq").asString()).toList();
@@ -1384,33 +1470,33 @@ class AuthIntegrationTest {
         assertThat(older.get("latestStoredSeq").asString()).isEqualTo("203");
         assertThat(older.get("nextAfterSeq").isNull()).isTrue();
 
-        var last = roomResponse(browser.sendPath("GET", path + "?beforeSeq=3&limit=1", null, bearer, false), 200);
+        var last = roomResponse(browser.sendPath("GET", path + "?beforeSeq=3&limit=1", null, targetSessionId, false), 200);
         assertThat(last.get("items").size()).isOne();
         assertThat(last.get("items").get(0).get("roomSeq").asString()).isEqualTo("2");
         assertThat(last.get("nextBeforeSeq").isNull()).isTrue();
         for (String boundary : List.of("1", "2")) {
-            var empty = roomResponse(browser.sendPath("GET", path + "?beforeSeq=" + boundary, null, bearer, false), 200);
+            var empty = roomResponse(browser.sendPath("GET", path + "?beforeSeq=" + boundary, null, targetSessionId, false), 200);
             assertThat(empty.get("items").size()).isZero();
             assertThat(empty.get("nextBeforeSeq").isNull()).isTrue();
             assertThat(empty.get("nextAfterSeq").isNull()).isTrue();
         }
-        var gap = roomResponse(browser.sendPath("GET", path + "?beforeSeq=102&limit=1", null, bearer, false), 200);
+        var gap = roomResponse(browser.sendPath("GET", path + "?beforeSeq=102&limit=1", null, targetSessionId, false), 200);
         assertThat(gap.get("items").get(0).get("roomSeq").asString()).isEqualTo("101");
         for (String query : List.of("?beforeSeq=0", "?beforeSeq=-1", "?beforeSeq=01", "?beforeSeq=abc",
                 "?beforeSeq=9223372036854775807", "?beforeSeq=3&beforeSeq=4",
                 "?beforeSeq=3&afterSeq=0", "?beforeSeq=3&throughSeq=10", "?beforeSeq=3&limit=101")) {
-            failure(browser.sendPath("GET", path + query, null, bearer, false), 400, "INVALID_REQUEST");
+            failure(browser.sendPath("GET", path + query, null, targetSessionId, false), 400, "INVALID_REQUEST");
         }
     }
 
     @Test
     void historyProgressOnlyNotifiesIncreasesAndRespectsPartitionBlocks() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         String path = messagePath(room, "messages");
         String topic = MESSAGE_TEST_NAMESPACE + ".liveflow.room-message.accepted.v1";
-        try (var socket = readyRoom(browser, bearer, room)) {
+        try (var socket = readyRoom(browser, targetSessionId, room)) {
             var high = historyEvent(room, 103, UUID.randomUUID(), "先到", Instant.now());
             var late = historyEvent(room, 101, UUID.randomUUID(), "晚到", Instant.now());
             history.append(List.of(new HistoryRecord(high, 0)));
@@ -1428,8 +1514,8 @@ class AuthIntegrationTest {
                     VALUES (?, ?, ?, 'OFFSET_OUT_OF_RANGE', 0, 'fixture', UTC_TIMESTAMP(3))
                     """, historyGroup(), topic, partition(room));
             try {
-                failure(browser.sendPath("GET", path, null, bearer, false), 503, "ROOM_MESSAGES_UNAVAILABLE");
-                failure(browser.sendPath("GET", path + "?beforeSeq=103", null, bearer, false), 503,
+                failure(browser.sendPath("GET", path, null, targetSessionId, false), 503, "ROOM_MESSAGES_UNAVAILABLE");
+                failure(browser.sendPath("GET", path + "?beforeSeq=103", null, targetSessionId, false), 503,
                         "ROOM_MESSAGES_UNAVAILABLE");
                 assertThat(history.progress(List.of(room))).isEmpty();
             } finally {
@@ -1442,8 +1528,8 @@ class AuthIntegrationTest {
     @Test
     void historySkipsSingleConflictsWithoutPausingEitherRoom() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         String secondRoom = matchingRoom(room, true);
         String account = registrationName("Hist_");
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
@@ -1472,10 +1558,10 @@ class AuthIntegrationTest {
                 publishHistory(producer, event);
             }
         }
-        var storedB = awaitJson(browser, bearer, messagePath(secondRoom, "messages"),
+        var storedB = awaitJson(browser, targetSessionId, messagePath(secondRoom, "messages"),
                 page -> "1".equals(page.get("latestStoredSeq").asString()));
         assertThat(storedB.get("items").get(0).get("content").asString()).isEqualTo("B 继续");
-        var storedA = roomResponse(browser.sendPath("GET", messagePath(room, "messages"), null, bearer, false), 200);
+        var storedA = roomResponse(browser.sendPath("GET", messagePath(room, "messages"), null, targetSessionId, false), 200);
         assertThat(storedA.get("items").size()).isEqualTo(3);
         assertThat(storedA.get("items").get(0).get("messageId").asString()).isEqualTo(original.messageId().toString());
         assertThat(storedA.get("items").get(1).get("content").asString()).isEqualTo("A 继续");
@@ -1511,8 +1597,8 @@ class AuthIntegrationTest {
     @Test
     void historyResumesAfterFailedWriteAndLostCommitConfirmation() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         var event = historyEvent(room, 1, UUID.randomUUID(), "只落库一次", Instant.now());
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
         var firstFailure = new java.util.concurrent.CountDownLatch(1);
@@ -1604,12 +1690,12 @@ class AuthIntegrationTest {
     @Test
     void retriesUnconfirmedRedisPublishWithTheSameMessageAndKeepsOtherRoomsIndependent() throws Exception {
         var browser = new Browser();
-        String bearer = access(browser.login());
-        String room = createRoomFor(browser, bearer);
+        String targetSessionId = sessionId(browser.login());
+        String room = createRoomFor(browser, targetSessionId);
         String channel = MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:" + room + ":messages:v1";
         var publishCount = new java.util.concurrent.atomic.AtomicInteger();
 
-        try (var socket = readyRoom(browser, bearer, room)) {
+        try (var socket = readyRoom(browser, targetSessionId, room)) {
             doAnswer(invocation -> {
                 // Redis 已实际发布。本地只丢失调用结果，消费者不能提交该批进度。
                 Object receivers = invocation.callRealMethod();
@@ -1620,12 +1706,12 @@ class AuthIntegrationTest {
             }).when(redis).convertAndSend(eq(channel), anyString());
 
             var submitted = browser.sendPath("POST", messagePath(room, "messages"),
-                    messageBody(UUID.randomUUID().toString(), "同一正式弹幕"), bearer, true);
+                    messageBody(UUID.randomUUID().toString(), "同一正式弹幕"), targetSessionId, true);
             assertThat(submitted.statusCode()).isEqualTo(202);
             var first = nextMessage(socket);
             assertThat(nextMessage(socket)).isEqualTo(first);
             assertThat(publishCount.get()).isEqualTo(2);
-            var stored = awaitJson(browser, bearer, messagePath(room, "messages"),
+            var stored = awaitJson(browser, targetSessionId, messagePath(room, "messages"),
                     page -> "1".equals(page.get("latestStoredSeq").asString()));
             assertThat(stored.get("items").size()).isOne();
         }
@@ -1658,18 +1744,18 @@ class AuthIntegrationTest {
         return json.writeValueAsString(Map.of("clientMessageId", id, "content", content));
     }
 
-    private String createRoomFor(Browser browser, String bearer) throws Exception {
-        return roomResponse(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("测试房间"), bearer, true), 201)
+    private String createRoomFor(Browser browser, String targetSessionId) throws Exception {
+        return roomResponse(browser.sendPath("POST", ROOM_CREATE_PATH, roomBody("测试房间"), targetSessionId, true), 201)
                 .get("roomId").asString();
     }
 
-    private String ticket(Browser browser, String bearer, String roomId) throws Exception {
-        return roomResponse(browser.sendPath("POST", messagePath(roomId, "ws-ticket"), null, bearer, true), 200)
+    private String ticket(Browser browser, String targetSessionId, String roomId) throws Exception {
+        return roomResponse(browser.sendPath("POST", messagePath(roomId, "ws-ticket"), null, targetSessionId, true), 200)
                 .get("ticket").asString();
     }
 
-    private SocketClient readyRoom(Browser browser, String bearer, String roomId) throws Exception {
-        String issued = ticket(browser, bearer, roomId);
+    private SocketClient readyRoom(Browser browser, String targetSessionId, String roomId) throws Exception {
+        String issued = ticket(browser, targetSessionId, roomId);
         SocketClient socket = connectRoom();
         socket.authenticate(issued).get(3, TimeUnit.SECONDS);
         var ready = socket.next();
@@ -1769,22 +1855,14 @@ class AuthIntegrationTest {
         assertThat(json.readTree(response.body()).get("code").asString()).isEqualTo(code);
     }
 
-    private static String access(JsonNode body) {
-        return body.get("accessToken").asString();
-    }
-
-    private String expiredToken(String sessionId) {
-        Instant now = Instant.now();
-        var encoder = NimbusJwtEncoder.withSecretKey(new SecretKeySpec(KEY, "HmacSHA256")).build();
-        var claims = JwtClaimsSet.builder().issuer("liveflow").audience(List.of("liveflow-api"))
-                .subject(Long.toString(userId)).claim("sid", sessionId)
-                .issuedAt(now.minusSeconds(20)).expiresAt(now.minusSeconds(5)).build();
-        return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims))
-                .getTokenValue();
+    private static String sessionId(JsonNode body) {
+        return body.get("sessionId").asString();
     }
 
     private final class Browser {
         final Map<String, String> cookies = new HashMap<>();
+        String preCsrf;
+        String sessionToken;
 
         JsonNode login() throws Exception {
             return login(username);
@@ -1799,31 +1877,35 @@ class AuthIntegrationTest {
             String body = credentials(name, suppliedPassword);
             var response = send("POST", "login", body, null, true);
             assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
-            assertThat(cookies).containsKey(SESSION_CSRF);
-            return json.readTree(response.body());
+            var summary = json.readTree(response.body());
+            sessionCsrf(sessionId(summary));
+            return summary;
         }
 
         void csrf() throws Exception {
-            assertThat(send("GET", "csrf?scope=pre-auth", null, null, false).statusCode()).isEqualTo(204);
-            assertThat(cookies).containsKeys(PRE_SESSION, PRE_CSRF);
+            var response = send("GET", "csrf?scope=pre-auth", null, null, false);
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+            assertThat(cookies).containsKey(PRE_SESSION);
+            assertThat(preCsrf).hasSize(43);
         }
 
-        void sessionCsrf(String bearer) throws Exception {
-            assertThat(send("GET", "csrf?scope=session", null, bearer, false).statusCode()).isEqualTo(204);
-            assertThat(cookies).containsKey(SESSION_CSRF);
+        void sessionCsrf(String targetSessionId) throws Exception {
+            var response = send("GET", "csrf?scope=session", null, targetSessionId, false);
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+            assertThat(sessionToken).hasSize(43);
         }
 
-        HttpResponse<String> send(String method, String path, String body, String bearer, boolean csrf)
+        HttpResponse<String> send(String method, String path, String body, String targetSessionId, boolean csrf)
                 throws Exception {
-            return sendPath(method, "/api/v1/auth/" + path, body, bearer, csrf);
+            return sendPath(method, "/api/v1/auth/" + path, body, targetSessionId, csrf);
         }
 
-        HttpResponse<String> sendPath(String method, String path, String body, String bearer, boolean csrf)
+        HttpResponse<String> sendPath(String method, String path, String body, String targetSessionId, boolean csrf)
                 throws Exception {
-            return sendPath(method, path, body, bearer, csrf, Map.of());
+            return sendPath(method, path, body, targetSessionId, csrf, Map.of());
         }
 
-        HttpResponse<String> sendPath(String method, String path, String body, String bearer, boolean csrf,
+        HttpResponse<String> sendPath(String method, String path, String body, String targetSessionId, boolean csrf,
                 Map<String, String> headers) throws Exception {
             var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path));
             headers.forEach(request::header);
@@ -1833,11 +1915,11 @@ class AuthIntegrationTest {
             }
             if (csrf) {
                 boolean anonymousWrite = path.equals("/api/v1/auth/login") || path.equals("/api/v1/auth/register");
-                String value = cookies.get(anonymousWrite ? PRE_CSRF : SESSION_CSRF);
-                if (value != null) request.header("X-XSRF-TOKEN", value);
+                String value = anonymousWrite ? preCsrf : sessionToken;
+                if (value != null) request.header("X-CSRF-TOKEN", value);
             }
-            if (bearer != null) {
-                request.header("Authorization", "Bearer " + bearer);
+            if (targetSessionId != null) {
+                request.header("X-Session-Id", targetSessionId);
             }
             if (body != null) {
                 request.header("Content-Type", "application/json");
@@ -1853,6 +1935,11 @@ class AuthIntegrationTest {
                 } else {
                     cookies.put(parts[0], parts[1]);
                 }
+            }
+            if (response.statusCode() == 200 && path.equals("/api/v1/auth/csrf?scope=pre-auth")) {
+                preCsrf = json.readTree(response.body()).get("token").asString();
+            } else if (response.statusCode() == 200 && path.equals("/api/v1/auth/csrf?scope=session")) {
+                sessionToken = json.readTree(response.body()).get("token").asString();
             }
             return response;
         }

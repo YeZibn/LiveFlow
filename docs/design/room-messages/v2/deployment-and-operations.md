@@ -7,7 +7,7 @@
 | 环境 | Kafka 与状态 | 数据与接入 |
 | --- | --- | --- |
 | 本地与单实例压测 | 1 个 Broker，业务和内部 Topic 1 副本；Streams 初始使用 1 个线程 | 本机 Compose；Vite 转发 `/api` 与 `/ws`，使用已配置的浏览器来源 |
-| 三实例联调 | 3 个应用 JVM 共享既有 Topic、消费组和 6 个分区，各自持有 Streams 状态目录 | 同源代理连接三个后端，统一 Redis、MySQL 和 JWT 签名配置 |
+| 三实例联调 | 3 个应用 JVM 共享既有 Topic、消费组和 6 个分区，各自持有 Streams 状态目录 | 同源代理连接三个后端，统一 Redis、MySQL 和 CSRF 可信来源配置 |
 | 生产部署基线 | 3 副本、至少 2 个同步副本；业务 Producer `acks=all`，Streams 状态目录使用持久卷或按 changelog 重建 | 同源 TLS 代理，保留升级与空闲连接超时设置；MySQL 与 Redis 采用独立资源配额 |
 
 生产 Redis 如共用认证与弹幕业务，应分别观测命令延迟和连接预算。Pub/Sub 使用独立连接，避免订阅生命周期占用普通命令连接。生产 Kafka 的认证和 Redis 环境前缀由部署配置提供。 [Kafka Topic 参数](https://kafka.apache.org/43/configuration/topic-configs/) · [Redis Pub/Sub 环境隔离](https://redis.io/docs/latest/develop/pubsub/#database--scoping) · [现有本地启动说明](../../../../README.md#本地启动)
@@ -22,7 +22,7 @@
 | --- | --- |
 | `LIVEFLOW_INSTANCE_ID`、`LIVEFLOW_CLUSTER_MEMBER_IDS` | 分别表示本机唯一标识与同一环境的成员标识。联调可用 `a`、`b`、`c`，三台使用同一份成员清单。单实例缺省成员为 `local`。 |
 | `LIVEFLOW_PORT`、`LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY` | 同机三个进程须用不同的端口和目录。示例端口 `18081`、`18082`、`18083`。 |
-| MySQL、Redis、Kafka、JWT | 三台指向同一套服务并使用相同的 JWT 签名密钥、Redis 环境名、Kafka 命名空间、Streams 应用 ID 和 Group ID。 |
+| MySQL、Redis、Kafka、CSRF | 三台指向同一套服务并使用相同的可信来源配置、Redis 环境名、Kafka 命名空间、Streams 应用 ID 和 Group ID。 |
 | `LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN` | 代理对外域名和协议对应的浏览器 Origin。生产使用 HTTPS 与安全 Cookie。 |
 | `LIVEFLOW_FORWARD_HEADERS_STRATEGY`、`LIVEFLOW_TRUSTED_PROXY_REGEX` | 启用受信转发头时，前者设为 `native`，后者匹配能直连后端的代理来源。缺省只信任回环地址，后端应仅在受控网络接受代理流量。 |
 | `LIVEFLOW_ROOM_MESSAGES_SNAPSHOT_FRESHNESS`、`LIVEFLOW_ROOM_MESSAGES_HANDOFF_GRACE`、`LIVEFLOW_ROOM_MESSAGES_BACKLOG_LIMIT` | 联调起点依次为 12 秒、8 秒和 2 分钟。交接窗口不超过快照有效期，积压阈值为正式接收的 12 分钟期限留出恢复余量。 |

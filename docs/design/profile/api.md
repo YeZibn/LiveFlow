@@ -2,16 +2,16 @@
 
 ## 公共约定
 
-调用方为 LiveFlow 同源 Vue 客户端。两条路由都要求 `Authorization: Bearer <accessToken>`。安全过滤链验证 JWT 和 Redis 当前会话，Controller 从可信 JWT 的 `sub` 取得账号 ID。接口只访问本人的资料。成功响应使用 `application/json`，并带有 `Cache-Control: no-store`。 [模块设计](design.md) · [认证公共约定](../auth/api.md#公共约定)
+调用方为 LiveFlow 同源 Vue 客户端。两条路由均验证 Session Cookie 和 `X-Session-Id`。Controller 从可信会话取得账号 ID。接口只访问本人的资料。成功响应使用 `application/json`，并带有 `Cache-Control: no-store`。 [模块设计](design.md) · [认证公共约定](../auth/api.md#公共约定)
 
-更新请求发送 `Content-Type: application/json`，沿用 认证态 CSRF Cookie 和 `X-XSRF-TOKEN` 请求头。前端请求层应支持 `PUT` 并附加 CSRF 请求头。登录身份的建立和页面恢复继续使用现有 `/auth/me` 流程。 [Cookie 与 CSRF](../auth/api.md#cookie-与-csrf)
+更新请求发送 `Content-Type: application/json`，使用 `X-CSRF-TOKEN` 请求头提交认证态令牌。前端请求层应支持 `PUT` 并附加 CSRF 请求头。登录身份的建立和页面恢复继续使用现有 `/auth/me` 流程。 [Cookie 与 CSRF](../auth/api.md#cookie-与-csrf)
 
 ## 路由
 
 | 方法与路径 | 请求 | 成功结果 |
 | --- | --- | --- |
-| `GET /api/v1/users/me/profile` | Bearer，无请求体 | `200`，返回当前账号资料或默认资料 |
-| `PUT /api/v1/users/me/profile` | Bearer、CSRF、完整资料 JSON | `200`，返回保存并规范化后的资料 |
+| `GET /api/v1/users/me/profile` | Session Cookie、会话头，无请求体 | `200`，返回当前账号资料或默认资料 |
+| `PUT /api/v1/users/me/profile` | Session Cookie、会话头、CSRF、完整资料 JSON | `200`，返回保存并规范化后的资料 |
 
 ## 读取资料
 
@@ -66,8 +66,9 @@
 | HTTP | 错误码 | 触发条件与客户端处理 |
 | --- | --- | --- |
 | `400` | `INVALID_REQUEST` | 请求体结构、字段类型或字段规则校验失败。保留输入并提示修改。 |
-| `401` | `AUTH_REQUIRED`、`AUTH_ACCESS_INVALID`、`AUTH_ACCESS_EXPIRED`、`AUTH_SESSION_INACTIVE`、`AUTH_SESSION_REPLACED` | 沿用认证错误定义。账号已不存在时按会话失效处理。明确的 Access Token 过期可走一次同会话续期与重发。 |
+| `401` | `AUTH_REQUIRED`、`AUTH_SESSION_INACTIVE` | 沿用认证错误定义。账号已不存在时按会话失效处理。 |
 | `403` | `AUTH_CSRF_INVALID` | 保存请求的 CSRF 凭证缺失或不匹配。保留表单，重新获取 CSRF 后允许用户提交。 |
+| `409` | `AUTH_SESSION_CHANGED` | 页面操作目标已变化。重新载入身份，原表单不自动提交。 |
 | `503` | `AUTH_SERVICE_UNAVAILABLE` | 认证依赖不可用。沿用认证模块错误语义。 |
 | `503` | `PROFILE_SERVICE_UNAVAILABLE` | 资料读取或保存遇到存储故障。读取可重试。保存保留原输入，结果不明确时先读取确认。 |
 

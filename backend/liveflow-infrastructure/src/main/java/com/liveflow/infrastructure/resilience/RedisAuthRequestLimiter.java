@@ -48,6 +48,12 @@ public class RedisAuthRequestLimiter implements AuthRequestLimiter {
                 Integer.toString(settings.registrationWindowSeconds()), Integer.toString(settings.registrationMax()));
     }
 
+    @Override
+    public void checkAnonymousSessionLimit(String source) {
+        check(ANONYMOUS_SESSION, List.of("liveflow:auth:csrf-pre:source:" + source),
+                Integer.toString(settings.anonymousWindowSeconds()), Integer.toString(settings.anonymousMax()));
+    }
+
     /**
      * @param policy 要记录的认证策略
      * @param keys 一起裁决的计数键

@@ -5,7 +5,7 @@ import MyRoom from '../room/MyRoom.vue'
 import { avatarOptions, readProfile, saveProfile, type ProfileForm, type UserProfile } from './profileClient'
 
 const props = defineProps<{
-  withAccess: <T>(call: (access: string) => Promise<T>) => Promise<T>
+  withSession: <T>(call: (sessionId: string) => Promise<T>) => Promise<T>
   authBusy: boolean
   authError: string
 }>()
@@ -33,7 +33,7 @@ async function loadProfile() {
   loading.value = true
   error.value = ''
   try {
-    const current = await props.withAccess(readProfile)
+    const current = await props.withSession(readProfile)
     // 同会话校验由认证层完成。这里只为仍挂载的主页更新状态。
     if (active) {
       profile.value = current
@@ -67,7 +67,7 @@ function closeEditor() {
 }
 
 /**
- * 保存当前草稿，使用同一个输入快照完成可能发生的令牌续期重发。
+ * 按提交时的页面会话和表单快照保存资料。
  * @returns 成功更新展示或保留草稿和失败提示后完成
  */
 async function submitProfile() {
@@ -79,7 +79,7 @@ async function submitProfile() {
   uncertain.value = false
   confirmed.value = false
   try {
-    const saved = await props.withAccess(access => saveProfile(access, submitted))
+    const saved = await props.withSession(sessionId => saveProfile(sessionId, submitted))
     if (active) {
       profile.value = saved
       closeEditor()
@@ -174,7 +174,7 @@ async function submitProfile() {
       <p class="ui-feedback ui-feedback--error" role="alert">{{ error }}</p>
       <button class="ui-button" type="button" :disabled="loading || authBusy" @click="loadProfile">重试读取</button>
     </template>
-    <MyRoom :with-access="withAccess" :auth-busy="authBusy" />
+    <MyRoom :with-session="withSession" :auth-busy="authBusy" />
   </section>
 </template>
 

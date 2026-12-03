@@ -51,13 +51,13 @@ function roomUrl(roomId: string) {
 }
 
 /**
- * @param access 当前会话的 Access Token
+ * @param sessionId 页面当前的会话标识
  * @param roomId 已加载房间的 UUID
  * @returns 一次性连接票据和有效期
  * @throws ApiRequestError 会话、房间、存储或响应无效
  */
-export async function requestRoomTicket(access: string, roomId: string): Promise<TicketResponse> {
-  const result = await requestJson<TicketResponse>(`${roomUrl(roomId)}/ws-ticket`, { method: 'POST', access })
+export async function requestRoomTicket(sessionId: string, roomId: string): Promise<TicketResponse> {
+  const result = await requestJson<TicketResponse>(`${roomUrl(roomId)}/ws-ticket`, { method: 'POST', sessionId })
   if (typeof result.ticket !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(result.ticket)
     || !Number.isInteger(result.expiresIn) || result.expiresIn <= 0) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '连接票据响应无效。')
@@ -66,14 +66,14 @@ export async function requestRoomTicket(access: string, roomId: string): Promise
 }
 
 /**
- * @param access 当前会话的 Access Token
+ * @param sessionId 页面当前的会话标识
  * @param roomId 已加载房间的 UUID
  * @param body 单次发送的输入快照及客户端标识
  * @returns Broker 确认的预约及可查询的截止时间
  * @throws ApiRequestError 提交遭拒或发送结果无法确认
  */
-export async function sendRoomMessage(access: string, roomId: string, body: MessageSubmission): Promise<QueuedSubmission> {
-  const result = await requestJson<QueuedSubmission>(`${roomUrl(roomId)}/messages`, { method: 'POST', access, body })
+export async function sendRoomMessage(sessionId: string, roomId: string, body: MessageSubmission): Promise<QueuedSubmission> {
+  const result = await requestJson<QueuedSubmission>(`${roomUrl(roomId)}/messages`, { method: 'POST', sessionId, body })
   if (result.status !== 'queued' || !isUuid(result.submissionId) || !isTimestamp(result.receiptExpiresAt)) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '发送结果无法确认。')
   }
@@ -94,15 +94,15 @@ export function unknownSubmissionReceipt(failure: unknown): SubmissionReceiptRef
 }
 
 /**
- * @param access 当前会话的 Access Token
+ * @param sessionId 页面当前的会话标识
  * @param roomId 房间 UUID
  * @param id 从提交响应取得的预约标识
  * @returns 该会话可见的预约结果
  * @throws ApiRequestError 查询失败或回执无效
  */
-export async function requestMessageReceipt(access: string, roomId: string, id: string): Promise<MessageReceipt> {
+export async function requestMessageReceipt(sessionId: string, roomId: string, id: string): Promise<MessageReceipt> {
   const result = await requestJson<MessageReceipt>(
-    `${roomUrl(roomId)}/messages/submissions/${encodeURIComponent(id)}`, { access })
+    `${roomUrl(roomId)}/messages/submissions/${encodeURIComponent(id)}`, { sessionId })
   if (result.submissionId === id && (result.status === 'unconfirmed'
     || (result.status === 'accepted' && isUuid(result.messageId) && isSequence(result.roomSeq) && result.roomSeq !== '0'
       && isTimestamp(result.sentAt))
@@ -114,13 +114,13 @@ export async function requestMessageReceipt(access: string, roomId: string, id: 
 
 /**
  * 读取一页历史，允许空页和序号缺口。省略游标时读取最近一页。
- * @param access 当前会话的 Access Token
+ * @param sessionId 页面当前的会话标识
  * @param roomId 当前房间 UUID
  * @param cursor 可选的向上排他游标或向后补拉范围
  * @returns 同一快照中的消息、最大落库序号和对应方向的下一页游标
  * @throws ApiRequestError 历史无法读取或响应无效
  */
-export async function requestRoomHistory(access: string, roomId: string, cursor?: HistoryCursor): Promise<HistoryPage> {
+export async function requestRoomHistory(sessionId: string, roomId: string, cursor?: HistoryCursor): Promise<HistoryPage> {
   const params = new URLSearchParams()
   const before = cursor && 'beforeSeq' in cursor ? cursor.beforeSeq : undefined
   const range = cursor && 'afterSeq' in cursor ? cursor : undefined
@@ -130,7 +130,7 @@ export async function requestRoomHistory(access: string, roomId: string, cursor?
     if (range.throughSeq !== undefined) params.set('throughSeq', range.throughSeq)
   }
   const path = `${roomUrl(roomId)}/messages`
-  const page = await requestJson<HistoryPage>(cursor ? `${path}?${params}` : path, { access })
+  const page = await requestJson<HistoryPage>(cursor ? `${path}?${params}` : path, { sessionId })
   if (!isObject(page) || !Array.isArray(page.items) || page.items.length > 100 || !page.items.every(isMessage)
     || !isSequence(page.latestStoredSeq) || !isSequence(page.throughSeq)) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '历史响应无效。')

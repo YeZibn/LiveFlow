@@ -15,8 +15,7 @@ public record AuthHttpError(String code, String message) {
     public static HttpStatus status(Code code) {
         return switch (code) {
             case INVALID_REQUEST -> HttpStatus.BAD_REQUEST;
-            case AUTH_INVALID_CREDENTIALS, AUTH_REQUIRED, AUTH_ACCESS_INVALID, AUTH_ACCESS_EXPIRED,
-                    AUTH_SESSION_INACTIVE, AUTH_SESSION_REPLACED, AUTH_REFRESH_INVALID, AUTH_REFRESH_REUSED ->
+            case AUTH_INVALID_CREDENTIALS, AUTH_REQUIRED, AUTH_SESSION_INACTIVE, AUTH_SESSION_REPLACED ->
                     HttpStatus.UNAUTHORIZED;
             case AUTH_CSRF_INVALID -> HttpStatus.FORBIDDEN;
             case AUTH_SESSION_CHANGED, AUTH_USERNAME_ALREADY_EXISTS -> HttpStatus.CONFLICT;

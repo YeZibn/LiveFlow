@@ -1,17 +1,21 @@
 # 账号注册与登录认证 V1 设计
 
+认证迁移及发布边界见 [Redis Session 迁移方案](redis-session-migration.md)。
+
+后续 CSRF 改造见 [同步器令牌方案](csrf-synchronizer-token.md)，包含切换、回滚和验收边界。
+
 ## 背景、目标与范围
 
-LiveFlow 的 Vue 客户端需要支持用户自主创建账号，并在重新打开页面后恢复登录。本版采用账号密码注册，账号名严格区分大小写，昵称在登录后的个人主页设置。认证范围包括密码登录、HTTP 鉴权、续期、当前用户查询和退出。邮箱绑定与自助密码重设归入后续阶段。房间 WebSocket Ticket 和长连接鉴权由弹幕模块定义。 [直播间弹幕设计](../room-messages/design.md)
+LiveFlow 的 Vue 客户端需要支持用户自主创建账号，并在重新打开页面后恢复登录。本版采用账号密码注册，账号名严格区分大小写，昵称在登录后的个人主页设置。认证范围包括密码登录、HTTP 鉴权、页面恢复、当前用户查询和退出。邮箱绑定与自助密码重设归入后续阶段。房间 WebSocket Ticket 和长连接鉴权由弹幕模块定义。 [直播间弹幕设计](../room-messages/design.md)
 
 登录和注册的窗口、等待响应及 Lua 裁决见 [单实例限流设计](../resilience/design.md)。
 
 ## 方案选择与设计思路
 
-- **JWT 与服务端会话共同鉴权。** JWT 用于 HTTP Bearer 调用，Redis 提供账号当前会话的权威状态。每次受保护请求多一次 Redis 查询，从而能在旧 Access Token 尚未过期时识别会话替换或撤销。Redis 不可用时，受保护请求拒绝放行。
+- **Session Cookie 与 Redis 鉴权。** 受保护请求用 Cookie 验证 Redis 中账号的当前会话。会话被替换或撤销后，下一次鉴权即拒绝。Redis 不可用时拒绝放行。
 - **账号与会话分别存储。** MySQL 持久化账号和密码哈希，按用户名读取登录所需数据。Redis 管理会话到期和原子变更，让多个应用实例按同一份当前状态判断登录有效性。
 - **注册以数据库写入为准。** 注册按来源限流并校验密码，然后通过 MySQL 唯一索引裁决账号名。成功后引导用户登录，让现有登录入口负责建立会话。
-- **Access Token 与 Refresh Token 分工。** 前端在内存中持有短期 Access Token，通过 Refresh Cookie 恢复登录并续期。续期轮换 Refresh Token，服务端保留同一会话内的已消费凭证记录，用于识别重放。凭证格式和时长见 [凭证与 Redis 会话](session.md#凭证格式)。
+- **页面与当前会话绑定。** Vue 从登录响应或 `/me` 取得会话摘要，业务请求以 `X-Session-Id` 标记页面的操作目标。凭证格式和时长见 [凭证与 Redis 会话](session.md#凭证格式)。
 - **单登录按会话裁决。** 用户在另一台设备完成密码登录时，可以直接接管当前会话。同一浏览器的多个标签页可以共享这一会话。退出绑定页面所指的会话，避免旧页面的动作撤销新登录。
 
 ## MVC 分层
@@ -20,12 +24,12 @@ LiveFlow 的 Vue 客户端需要支持用户自主创建账号，并在重新打
 
 | 层 | 组件 | 职责 |
 | --- | --- | --- |
-| Security | `SecurityFilterChain`、JWT 和会话校验 | 在进入 MVC 前校验 Bearer 凭证和适用的 CSRF 规则，将认证身份写入安全上下文 |
+| Security | `SecurityFilterChain`、`SessionSecurityFilter` | 在进入 MVC 前校验 Cookie、页面会话目标和适用的 CSRF 规则，将认证身份写入安全上下文 |
 | Controller | `AuthController`、请求和响应 DTO | 处理请求格式、Cookie 和 HTTP 响应，调用 Service，从安全上下文获取当前用户身份 |
-| Service | `AuthService`、`AccessTokenService` | 编排注册、密码认证、会话替换、刷新和退出，签发 Access Token |
+| Service | `AuthService` | 编排注册、密码认证、凭证交付、会话替换和退出 |
 | 限流 | `AuthRequestLimiter` | 在格式校验后、密码计算前裁决额度，Lua 负责认证固定窗口 |
 | Repository | `UserMapper`、认证 Redis 会话仓储 | 通过 MyBatis-Plus 写入和读取账号，通过 Redis Lua 执行原子会话变更 |
-| View | Vue | 提供注册、登录与退出界面，在内存维护凭证和会话标识，协调跨标签页认证请求 |
+| View | Vue | 提供注册、登录与退出界面，在内存维护会话摘要，协调跨标签页认证请求 |
 
 Controller 异常处理和 Spring Security 过滤器错误处理共用 [错误响应约定](api.md#错误响应)。MySQL 是用户账号和密码哈希的权威来源，Redis 是账号当前登录会话的权威来源。
 
@@ -36,7 +40,7 @@ Controller 异常处理和 Spring Security 过滤器错误处理共用 [错误�
 | 账号名按原样查重 | `Alice` 和 `alice` 是两个账号名。完全同名时返回重复错误。昵称允许重名。 |
 | 注册成功后使用原样账号登录 | 注册只建立账号。用户在登录页验证账号和密码后建立会话。 |
 | 一个账号只有一个当前会话 | 最后一次成功写入 Redis 的登录生效。密码错误的登录不影响当前会话。 |
-| 刷新保留当前会话 | 刷新沿用原会话 ID 和绝对截止时间。该会话内仍有效的旧 Access Token 可以继续使用。 |
+| 会话从登录起固定有效 7 天 | 页面重载、业务请求和 CSRF 补领均保留原截止时间。 |
 | 退出或撤销作用于指定会话 | 该会话在下一次鉴权时失效。已通过鉴权的在途请求可以完成。 |
 
 ## 端到端流程
@@ -50,31 +54,27 @@ Controller 异常处理和 Spring Security 过滤器错误处理共用 [错误�
 
 ### 登录与受保护请求
 
-1. Vue 获取 CSRF Cookie，提交账号密码。登录按账号和请求来源限流，凭证校验失败使用统一提示。
+1. Vue 从 JSON 获取匿名 CSRF 令牌，通过请求头提交账号密码。登录按账号和请求来源限流，凭证校验失败使用统一提示。
 2. 后端按原样用户名查询 MySQL，使用 Argon2id 校验密码。认证通过后生成新会话，由 Redis 原子替换当前会话。
-3. Redis 写入确认后，后端返回 Access Token、Refresh Cookie 和绑定新会话的认证态 CSRF Cookie，并清除匿名 Cookie。Vue 将 Access Token 留在内存中。
-4. 调用受保护接口时，Spring Security 先验证 JWT，再查 Redis 当前会话。身份验证通过后交给 MVC。当前用户接口按该身份的用户 ID 查询 MySQL。
+3. Redis 写入确认后，后端交付会话摘要及 Session Cookie，并清除匿名 Cookie。Vue 从认证态获取接口读取当前会话的 CSRF 令牌。
+4. 调用受保护接口时，Spring Security 从 Cookie 验证 Redis 当前会话，业务请求还要验证页面的 `X-Session-Id`。通过后把可信身份交给 MVC。
 
-### 页面恢复与刷新
+### 页面恢复
 
-1. Vue 重新打开页面或 Access Token 到期时，通过浏览器携带的 Refresh Cookie 续期。已有认证态 CSRF Cookie 时直接刷新，缺失时先只读补领。
-2. 服务端校验凭证所属会话仍然有效，在 Redis 中原子轮换 Refresh Token。刷新保留原登录期限。
-3. 轮换成功后返回新的 Access Token 和 Refresh Cookie。到达原登录期限后，用户需重新登录。
+Vue 重新打开页面时使用浏览器携带的 Session Cookie 调用 `/me`。成功后保存会话摘要并展示已登录视图。会话到期后需要重新登录。只读恢复和普通业务访问都不延长会话期限。
 
 ### 退出
 
-1. Vue 提交页面正在操作的 `sessionId`，由浏览器携带 Refresh Cookie。Access Token 到期后仍可使用属于该会话的可识别 Refresh Token 退出。
-2. 后端确认退出目标、Cookie 和 Redis 当前会话一致，再原子删除会话。
-3. 删除确认后返回退出成功并清除 Refresh 和认证态 CSRF Cookie。Vue 清理与退出目标对应的内存状态。
+1. Vue 提交固定的页面会话标识和认证态 CSRF，由浏览器携带 Session Cookie。
+2. 后端验证目标后，在 Redis 原子核对当前会话、目标及凭证摘要，再删除会话。
+3. 确认后返回 `204`，退出响应不写 Cookie。Vue 清理已退出的页面会话并通知其他标签页。
 
 ## 失败与并发
 
-- **重复注册。** 完全相同的账号名只会创建一次。重复提交返回账号名已被使用。注册和登录使用独立的限流计数。
-- Redis 不可用时，受保护请求及依赖 Redis 的认证操作返回暂不可用。登录或退出发生结果不确定的故障时，服务端不确认成功。
-- Vue 对跨标签页的登录、刷新和退出使用同一把锁。刷新响应丢失且结果不确定时，引导重新登录，避免自动用旧凭证再次刷新。
-- **换设备后的旧请求。** 旧设备的 JWT 在下一次鉴权时被拒绝。旧设备的刷新、退出只可能作用于旧会话，保留新设备会话。前端只清理与失败请求对应的本地状态。
-- **重复刷新。** 同一 Refresh Token 最多成功换发一次。第二次提交若命中当前会话的已消费记录，撤销该会话，第一次换发的凭证也随之失效。
-- **刷新与退出竞争。** 刷新先提交时，退出仍可用该会话中已消费但可识别的凭证完成撤销。若旧标签页发起退出时浏览器 Cookie 已切到新会话，拒绝该请求并保留新会话和 Cookie，具体响应见 [退出接口](api.md#退出)。
+- 注册和登录沿用独立限流。相同账号的失败登录不改变当前会话。
+- Redis 不可用或登录、退出结果不明时返回 `503`。客户端可以用 `/me` 确认浏览器当前身份，登录和退出不自动重发。
+- 同源标签页用同一把 Web Lock 串行处理登录和退出。旧标签页请求的页面会话标识与现有 Cookie 不一致时返回 `409`，页面重新读取身份，原动作不自动重发。
+- 旧设备的 Cookie 在下一次 HTTP 鉴权时被拒绝。已建立的 WebSocket 根据现有会话复查关闭。 [房间接收协议](../room-messages/api.md#websocket-接收协议)
 
 ## 密码恢复
 
@@ -82,11 +82,11 @@ Controller 异常处理和 Spring Security 过滤器错误处理共用 [错误�
 
 ## 公网部署加固
 
-会话绑定 CSRF 使用签名双提交。登录前以短期匿名预会话保护注册和登录，登录后复用 Redis 当前会话的 `sessionId`，刷新沿用原绑定，重新登录时绑定到新会话。签发、校验位置、重放检测及发布规则见 [CSRF 生产加固设计](security.md)。
+会话绑定 CSRF 使用同步器令牌。匿名预会话和认证会话在 Redis 中分别保存令牌，页面从同源 JSON 获取后以 `X-CSRF-TOKEN` 提交。签发、校验位置和发布规则见 [CSRF 生产加固设计](security.md)。
 
 ## 开发环境切换
 
-本次以旧账号和关联资料均为可重建的开发、测试数据为前提。执行 [测试账号重建流程](database.md#开发与测试数据重建) 后，通过新的注册入口创建账号。登录和注册直接使用同一套精确匹配规则。
+迁移时协调切换 Vue 与 API，用户重新登录一次。账号和关联资料无需重建。验收与回滚见 [迁移方案](redis-session-migration.md#发布与回滚)。
 
 ## 专业文档
 
@@ -94,5 +94,5 @@ Controller 异常处理和 Spring Security 过滤器错误处理共用 [错误�
 | --- | --- |
 | [HTTP 接口](api.md) | 路由、请求与响应字段、Cookie、CSRF、错误码及前端处理 |
 | [MySQL 用户表](database.md) | `users` 字段、索引及查询路径 |
-| [凭证与 Redis 会话](session.md) | JWT Claims、Refresh Token 格式、Redis 字段、原子操作及状态转换 |
-| [CSRF 生产加固](security.md) | 匿名预会话、认证态签发、请求校验顺序、重放检测和部署切换 |
+| [凭证与 Redis 会话](session.md) | Session 凭证格式、Redis 字段、原子操作及状态转换 |
+| [CSRF 生产加固](security.md) | 匿名预会话、认证态签发、请求校验顺序和部署切换 |

@@ -87,13 +87,8 @@ liveflow:
       min-insync-replicas: ${LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR:1}
       state-directory: ${LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY:/tmp/liveflow-room-streams-v2}
   auth:
-    # 使用部署环境注入的 Base64 随机密钥，解码后至少 32 字节。
-    signing-key: ${LIVEFLOW_JWT_SIGNING_KEY:}
     secure-cookie: true
     csrf:
-      key-id: ${LIVEFLOW_CSRF_KEY_ID:primary}
-      signing-key: ${LIVEFLOW_CSRF_SIGNING_KEY:}
-      verification-keys: ${LIVEFLOW_CSRF_VERIFICATION_KEYS:}
       allowed-origins: ${LIVEFLOW_CSRF_ALLOWED_ORIGINS:}
   resilience:
     circuit-breaker:
@@ -118,5 +113,8 @@ liveflow:
         # 注册计数仍针对通过字段校验的来源 IP。
         max-attempts: ${LIVEFLOW_REGISTRATION_MAX_ATTEMPTS:10}
         window-seconds: ${LIVEFLOW_REGISTRATION_WINDOW_SECONDS:600}
+      anonymous-session:
+        window-seconds: ${LIVEFLOW_ANONYMOUS_SESSION_WINDOW_SECONDS:60}
+        max-creates: ${LIVEFLOW_ANONYMOUS_SESSION_MAX_CREATES:30}
       room-messages:
         cooldown-millis: 10000

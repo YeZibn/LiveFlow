@@ -5,7 +5,7 @@ import { readRoomDirectory, type DirectoryItem } from './roomClient'
 
 const props = defineProps<{
   keyword: string
-  withAccess: <T>(call: (access: string) => Promise<T>) => Promise<T>
+  withSession: <T>(call: (sessionId: string) => Promise<T>) => Promise<T>
 }>()
 const emit = defineEmits<{ search: [keyword: string] }>()
 // 草稿和已提交关键词各自维护。仅 URL 中已提交的关键词决定列表查询。
@@ -76,7 +76,7 @@ async function loadPage(cursor?: string) {
   loading.value = true
   failure.value = ''
   try {
-    const page = await props.withAccess(access => readRoomDirectory(access, keyword, cursor))
+    const page = await props.withSession(sessionId => readRoomDirectory(sessionId, keyword, cursor))
     // 新搜索、卸载及会话切换都会使此请求过期，旧页不能追加到新列表。
     if (current !== generation) return
     rooms.value = cursor ? [...rooms.value, ...page.items] : page.items

@@ -20,8 +20,9 @@ import static com.liveflow.core.auth.AuthFailure.Code.*;
 public class AuthSessionRepository implements AuthSessionStore {
 
     private static final DefaultRedisScript<Long> REPLACE = script("replace-session");
-    private static final DefaultRedisScript<Long> ROTATE = script("rotate-refresh");
     private static final DefaultRedisScript<Long> REVOKE = script("revoke-session");
+    private static final DefaultRedisScript<Long> CREATE_ANONYMOUS = script("create-anonymous-session");
+    private static final DefaultRedisScript<Long> CONSUME_ANONYMOUS = script("consume-anonymous-session");
     private final StringRedisTemplate redis;
 
     /** @param redis 认证会话的 Redis 客户端 */
@@ -49,67 +50,93 @@ public class AuthSessionRepository implements AuthSessionStore {
         }
     }
 
-    /** {@inheritDoc} 使用同一份 Hash 字段快照，读取过程不会写回或消费凭证。 */
     @Override
-    public Instant currentExpiry(long userId, UUID sessionId, String refreshDigest) {
+    public Session authenticate(long userId, String digest) {
         List<Object> fields;
         try {
-            fields = redis.opsForHash().multiGet(key(userId), List.of("sessionId", "expiresAtMs", "refreshHash"));
+            fields = redis.opsForHash().multiGet(key(userId), List.of("sessionId", "expiresAtMs", "credentialHash", "csrfToken"));
         } catch (DataAccessException failure) {
             throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
         }
         if (fields.get(0) == null) {
-            throw new AuthFailure(refreshDigest == null ? AUTH_SESSION_INACTIVE : AUTH_REFRESH_INVALID);
+            throw new AuthFailure(AUTH_SESSION_INACTIVE);
         }
-        if (!sessionId.toString().equals(fields.get(0))) {
-            throw new AuthFailure(refreshDigest == null ? AUTH_SESSION_REPLACED : AUTH_REFRESH_INVALID);
-        }
-        if (!(fields.get(1) instanceof String expiry) || !(fields.get(2) instanceof String currentDigest)) {
+        if (!(fields.get(0) instanceof String sessionId) || !(fields.get(1) instanceof String expiry)
+                || !(fields.get(2) instanceof String currentDigest) || !(fields.get(3) instanceof String csrfToken)) {
             throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
         }
-        Instant expiresAt;
+        Session session;
         try {
-            expiresAt = Instant.ofEpochMilli(Long.parseLong(expiry));
-        } catch (NumberFormatException failure) {
+            session = new Session(userId, UUID.fromString(sessionId), Instant.ofEpochMilli(Long.parseLong(expiry)), csrfToken);
+        } catch (IllegalArgumentException failure) {
             throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
         }
-        if (!expiresAt.isAfter(Instant.now())) {
-            throw new AuthFailure(refreshDigest == null ? AUTH_SESSION_INACTIVE : AUTH_REFRESH_INVALID);
+        if (!session.expiresAt().isAfter(Instant.now())
+                || !MessageDigest.isEqual(digest.getBytes(StandardCharsets.US_ASCII),
+                        currentDigest.getBytes(StandardCharsets.US_ASCII))) {
+            throw new AuthFailure(AUTH_SESSION_INACTIVE);
         }
-        if (refreshDigest != null && !MessageDigest.isEqual(refreshDigest.getBytes(StandardCharsets.US_ASCII),
-                currentDigest.getBytes(StandardCharsets.US_ASCII))) {
-            throw new AuthFailure(AUTH_REFRESH_INVALID);
-        }
-        return expiresAt;
+        return session;
     }
 
-    /** {@inheritDoc} Lua 在一次执行中写入新会话和绝对到期时间。 */
     @Override
-    public void replace(long userId, UUID sessionId, String digest, Instant createdAt, Instant expiresAt) {
-        // 账号的当前会话和已用摘要由同一段 Lua 一次性替换。
-        if (execute(REPLACE, List.of(key(userId)), sessionId.toString(), digest,
-                Long.toString(createdAt.toEpochMilli()), Long.toString(expiresAt.toEpochMilli())) != 1) {
+    public void replace(Session session, String digest) {
+        if (execute(REPLACE, List.of(key(session.userId())), session.sessionId().toString(), digest,
+                Long.toString(session.expiresAt().toEpochMilli()), session.csrfToken()) != 1) {
             throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
         }
     }
 
-    /** {@inheritDoc} 先匹配会话 ID，再处理摘要，旧会话的凭证无法撤销接任会话。 */
-    @Override
-    public Instant rotate(long userId, UUID sessionId, String digest, String nextDigest) {
-        long result = execute(ROTATE, List.of(key(userId)), sessionId.toString(), digest, nextDigest);
-        // Lua 用正值返回到期毫秒，0 表示凭证无效，-1 表示已识别重放并撤销会话。
-        if (result <= 0) {
-            throw new AuthFailure(result == -1 ? AUTH_REFRESH_REUSED : AUTH_REFRESH_INVALID);
-        }
-        return Instant.ofEpochMilli(result);
-    }
-
-    /** {@inheritDoc} 当前摘要和此会话已消费的摘要都可确认退出请求的归属。 */
     @Override
     public void revoke(long userId, UUID sessionId, String digest) {
         if (execute(REVOKE, List.of(key(userId)), sessionId.toString(), digest) != 1) {
-            throw new AuthFailure(AUTH_REFRESH_INVALID);
+            throw new AuthFailure(AUTH_SESSION_INACTIVE);
         }
+    }
+
+    @Override
+    public AnonymousSession findAnonymous(String digest) {
+        String stored;
+        try {
+            stored = redis.opsForValue().get(anonymousKey(digest));
+        } catch (DataAccessException failure) {
+            throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
+        }
+        if (stored == null) return null;
+        int separator = stored.indexOf(':');
+        if (separator <= 0 || stored.length() - separator != 44) {
+            throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
+        }
+        try {
+            var expiresAt = Instant.ofEpochMilli(Long.parseLong(stored.substring(0, separator)));
+            return expiresAt.isAfter(Instant.now())
+                    ? new AnonymousSession(digest, stored.substring(separator + 1), expiresAt) : null;
+        } catch (NumberFormatException failure) {
+            throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
+        }
+    }
+
+    @Override
+    public void createAnonymous(AnonymousSession session) {
+        if (execute(CREATE_ANONYMOUS, List.of(anonymousKey(session.digest())), anonymousValue(session),
+                Long.toString(session.expiresAt().toEpochMilli())) != 1) {
+            throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
+        }
+    }
+
+    @Override
+    public void consumeAnonymous(AnonymousSession session) {
+        if (execute(CONSUME_ANONYMOUS, List.of(anonymousKey(session.digest())), anonymousValue(session)) != 1) {
+            throw new AuthFailure(AUTH_CSRF_INVALID);
+        }
+    }
+
+    private static String anonymousValue(AnonymousSession session) {
+        return session.expiresAt().toEpochMilli() + ":" + session.csrfToken();
+    }
+
+    private static String anonymousKey(String digest) {
+        return "liveflow:auth:csrf-pre:" + digest;
     }
 
     /**
@@ -138,7 +165,7 @@ public class AuthSessionRepository implements AuthSessionStore {
      * @return 对应唯一会话记录的键
      */
     private static String key(long userId) {
-        return "liveflow:auth:session:{" + userId + "}";
+        return "liveflow:auth:session:v3:{" + userId + "}";
     }
 
     /**

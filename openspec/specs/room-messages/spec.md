@@ -8,7 +8,7 @@
 
 ### Requirement: 房间接收连接鉴权
 
-系统 MUST 提供 `POST /api/v1/rooms/{roomId}/ws-ticket`，校验 Bearer、CSRF、当前会话和房间 UUID，成功返回不可缓存的 `200`、`ticket` 和 `expiresIn`。票据绑定账号、会话及房间，默认 30 秒有效且只可消费一次。`/ws/rooms` MUST 校验来源，默认在 5 秒内接收首帧 `auth`。验证票据与当前会话且房间接收路径就绪后 MUST 先发送 `ready` 再发送房间消息。就绪连接 MUST 周期复查原会话，默认每 15 秒一次。无法确认会话时关闭连接。
+系统 MUST 提供 `POST /api/v1/rooms/{roomId}/ws-ticket`，校验当前 Session Cookie、页面会话标识、CSRF 和房间 UUID，成功返回不可缓存的 `200`、`ticket` 和 `expiresIn`。票据绑定账号、会话及房间，默认 30 秒有效且只可消费一次。`/ws/rooms` MUST 校验来源，默认在 5 秒内接收首帧 `auth`。验证票据与当前会话且房间接收路径就绪后 MUST 先发送 `ready` 再发送房间消息。就绪连接 MUST 周期复查原会话，默认每 15 秒一次。无法确认会话时关闭连接。
 
 #### Scenario: 有效票据建立连接
 
@@ -25,9 +25,14 @@
 - **WHEN** 连接建立后会话在其他浏览器被替换，或复查遇到认证存储故障
 - **THEN** 旧会话的 HTTP 发送按认证契约拒绝，旧连接在复查确认失效或无法确认时关闭
 
+#### Scenario: 旧标签页申请房间票据
+
+- **WHEN** 旧标签页提交原会话标识，浏览器已携带新会话的有效 Cookie 和 CSRF
+- **THEN** 返回 `409 AUTH_SESSION_CHANGED`，不签发房间票据
+
 ### Requirement: 发送弹幕及短期去重
 
-系统 MUST 提供 `POST /api/v1/rooms/{roomId}/messages`。写请求要求有效 Bearer、当前登录会话、CSRF 和存在的房间，JSON 正文只接受标准小写 UUID v4 的 `clientMessageId` 和字符串 `content`。原始正文拒绝控制字符、行段分隔符和未配对代理项，去除首尾 Unicode 空白后为 1–100 个码点。确认提交已持久化入队后，系统 MUST 返回不可缓存的 `202`、`Location` 和 `{submissionId,status,receiptExpiresAt}`，其中状态为 `queued`。回执查询期限自首次入队许可起为 30 分钟，未曾正式接收的命令首次处理晚于许可后 12 分钟时拒绝。
+系统 MUST 提供 `POST /api/v1/rooms/{roomId}/messages`。写请求要求有效 Session Cookie、匹配的页面会话标识、CSRF 和存在的房间，JSON 正文只接受标准小写 UUID v4 的 `clientMessageId` 和字符串 `content`。原始正文拒绝控制字符、行段分隔符和未配对代理项，去除首尾 Unicode 空白后为 1–100 个码点。确认提交已持久化入队后，系统 MUST 返回不可缓存的 `202`、`Location` 和 `{submissionId,status,receiptExpiresAt}`，其中状态为 `queued`。回执查询期限自首次入队许可起为 30 分钟，未曾正式接收的命令首次处理晚于许可后 12 分钟时拒绝。
 
 系统 MUST 按认证账号共享冷却，默认两次新预约获准至少间隔 10 秒，覆盖不同房间、标签页和登录会话。冷却从新预约首次获准起算。冷却内拒绝的新提交不创建预约、不延长冷却。新预约在有效 Redis 绑定内只授予一次发布许可，按会话、房间 UUID 和客户端标识判重。通过发送准入后，同标识异文先于冷却裁决并返回 `409 MESSAGE_ID_CONFLICT`，同正文的已入队请求返回原 `202`，待确认请求返回原预约状态。重复到达不授予新的发布许可、不延长冷却。已有预约的 Kafka 写入结果不改变冷却截止。正式处理的同一提交最多形成一个正式事件，重复消费复用 `messageId`、`roomSeq` 和 `sentAt`；异步发现的正文冲突通过拒绝回执报告。新提交从认证账号取得显示名，账号不存在时按会话失效处理。资料查询故障在预约前返回 `503 ROOM_MESSAGES_UNAVAILABLE`。
 
@@ -230,7 +235,7 @@ Kafka 写入结果无法确认或相同提交待确认时，系统 MUST 返回�
 
 ### Requirement: 查询本人当前会话的发送回执
 
-系统 MUST 提供 `GET /api/v1/rooms/{roomId}/messages/submissions/{submissionId}`，要求有效 Bearer 与当前会话，仅可读取调用者在对应房间和当前会话内的回执。响应为不可缓存的 `200`，包含 `submissionId` 与 `status`。正式接收时 MUST 返回 `accepted`、`messageId`、`roomSeq` 与带三位毫秒的 UTC `sentAt`。终态拒绝时 MUST 返回 `rejected` 与 `MESSAGE_ID_CONFLICT` 或 `MESSAGE_SUBMISSION_EXPIRED`。暂未可查、已超出查询期及其他作用域的有效格式标识 MUST 返回相同形状的 `unconfirmed`；查询依赖失败返回 `503 ROOM_MESSAGES_UNAVAILABLE`。同一提交的可见终态及原有回执字段在查询期内保持一致。
+系统 MUST 提供 `GET /api/v1/rooms/{roomId}/messages/submissions/{submissionId}`，要求有效 Session Cookie 和匹配的页面会话标识，仅可读取调用者在对应房间和当前会话内的回执。响应为不可缓存的 `200`，包含 `submissionId` 与 `status`。正式接收时 MUST 返回 `accepted`、`messageId`、`roomSeq` 与带三位毫秒的 UTC `sentAt`。终态拒绝时 MUST 返回 `rejected` 与 `MESSAGE_ID_CONFLICT` 或 `MESSAGE_SUBMISSION_EXPIRED`。暂未可查、已超出查询期及其他作用域的有效格式标识 MUST 返回相同形状的 `unconfirmed`；查询依赖失败返回 `503 ROOM_MESSAGES_UNAVAILABLE`。同一提交的可见终态及原有回执字段在查询期内保持一致。
 
 #### Scenario: 入队结果和正式接收分开确认
 
@@ -253,7 +258,7 @@ Kafka 写入结果无法确认或相同提交待确认时，系统 MUST 返回�
 
 系统 MUST 从正式受理时间起保留历史 24 小时，边界到达即过期。查询 MUST 过滤已过期消息，已到期的正常重放不得重新写入。历史的持久分区阻断 MUST 在实例与分区接管间共享。位点越界或需修复的持久分区错误 MUST 同时限制受影响的分区推进、房间历史读取和进度通知。正常交接期间仍提供已提交记录。
 
-系统 MUST 提供经 Bearer 和当前会话鉴权的 `GET /api/v1/rooms/{roomId}/messages`，路径使用规范小写 UUID v4，响应使用 `Cache-Control: no-store`。查询参数 `limit` 缺省为 100，允许 1–100。可选的 `afterSeq` 和 `throughSeq` 为 0–9223372036854775806 的规范十进制字符串，`beforeSeq` 为 1–9223372036854775806 的规范十进制字符串。`beforeSeq` 与其他游标互斥，指定 `throughSeq` 时 MUST 同时指定 `afterSeq`，且上限不得小于游标。未知、重复或无效参数 MUST 返回 `400 INVALID_REQUEST`，不存在的房间返回 `404 ROOM_NOT_FOUND`。
+系统 MUST 提供经 Session Cookie 鉴权且页面会话标识匹配的 `GET /api/v1/rooms/{roomId}/messages`，路径使用规范小写 UUID v4，响应使用 `Cache-Control: no-store`。查询参数 `limit` 缺省为 100，允许 1–100。可选的 `afterSeq` 和 `throughSeq` 为 0–9223372036854775806 的规范十进制字符串，`beforeSeq` 为 1–9223372036854775806 的规范十进制字符串。`beforeSeq` 与其他游标互斥，指定 `throughSeq` 时 MUST 同时指定 `afterSeq`，且上限不得小于游标。未知、重复或无效参数 MUST 返回 `400 INVALID_REQUEST`，不存在的房间返回 `404 ROOM_NOT_FOUND`。
 
 同一页 MUST 从一致快照读取。省略 `beforeSeq` 与 `afterSeq` 时取最近一页。指定 `beforeSeq` 时取 `roomSeq < beforeSeq` 的最近一页。指定 `afterSeq` 时只读 `afterSeq < roomSeq <= 响应 throughSeq`，从序号最小的记录开始。各模式 MUST 按 `roomSeq` 升序返回最多 `limit` 条 `items`，消息字段与实时弹幕一致。响应 MUST 含十进制字符串 `latestStoredSeq` 和 `throughSeq`，后者为请求指定上限与最大落库序号中较小者，未指定时为最大落库序号。范围模式还有较新记录时，`nextAfterSeq` 为本页最大序号；最近模式或向上模式还有更早记录时，`nextBeforeSeq` 为本页最小序号。其余情况相应字段为 `null`。当 `afterSeq` 达到或超过读取上限，或向上边界前无可查询记录时返回空页。后续分页按每次请求时的快照读取，范围补拉可沿用响应上限。历史不可用 MUST 返回 `503 ROOM_MESSAGES_UNAVAILABLE`。缺号、单条冲突和游标位于已清理范围前 MUST 返回当前可读页。
 

@@ -2,53 +2,60 @@
 
 ## Purpose
 
-为 LiveFlow 的 Vue 客户端建立统一的已有账号认证能力，覆盖密码登录、页面恢复、受保护的 HTTP 请求、凭证轮换和退出，并确保换设备登录或会话撤销后可以按会话边界拒绝旧请求。
+为 LiveFlow 的 Vue 客户端建立统一的已有账号认证能力，覆盖密码登录、页面恢复、受保护的 HTTP 请求、会话撤销和退出，并以同步器令牌保护浏览器写请求，并确保换设备登录或会话撤销后可以按会话边界拒绝旧请求。
 
 ## Requirements
 
 ### Requirement: 认证接口与浏览器凭证
 
-系统 MUST 提供 `GET /api/v1/auth/csrf`、`POST /api/v1/auth/register`、`POST /api/v1/auth/login`、`POST /api/v1/auth/refresh`、`POST /api/v1/auth/logout` 和 `GET /api/v1/auth/me`。登录和刷新成功 MUST 通过 JSON 返回 Access Token，通过 `HttpOnly` Refresh Cookie 传递刷新凭证，并标记响应不可缓存。生产 Cookie MUST 使用 `Secure`。
+系统 MUST 提供 `GET /api/v1/auth/csrf`、`POST /api/v1/auth/register`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout` 和 `GET /api/v1/auth/me`。受保护 HTTP 接口 MUST 使用 Session Cookie 认证。登录与 `/me` 成功 MUST 返回 `200`、`Cache-Control: no-store` 和 JSON `{userId, username, sessionId, sessionExpiresAt}`，`userId` 为十进制字符串，`sessionExpiresAt` 为 UTC ISO 8601。登录另设置 Session Cookie。旧 `/refresh` 接口和 Bearer 凭证不得建立认证。
 
-CSRF 签发 GET MUST 接收且仅接收一个合法 `scope`，允许 `pre-auth` 和 `session`。缺失、重复或非法的 `scope` 返回 `400 INVALID_REQUEST`。匿名签发 MUST 返回不可缓存的 `204`，复用仍有效的匿名预会话及其签名 CSRF，缺失或失效时重新签发。认证态补领 MUST 先验证请求显式提供的 Bearer 及当前 Redis 会话。请求未带 Bearer 时，MUST 只读验证 Refresh Cookie 对应当前会话及当前摘要。提供无效 Bearer 时 MUST 返回认证失败。补领成功返回不可缓存的 `204` 和当前会话的认证态 CSRF Cookie。补领不轮换、不撤销会话，也不签发匿名凭证作为失败回退。
+受保护业务请求、认证态 CSRF 获取和退出 MUST 携带 `X-Session-Id`，系统 MUST 在凭证确认后验证其与可信会话一致。缺失、重复或格式非法返回 `400 INVALID_REQUEST`，有效格式但会话不一致返回 `409 AUTH_SESSION_CHANGED`。`/me` 可省略该头，用于建立页面身份。客户端提供的标识只用于校验操作目标。
 
-注册和登录 MUST 验证匿名预会话及其绑定的 CSRF。登录成功 MUST 清除匿名 Cookie，并直接签发绑定本次新会话的认证态 CSRF。认证后的 Bearer 业务写请求 MUST 使用已验证身份中的当前 `sid` 校验认证态 CSRF，刷新和退出 MUST 用 Refresh Cookie 的会话上下文校验。各写入口 MUST 比较预期用途的 Cookie 与请求头 `X-XSRF-TOKEN` 并验证签名，客户端自行提供的会话 ID 不作为绑定依据。浏览器来源明确不匹配或为 `null` 时 MUST 拒绝写请求和签发；缺少来源头时仍执行相应的凭证与 CSRF 校验。
+CSRF 获取 GET MUST 接收且仅接收一个合法 `scope`，允许 `pre-auth` 和 `session`。缺失、重复或非法的 `scope` 返回 `400 INVALID_REQUEST`。两个用途成功均 MUST 返回 `200`、`Cache-Control: no-store` 和 JSON `{"token":"<CSRF Token>"}`。`pre-auth` 在成功新建匿名预会话时设置匿名预会话 Cookie，复用时交付该会话中的原令牌。`session` MUST 验证当前 Session Cookie 和页面会话标识，只读返回当前会话中的原令牌。认证失败不得交付令牌或撤销会话。
 
-生产的匿名预会话 Cookie MUST 为 `HttpOnly`，匿名和认证态 CSRF Cookie MUST 可由同源 Vue 读取。三种 Cookie MUST 使用不同的 `__Host-` 名称、`Secure`、`SameSite=Lax`、`Path=/` 并省略 `Domain`。认证态 CSRF 的有效期不得超过会话截止时间。
+每个匿名及认证会话 MUST 持有独立、不可预测的服务端 CSRF 令牌。登录成功 MUST 清除匿名 Cookie，并在新认证会话中建立新的 CSRF 令牌。注册、登录、退出与受保护业务写请求 MUST 在业务副作用前取对应的服务端会话令牌，与唯一的 `X-CSRF-TOKEN` 头做恒定时间比较。CSRF 令牌只能通过 JSON 交付，生产匿名与认证凭证 Cookie 使用独立的 `__Host-` 名称，两者均为 `HttpOnly`、`Secure`、`SameSite=Lax`、`Path=/`，省略 `Domain`。生产 Session Cookie 名称为 `__Host-lf_session`，其有效期不得超过会话绝对截止时间。`X-XSRF-TOKEN` 和旧 CSRF Cookie 均不能替代 `X-CSRF-TOKEN`。
+
+浏览器来源明确不匹配或为 `null` 时 MUST 拒绝写请求和令牌获取。缺少来源头时仍执行适用的凭证与 CSRF 校验。令牌值不得进入 URL、日志、指标标签或错误响应。
 
 #### Scenario: 初始化与登录凭证交付
 
-- **WHEN** 浏览器请求 `scope=pre-auth`，再携带有效匿名 CSRF 和正确账号密码登录
-- **THEN** 初始化返回 `204`，登录返回 `200`、`TokenResponse`、`lf_refresh` 和绑定新会话的认证态 CSRF Cookie，清除匿名 Cookie
+- **WHEN** 浏览器请求 `scope=pre-auth`，再携带有效匿名凭证、`X-CSRF-TOKEN` 和正确账号密码登录
+- **THEN** 初始化返回不可缓存的 `200` JSON，登录返回 `200`、会话摘要和新 Session Cookie，匿名 Cookie 被清除，新认证会话的令牌可通过 `scope=session` 取得
 
 #### Scenario: 请求缺少有效 CSRF
 
-- **WHEN** 注册、登录、刷新、退出或受保护业务写请求的 CSRF 缺失、格式错误、签名无效、Cookie 与头不匹配，或用途不符
+- **WHEN** 注册、登录、退出或受保护业务写请求的其他前置条件有效，但令牌头缺失、重复、格式无效或与会话令牌不一致，包括只提供旧 Cookie 和旧请求头的情况
 - **THEN** 返回 `403 AUTH_CSRF_INVALID`，账号、会话和业务状态均保持原样
 
 #### Scenario: 跨会话或跨来源的请求
 
-- **WHEN** 客户端向新会话提交旧会话的 CSRF，或请求携带不受信任的来源
-- **THEN** 返回 `403 AUTH_CSRF_INVALID` 并保留当前会话及其凭证，即使其他请求条件有效
+- **WHEN** 请求的页面会话标识匹配但令牌来自旧会话，或请求携带不受信任的来源
+- **THEN** 返回 `403 AUTH_CSRF_INVALID`，保留当前会话及凭证
 
 #### Scenario: 补领认证态 CSRF
 
-- **WHEN** 请求 `scope=session` 且此前认证会话仍有效，携带有效 Bearer，或在不带 Bearer 时携带当前尚未消费的 Refresh Cookie
-- **THEN** 返回该会话的认证态 CSRF，已有 Refresh Token 及会话截止保持不变
+- **WHEN** 两个标签页凭同一有效 Session Cookie 和页面会话标识请求 `scope=session`，请求落在相同或不同实例
+- **THEN** 都返回同一个不可缓存的 JSON 令牌，Session Cookie 和会话截止时间保持原样，相同令牌可在任一实例校验
 
-#### Scenario: 补领凭证无效或已消费
+#### Scenario: 补领凭证无效或目标会话变化
 
-- **WHEN** 请求认证态补领时凭证无效，或无 Bearer 且只携带已消费的 Refresh Cookie
-- **THEN** 返回相应的认证失败，已消费 Refresh Cookie 返回 `401 AUTH_REFRESH_INVALID`，响应不签发匿名或认证态 CSRF，也不撤销当前会话
+- **WHEN** 认证态获取携带无效凭证，或有效 Cookie 搭配旧会话标识
+- **THEN** 分别返回 `401` 或 `409 AUTH_SESSION_CHANGED`，不交付令牌或撤销当前会话
 
 ### Requirement: 单账户单登录
 
-系统 MUST 只承认每个账号最后一次成功提交的登录会话。JWT MUST 通过签名、声明、时效和当前会话校验才能访问受保护接口。`/me` MUST 根据认证身份返回用户 ID 和原样用户名。登录 MUST 按原始用户名精确匹配，账号密码错误 MUST 使用统一错误响应。登录 MUST 在格式校验后、密码校验前，按原样账号和可信来源 IP 执行独立的固定窗口。默认各 60 秒，分别最多 5 次和 15 次，从各维度首次计数起计算。两个维度 MUST 一起裁决，全部通过才同时计数，拒绝不扣任一维度的额度，也不延长窗口。超限 MUST 返回不可缓存的 `429 AUTH_RATE_LIMITED` 和整数秒 `Retry-After`，取所有已超限维度中最长的剩余时间，向上取整且最少 1 秒。限流状态无法确认时 MUST 返回 `503 AUTH_SERVICE_UNAVAILABLE`。
+系统 MUST 只承认每个账号最后一次成功提交的登录会话。每次登录成功 MUST 签发独立的会话凭证。Session Cookie MUST 通过当前会话及绝对期限验证后才能访问受保护接口。登录 MUST 按原始用户名精确匹配，账号密码错误 MUST 使用统一错误响应。登录 MUST 在格式校验后、密码校验前，按原样账号和可信来源 IP 执行独立的固定窗口。默认各 60 秒，分别最多 5 次和 15 次，从各维度首次计数起计算。两个维度 MUST 一起裁决，全部通过才同时计数，拒绝不扣任一维度的额度，也不延长窗口。超限 MUST 返回不可缓存的 `429 AUTH_RATE_LIMITED` 和整数秒 `Retry-After`，取所有已超限维度中最长的剩余时间，向上取整且最少 1 秒。限流状态无法确认时 MUST 返回 `503 AUTH_SERVICE_UNAVAILABLE`。
 
 #### Scenario: 新设备登录覆盖原设备
 
-- **WHEN** 同一账号先在电脑登录并续期，再在手机成功登录
-- **THEN** 手机可查询当前用户，电脑持有的未过期 JWT 返回 `401 AUTH_SESSION_REPLACED`，电脑的刷新或退出请求不改变手机会话
+- **WHEN** 同一账号先在电脑登录，再在手机成功登录
+- **THEN** 手机可查询当前用户，电脑持有的旧 Session Cookie 返回 `401`，电脑的退出请求不改变手机会话
+
+#### Scenario: 两个实例并发登录
+
+- **WHEN** 不同实例同时收到同一账号的有效登录并完成提交
+- **THEN** 后续鉴权只接受最后成功提交的会话
 
 #### Scenario: 密码错误与限流
 
@@ -58,7 +65,7 @@ CSRF 签发 GET MUST 接收且仅接收一个合法 `scope`，允许 `pre-auth` 
 #### Scenario: 大小写不同的账号分别登录
 
 - **WHEN** 分别注册 `Alice` 和 `alice` 并使用各自的准确拼写和正确密码登录
-- **THEN** 两次登录归属不同用户 ID，`/me` 返回相应的原始拼写；交换拼写或密码造成凭证不匹配时返回 `401 AUTH_INVALID_CREDENTIALS`
+- **THEN** 两次登录归属不同用户 ID，`/me` 返回相应的原始拼写。交换拼写或密码造成凭证不匹配时返回 `401 AUTH_INVALID_CREDENTIALS`
 
 #### Scenario: 两个登录维度分别达到上限
 
@@ -75,38 +82,24 @@ CSRF 签发 GET MUST 接收且仅接收一个合法 `scope`，允许 `pre-auth` 
 - **WHEN** 格式有效的登录请求无法确认限流状态
 - **THEN** 返回 `503 AUTH_SERVICE_UNAVAILABLE`，本次不继续校验密码或替换会话
 
-### Requirement: 续期与重放识别
-
-当前 Refresh Token MUST 只能成功轮换一次。轮换 MUST 沿用会话 ID 和首次登录后 7 天的绝对截止时间。Access Token 的有效期 MUST 至多为 15 分钟且不越过会话截止。刷新 MUST 先通过认证态 CSRF 校验，再原子区分当前摘要、已消费摘要和无效或不匹配的会话。当前会话内可识别的已消费凭证再次通过 CSRF 校验用于刷新时，系统 MUST 撤销该会话。
-
-#### Scenario: 轮换保留会话截止时间
-
-- **WHEN** 用户在当前会话到期前用有效 Refresh Cookie 和同会话的 CSRF 续期
-- **THEN** 返回重新签发的凭证，原 `sessionId` 与 `sessionExpiresAt` 保持一致，新 Token 的有效期受剩余会话时间限制，原认证态 CSRF 仍可使用
-
-#### Scenario: 当前会话的刷新凭证重复提交
-
-- **WHEN** 同一 Refresh Token 与同会话的有效 CSRF 两次提交刷新
-- **THEN** 最多一次换发成功，命中当前会话已消费记录的请求返回 `401 AUTH_REFRESH_REUSED`，撤销该会话及其后续访问资格
-
-#### Scenario: 重放请求缺少有效的会话绑定
-
-- **WHEN** 已消费的 Refresh Token 搭配无效 CSRF 提交，或旧会话已被新登录替换
-- **THEN** 无效 CSRF 返回 `403`。携带旧会话有效 CSRF 的旧凭证在会话已替换时返回 `401 AUTH_REFRESH_INVALID`。两者均不撤销当前会话
-
 ### Requirement: 指定会话退出与依赖故障处理
 
-退出 MUST 先验证认证态 CSRF，再核对请求目标、Refresh Cookie 所属会话、当前会话及已签发凭证。撤销成功后 MUST 返回 `204` 并清除 Refresh Cookie 与认证态 CSRF Cookie。认证依赖不可用或写入结果无法确认时 MUST 返回 `503 AUTH_SERVICE_UNAVAILABLE`，受保护资源拒绝放行。
+退出 MUST 验证 Cookie、请求头、请求体 `sessionId` 和认证态 CSRF，并在原子撤销时再次核对当前会话及已验证凭证。成功后 MUST 返回 `204`。退出响应不得设置或清除认证 Cookie。认证依赖不可用或写入结果无法确认时 MUST 返回 `503 AUTH_SERVICE_UNAVAILABLE`，受保护资源拒绝放行。
 
 #### Scenario: 旧标签页携带新会话 Cookie 退出
 
-- **WHEN** 退出请求的 `sessionId` 指向旧会话，浏览器携带的新会话 Refresh Cookie 和认证态 CSRF 均有效
+- **WHEN** 退出请求的目标指向旧会话，浏览器携带的新会话 Cookie 和认证态 CSRF 均有效
 - **THEN** 返回 `409 AUTH_SESSION_CHANGED`，保留新会话及其 Cookie
 
-#### Scenario: 刷新先于退出提交
+#### Scenario: 新登录先于原会话撤销提交
 
-- **WHEN** 当前会话已经轮换，而并发退出请求携带该会话已消费但可识别的 Refresh Token 和有效 CSRF
-- **THEN** 仍可撤销该会话，退出返回 `204` 并清除相关认证 Cookie
+- **WHEN** 退出已通过入口校验，但在删除前另一次登录已经替换原会话
+- **THEN** 退出不删除接任会话，也不改变其 Cookie
+
+#### Scenario: 成功退出响应晚于新登录响应
+
+- **WHEN** 原会话已被成功删除，但 `204` 晚于新会话的登录响应到达
+- **THEN** 退出响应不改写新 Cookie，新会话保持有效
 
 #### Scenario: 无法取得权威会话状态
 
@@ -115,22 +108,22 @@ CSRF 签发 GET MUST 接收且仅接收一个合法 `scope`，允许 `pre-auth` 
 
 ### Requirement: Vue 登录态与多标签协调
 
-Vue MUST 提供账号密码登录、恢复中的状态、当前用户展示和退出操作。Access Token MUST 只保留在运行内存。共享 Cookie 的标签页 MUST 串行执行登录、刷新和退出，认证失败或延迟返回 MUST 只作用于对应的请求和会话。前端按操作选择 CSRF Cookie，刷新前只有缺少认证态 CSRF Cookie 时才补领。为刷新补领时 MUST 省略 Bearer，使用本次刷新将携带的 Refresh Cookie。
+Vue MUST 提供账号密码登录、恢复中的状态、当前用户展示和退出操作。共享 Cookie 的标签页 MUST 串行执行登录和退出，并协调匿名初始化和使用匿名凭证的写入。页面 MUST 保存当前会话摘要，发起受保护操作时固定其会话标识。CSRF 令牌 MUST 只保存在当前标签页内存，按匿名用途或当前页面会话关联。对于同一认证会话的在途获取，Vue MUST 合并重复读取。身份切换、退出或认证失效时 MUST 清理对应令牌，旧会话的迟到响应不得写入新状态。遇到会话切换时必须重新读取身份及令牌，原操作不得自动重发。登录和退出结果不明确时不得自动重试。
 
 #### Scenario: 页面重载恢复登录
 
-- **WHEN** 页面重载且浏览器仍持有可用的 Refresh Cookie
-- **THEN** 已持有认证态 CSRF 时直接续期，缺失时先补领再续期，成功后读取当前用户并展示已登录视图
+- **WHEN** 页面重载且浏览器仍持有有效 Session Cookie
+- **THEN** 页面调用 `/me` 恢复身份并展示已登录视图，随后可以按会话获取令牌并写入，无需续期
 
-#### Scenario: Access Token 到期
+#### Scenario: 旧页操作使用新登录的 Cookie
 
-- **WHEN** 受保护请求返回 `AUTH_ACCESS_EXPIRED`
-- **THEN** 页面协调同页和跨页的刷新，成功后至多重发一次原请求，适用更严格的业务提交规则时遵循该规则。刷新结果不明确时提示重新登录，不自动重试刷新
+- **WHEN** 页面发起属于旧会话的操作，而浏览器已经携带另一个会话的有效 Cookie
+- **THEN** 返回 `409 AUTH_SESSION_CHANGED`，原操作未执行。页面重新读取身份及令牌，不自动重发原操作
 
-#### Scenario: 刷新前补领失败
+#### Scenario: 获取令牌的旧响应迟到
 
-- **WHEN** 浏览器缺少认证态 CSRF 且认证态补领因 Refresh Token 已消费而失败
-- **THEN** 页面停止自动续期，引导重新登录，当前 Redis 会话不会被补领请求撤销
+- **WHEN** 页面收到旧会话的令牌响应前已切换身份、退出或确认认证失效
+- **THEN** 不将旧令牌写入新的页面状态
 
 #### Scenario: 认证失败和开发入口
 
@@ -193,3 +186,38 @@ Vue MUST 在当前登录入口提供注册及返回登录的操作。表单包�
 
 - **WHEN** 注册成功
 - **THEN** 页面清空两个密码框，回到登录表单并预填原样用户名
+
+### Requirement: 会话绝对期限与版本切换
+
+登录会话 MUST 从创建起最多有效 7 天，读取业务数据、恢复页面或补领 CSRF 均 MUST 保持原截止时间。到期后重新登录才可建立新会话。部署切换及回滚 MUST 使迁移前及切换时的旧认证凭证无法恢复认证，保留原账号及业务数据。
+
+#### Scenario: 持续使用到达会话截止时间
+
+- **WHEN** 同一会话在截止时间前持续访问业务接口，随后再次请求 `/me`
+- **THEN** 先前访问未延长截止时间，在截止时间后返回 `401`
+
+#### Scenario: 切换或回滚后使用旧凭证
+
+- **WHEN** 前后端完成认证切换或回滚，客户端发送切换前或被替换版本颁发的旧凭证
+- **THEN** 旧凭证无法访问受保护接口或恢复认证，原账号仍可重新登录
+
+### Requirement: 匿名预会话生命周期与限流
+
+系统 MUST 为匿名预会话生成随机凭证及会话绑定的 CSRF 令牌，从创建起固定 15 分钟到期。匿名签发 MUST 复用有效预会话及原令牌，不延长会话期限。新建 MUST 按可信请求来源执行独立限流，复用不得计算为新建。超限 MUST 返回不可缓存的 `429 AUTH_RATE_LIMITED` 和整数秒 `Retry-After`，且不得创建预会话。认证依赖或限流状态无法确认时 MUST 返回 `503 AUTH_SERVICE_UNAVAILABLE`。
+
+登录 MUST 在账号和密码以及匿名令牌均校验成功后使匿名预会话失效，随后才提交新认证会话。认证会话写入未经确认时不得交付认证 Cookie。注册成功时原匿名会话仍可用于登录。
+
+#### Scenario: 复用与新建限流
+
+- **WHEN** 同一来源已达到匿名预会话新建限制，一个请求携带有效预会话，另一个请求没有有效预会话
+- **THEN** 前者返回原令牌和原期限，后者收到带 `Retry-After` 的 `429`，没有新建预会话
+
+#### Scenario: 匿名会话已到期或已消费
+
+- **WHEN** 注册或登录提交已到期或在成功登录时已失效的匿名预会话凭证及原令牌
+- **THEN** 返回 `403 AUTH_CSRF_INVALID`，账号及当前认证会话保持原样
+
+#### Scenario: 匿名会话失效后无法确认登录写入
+
+- **WHEN** 登录已使匿名预会话失效，但服务端无法确认新认证会话写入
+- **THEN** 返回 `503 AUTH_SERVICE_UNAVAILABLE` 且不交付认证 Cookie，用户下次主动登录时可以初始化有效的匿名预会话

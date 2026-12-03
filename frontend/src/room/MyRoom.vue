@@ -4,7 +4,7 @@ import { ApiRequestError } from '../api/requestJson'
 import { createRoom, readRoom, type Room } from './roomClient'
 
 const props = defineProps<{
-  withAccess: <T>(call: (access: string) => Promise<T>) => Promise<T>
+  withSession: <T>(call: (sessionId: string) => Promise<T>) => Promise<T>
   authBusy: boolean
 }>()
 
@@ -33,7 +33,7 @@ async function loadRoom() {
   loading.value = true
   readError.value = ''
   try {
-    const current = await props.withAccess(readRoom)
+    const current = await props.withSession(readRoom)
     // 认证层已校验会话归属，卸载后的组件也无需再显示请求结果。
     if (!active) return
     room.value = current
@@ -73,13 +73,13 @@ function closeForm() {
  */
 async function submit() {
   if (submitting.value || loading.value || props.authBusy || readError.value || room.value !== null) return
-  // 如果 Access Token 在写入前被明确拒绝，续期后的重发仍使用同一标题快照。
+  // 固定本次提交的标题，避免等待令牌时读取后来编辑的值。
   const submittedTitle = title.value
   submitting.value = true
   createError.value = ''
   titleError.value = ''
   try {
-    const created = await props.withAccess(access => createRoom(access, submittedTitle))
+    const created = await props.withSession(sessionId => createRoom(sessionId, submittedTitle))
     if (active) {
       room.value = created
       closeForm()

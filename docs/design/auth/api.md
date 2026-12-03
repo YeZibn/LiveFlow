@@ -4,32 +4,30 @@
 
 ## 公共约定
 
-- 路由前缀为 `/api/v1/auth`。有请求体的接口使用 `application/json` 和 UTF-8。成功响应直接返回业务对象，`204` 响应体为空。
-- 用户 ID 在 JSON 中使用十进制字符串，会话 ID 使用 UUID 字符串。接口时间戳使用 UTC ISO 8601，时长使用整数秒。
-- 普通受保护接口使用 `Authorization: Bearer <accessToken>`。注册、登录、刷新和退出使用各自约定的凭证，由浏览器携带 CSRF Cookie 并提交 CSRF 请求头。
-- Vue 仅在运行内存中保存 Access Token。Refresh Token 通过 Cookie 传递。注册、登录和刷新响应使用 `Cache-Control: no-store`。
+路由前缀为 `/api/v1/auth`。有请求体的接口使用 JSON 和 UTF-8。成功响应直接返回业务对象，`204` 为空。用户 ID 使用十进制字符串，会话 ID 使用 UUID，时间使用 UTC ISO 8601。
+
+受保护业务请求以 Session Cookie 认证，使用 `X-Session-Id` 提交页面固定的会话 ID。写请求还需 `X-CSRF-TOKEN`。页面恢复入口 `/me` 可省略会话头。 [校验顺序](security.md#http-接口与校验顺序)
 
 ## 路由
 
-| 方法与路径 | 输入与凭证 | 成功响应 | 服务端行为 |
-| --- | --- | --- | --- |
-| `GET /api/v1/auth/csrf?scope=pre-auth` | 匿名，无请求体 | `204` | 初始化或复用匿名预会话与匿名 CSRF Cookie |
-| `GET /api/v1/auth/csrf?scope=session` | Bearer 或当前 Refresh Cookie，无请求体 | `204` | 为已确认的当前会话补领认证态 CSRF Cookie |
-| `POST /api/v1/auth/register` | 匿名，`RegisterRequest`，CSRF | `201`，`CurrentUserResponse` | 创建账号并返回原样账号名 |
-| `POST /api/v1/auth/login` | `LoginRequest`，CSRF | `200`，`TokenResponse`，设置 `lf_refresh` | 校验密码并原子替换 Redis 当前会话 |
-| `POST /api/v1/auth/refresh` | `lf_refresh` Cookie，CSRF，无请求体 | `200`，`TokenResponse`，替换 `lf_refresh` | 在当前会话内轮换 Refresh Token，沿用原截止时间 |
-| `POST /api/v1/auth/logout` | `LogoutRequest`，`lf_refresh` Cookie，CSRF | `204`，清除 `lf_refresh` | 校验并原子撤销请求指向的当前会话 |
-| `GET /api/v1/auth/me` | Bearer Access Token，无请求体 | `200`，`CurrentUserResponse` | 按认证身份中的用户 ID 查询 MySQL |
+| 方法与路径 | 输入 | 成功响应 |
+| --- | --- | --- |
+| `GET /csrf?scope=pre-auth` | 可选匿名预会话 Cookie | `200`，匿名令牌 JSON，新建时设置匿名 Cookie |
+| `GET /csrf?scope=session` | 当前 Session Cookie、`X-Session-Id` | `200`，认证态令牌 JSON |
+| `POST /register` | 账号密码、匿名 CSRF | `201`，账号摘要 |
+| `POST /login` | 账号密码、匿名 CSRF | `200`，会话摘要、Session Cookie，清除匿名 Cookie |
+| `POST /logout` | Cookie、会话头、目标 `sessionId`、认证态 CSRF | `204`，定向撤销 |
+| `GET /me` | Session Cookie | `200`，会话摘要 |
 
 ## 接口详情
 
 ### 初始化 CSRF
 
-`scope` 必填，且只能出现一次。两个用途均返回不可缓存的 `204`。登录前用 `pre-auth` 初始化。恢复登录时如已持有认证态 CSRF Cookie，直接刷新，缺失时用 `session` 补领。补领只读验证调用身份，不变更会话。 [签发与校验顺序](security.md#http-接口与校验顺序)
+`scope` 必填且只能出现一次。两个用途均返回不可缓存的 `200` 和 JSON `{"token":"<CSRF Token>"}`。登录前用 `pre-auth` 初始化，匿名预会话创建起固定有效 15 分钟。登录成功或重载后通过 `session` 获取当前认证会话的原令牌。复用不改变会话期限。
 
 ### 注册
 
-`POST /api/v1/auth/register` 携带 `X-XSRF-TOKEN` 请求头。请求体包含 `username` 和 `password` 两个字符串。字段缺失、值为 `null`、字段类型错误或出现额外字段时返回 `400 INVALID_REQUEST`。密码确认和显示切换由前端表单处理，服务端按下方规则校验提交的密码。
+`POST /api/v1/auth/register` 携带 `X-CSRF-TOKEN` 请求头。请求体包含 `username` 和 `password` 两个字符串。字段缺失、值为 `null`、字段类型错误或出现额外字段时返回 `400 INVALID_REQUEST`。密码确认和显示切换由前端表单处理，服务端按下方规则校验提交的密码。
 
 ```json
 {
@@ -44,7 +42,7 @@
 
 ### 登录
 
-`POST /api/v1/auth/login` 携带 CSRF 请求头和以下 JSON。账号查询及账号维度限流按 `username` 的原始拼写执行，`Alice` 和 `alice` 分别匹配。密码验证通过且 Redis 确认会话替换后，返回 `200`、`TokenResponse` 和新的 `lf_refresh` Cookie。账号或密码错误统一返回 `AUTH_INVALID_CREDENTIALS`。账号与来源 IP 共同裁决登录额度，任一超限即返回整数秒 `Retry-After`。 [限流接口](../resilience/api.md#超限响应)
+`POST /api/v1/auth/login` 携带 CSRF 请求头和以下 JSON。账号查询及账号维度限流按 `username` 的原始拼写执行，`Alice` 和 `alice` 分别匹配。密码验证通过且 Redis 确认会话替换后，返回 `200`、会话摘要和新的 Session Cookie。账号或密码错误统一返回 `AUTH_INVALID_CREDENTIALS`。账号与来源 IP 共同裁决登录额度，任一超限即返回整数秒 `Retry-After`。 [限流接口](../resilience/api.md#超限响应)
 
 ```json
 {
@@ -53,25 +51,13 @@
 }
 ```
 
-### 刷新
-
-`POST /api/v1/auth/refresh` 的请求体为空。由浏览器发送 `lf_refresh`，Vue 附加 CSRF 请求头。轮换提交后返回 `200`、`TokenResponse` 和新的 `lf_refresh` Cookie。刷新前后的 `sessionId` 和 `sessionExpiresAt` 相同。凭证失效或命中重放时按 [错误响应](#错误响应) 处理。
-
 ### 退出
 
-`POST /api/v1/auth/logout` 携带 `lf_refresh` Cookie 和 CSRF 请求头，JSON 中的 `sessionId` 取自页面正在操作的登录会话。
-
-```json
-{
-  "sessionId": "4e28b81c-56ae-4f38-b775-fecb71f437b2"
-}
-```
-
-确认撤销后返回 `204` 并清除 `lf_refresh`。如果 Cookie 中的会话 ID 与请求目标不同，返回 `409 AUTH_SESSION_CHANGED`，保留当前 Cookie 和会话。凭证归属及 Redis 裁决见 [会话退出规则](session.md#原子操作与失败处理)。
+`POST /api/v1/auth/logout` 携带 Session Cookie、`X-Session-Id` 和认证态 CSRF。JSON 请求体为 `{"sessionId":"4e28b81c-56ae-4f34-b775-fecb71f437b2"}`，目标须与请求头及已认证的会话相同。确认撤销后返回 `204`，退出响应不设置或清除 Cookie。目标会话不同时返回 `409 AUTH_SESSION_CHANGED`。 [会话退出规则](session.md#原子操作与失败处理)
 
 ### 当前用户
 
-`GET /api/v1/auth/me` 携带 Bearer Access Token，请求体为空。通过鉴权后按登录身份的用户 ID 查询，返回 `200` 和 `CurrentUserResponse`。客户端无需额外提供用户 ID。
+`GET /api/v1/auth/me` 根据 Session Cookie 建立页面身份，并返回 `200` 和会话摘要。请求无正文。前端以此入口重新打开页面或确认当前身份。
 
 ## 请求字段
 
@@ -86,74 +72,33 @@
 
 ## 响应字段
 
-| DTO | 字段 | 类型 | 含义 |
-| --- | --- | --- | --- |
-| `TokenResponse` | `accessToken` | string | 签发的 JWT |
-| `TokenResponse` | `tokenType` | string | 固定为 `Bearer` |
-| `TokenResponse` | `expiresIn` | integer | Access Token 有效秒数，最多 900，并受会话截止时间限制 |
-| `TokenResponse` | `sessionId` | string | 本次登录的会话 UUID。刷新前后相同 |
-| `TokenResponse` | `sessionExpiresAt` | string | 本次登录的绝对截止时间。刷新前后相同 |
-| `CurrentUserResponse` | `userId` | string | MySQL 用户 ID 的十进制表示 |
-| `CurrentUserResponse` | `username` | string | 账号保存的原始用户名，保留大小写 |
+| 响应 | 字段 | 含义 |
+| --- | --- | --- |
+| 账号摘要 | `userId`、`username` | 用户 ID 字符串及原样登录名 |
+| 会话摘要 | `userId`、`username`、`sessionId`、`sessionExpiresAt` | 账号身份、非秘密会话标识及绝对截止时间 |
 
-`TokenResponse` 示例
-
-```json
-{
-  "accessToken": "<JWT>",
-  "tokenType": "Bearer",
-  "expiresIn": 900,
-  "sessionId": "4e28b81c-56ae-4f38-b775-fecb71f437b2",
-  "sessionExpiresAt": "2026-11-29T02:00:00Z"
-}
-```
-
-`CurrentUserResponse` 示例，注册成功和本人查询使用相同结构。
-
-```json
-{
-  "userId": "42",
-  "username": "Alice"
-}
-```
+登录、注册、`/me` 和 CSRF 签发返回 `Cache-Control: no-store`。
 
 ## Cookie 与 CSRF
 
-Cookie 的用途及签名边界见 [CSRF 安全设计](security.md#http-接口与校验顺序)。
-
-| Cookie | 配置及用法 |
+| 生产 Cookie | 用途 |
 | --- | --- |
-| `lf_refresh` | `HttpOnly`、`Secure`、`SameSite=Lax`、`Path=/api/v1/auth`，省略 `Domain`。`Max-Age` 为会话剩余秒数。退出成功使用相同名称、范围和 `Max-Age=0` 清除。正式环境使用 HTTPS，本地回环 HTTP 开发环境可显式覆盖 `Secure`。 |
-| `__Host-lf_pre` | 短期匿名预会话，`HttpOnly`。 |
-| `__Host-lf_csrf_pre` | Vue 可读，绑定匿名预会话。用于注册与登录。 |
-| `__Host-lf_csrf` | Vue 可读，绑定已登录的 `sessionId`。用于业务写请求、刷新和退出。 |
+| `__Host-lf_session` | HttpOnly 会话凭证，期限不超过会话截止时间 |
+| `__Host-lf_pre` | HttpOnly 匿名预会话 |
 
-三种 CSRF 相关 Cookie 在生产均使用 `Secure`、`Path=/`、`SameSite=Lax`，省略 `Domain`。显式启用的 `local` 回环 HTTP 使用去掉 `__Host-` 的名称。Vue 将当前操作对应的 CSRF Cookie 值通过 `X-XSRF-TOKEN` 回传。登录成功后服务端随响应签发认证态 CSRF 并清除匿名 Cookie。退出确认后清除 Refresh 和认证态 CSRF。认证态 CSRF 校验通过后，若 Refresh Cookie 指向的会话与退出目标不同，返回 `409` 并保留浏览器当前 Cookie。
+两种 Cookie 均使用 `Secure`、`SameSite=Lax`、`Path=/` 并省略 `Domain`。显式启用的本地回环 HTTP 去掉 `__Host-` 前缀。Vue 从 JSON 取得令牌，只保存在当前标签页内存，通过 `X-CSRF-TOKEN` 发送。 [认证校验](security.md#http-接口与校验顺序)
 
 ## 错误响应
 
-```json
-{
-  "code": "AUTH_SESSION_REPLACED",
-  "message": "当前账号已在其他会话登录"
-}
-```
+错误正文为 `{code, message}`。客户端通过 `code` 判定恢复动作。
 
-`code` 为稳定的客户端分支依据，`message` 用于提示。错误响应不暴露凭证值、摘要或存储异常细节。
-
-| HTTP | 错误码 | 触发条件与客户端处理 |
+| HTTP | 错误码 | 含义 |
 | --- | --- | --- |
-| `400` | `INVALID_REQUEST` | 请求体或字段格式错误，提示检查输入 |
-| `401` | `AUTH_INVALID_CREDENTIALS` | 账号不存在或密码不匹配，统一提示账号或密码错误 |
-| `401` | `AUTH_REQUIRED` | 缺少接口要求的 Bearer 凭证或 Refresh Cookie |
-| `401` | `AUTH_ACCESS_INVALID` | JWT 格式、签名或其他校验失败，清理对应本地会话 |
-| `401` | `AUTH_ACCESS_EXPIRED` | JWT 已到期，发起一次受跨标签页锁保护的刷新 |
-| `401` | `AUTH_SESSION_INACTIVE` | 通过 JWT 校验并定位账号后发现没有有效会话，清理对应本地状态 |
-| `401` | `AUTH_SESSION_REPLACED` | 通过 JWT 校验后发现该账号当前会话的 ID 不同，清理对应本地状态 |
-| `401` | `AUTH_REFRESH_INVALID` | Refresh Token 格式错误、摘要未知、会话过期或已替换，提示重新登录 |
-| `401` | `AUTH_REFRESH_REUSED` | 刷新命中当前会话的已消费摘要，该会话已撤销，提示重新登录 |
-| `403` | `AUTH_CSRF_INVALID` | 来源、Cookie、请求头、签名或会话绑定校验失败。补领合适的 CSRF 凭证后，由调用方决定是否重新提交 |
-| `409` | `AUTH_USERNAME_ALREADY_EXISTS` | 注册时发现完全相同的账号名，提示更换账号名或登录 |
-| `409` | `AUTH_SESSION_CHANGED` | 退出请求目标与浏览器 Refresh Cookie 所属会话不同，保留新会话 |
-| `429` | `AUTH_RATE_LIMITED` | 触发限流，登录和注册按 `Retry-After` 提示等待时间 |
-| `503` | `AUTH_SERVICE_UNAVAILABLE` | Redis 或 MySQL 等依赖不可用或写入结果无法确认。注册结果不明时可尝试登录，刷新结果不明时重新登录 |
+| `400` | `INVALID_REQUEST` | 输入不合法，或必需的页面会话头缺失、格式不合法 |
+| `401` | `AUTH_REQUIRED`、`AUTH_SESSION_INACTIVE` | 会话凭证缺失、无效、到期或已撤销 |
+| `401` | `AUTH_INVALID_CREDENTIALS` | 账号或密码错误 |
+| `403` | `AUTH_CSRF_INVALID` | 来源或 CSRF 校验失败 |
+| `409` | `AUTH_SESSION_CHANGED` | 页面操作目标与认证会话不同，重新载入身份，不自动重发操作 |
+| `409` | `AUTH_USERNAME_ALREADY_EXISTS` | 账号名已注册 |
+| `429` | `AUTH_RATE_LIMITED` | 超出登录、注册或匿名预会话新建限流，返回 `Retry-After` |
+| `503` | `AUTH_SERVICE_UNAVAILABLE` | 无法确认认证状态或会话写入结果 |

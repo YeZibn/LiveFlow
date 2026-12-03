@@ -2,7 +2,7 @@
 
 ## 公共约定
 
-两个 POST 都要求 `Authorization: Bearer <accessToken>`、认证态 CSRF Cookie 及 `X-XSRF-TOKEN` 请求头。后端从已验证的 JWT 取得账号和登录会话，按房间 UUID 定位房间。有效登录用户可向存在的房间发送并申请接收连接。成功响应为 JSON，携带 `Cache-Control: no-store`。房间路径参数沿用详情接口的标准小写 UUID v4。 [弹幕设计](design.md) · [房间 UUID 约定](../room/api.md#查询房间详情) · [Cookie 与 CSRF](../auth/api.md#cookie-与-csrf)
+两个 POST 都要求 Session Cookie、`X-Session-Id`、`X-CSRF-TOKEN`。后端从可信会话取得账号和登录会话，按房间 UUID 定位房间。有效登录用户可向存在的房间发送并申请接收连接。成功响应为 JSON，携带 `Cache-Control: no-store`。房间路径参数沿用详情接口的标准小写 UUID v4。 [弹幕设计](design.md) · [房间 UUID 约定](../room/api.md#查询房间详情) · [Cookie 与 CSRF](../auth/api.md#cookie-与-csrf)
 
 | 方法与路径 | 请求 | 成功结果 |
 | --- | --- | --- |
@@ -58,8 +58,9 @@ Ticket 是仅供建立一次连接的不透明随机值。成功响应的 `expir
 | 状态 | 错误码 | 行为 |
 | --- | --- | --- |
 | `400` | `INVALID_REQUEST` | 路径 UUID、正文结构或发送字段无效。提示修改输入。 |
-| `401`、`403` | 沿用认证和 CSRF 错误码 | 明确的 Access Token 过期沿用同会话续期并重发一次。会话失效后停止连接和发送。CSRF 失败时重新获取凭证，由用户重新提交。 |
+| `401`、`403` | 沿用认证和 CSRF 错误码 | 会话失效后停止连接和发送。CSRF 失败时重新获取凭证，由用户重新提交。 |
 | `404` | `ROOM_NOT_FOUND` | 目标房间不存在。结束本次操作，并提供返回入口。 |
+| `409` | `AUTH_SESSION_CHANGED` | 页面会话已变化，当前操作结束。重新载入身份。 |
 | `409` | `MESSAGE_ID_CONFLICT` | 同一去重键已接受过不同规范化正文。新正文需使用新 ID。 |
 | `429` | `MESSAGE_RATE_LIMITED` | 超过账号发送额度。响应头 `Retry-After` 为允许重试前的整数秒数。保留正文。 |
 | `503` | `AUTH_SERVICE_UNAVAILABLE` | 当前会话无法确认。按认证契约处理。 |

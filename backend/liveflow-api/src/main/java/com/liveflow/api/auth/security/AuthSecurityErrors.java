@@ -8,12 +8,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
-import org.springframework.security.oauth2.jwt.JwtValidationException;
-import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.csrf.CsrfException;
@@ -22,7 +19,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static com.liveflow.core.auth.AuthFailure.Code.*;
 
-/** 在 MVC 之前为 Bearer 或 CSRF 校验错误写出同款认证错误。 */
+/** 在 MVC 之前为会话或 CSRF 校验失败写出统一认证错误。 */
 @Component
 public class AuthSecurityErrors implements AuthenticationEntryPoint, AccessDeniedHandler {
 
@@ -46,22 +43,7 @@ public class AuthSecurityErrors implements AuthenticationEntryPoint, AccessDenie
     @Override
     public void commence(HttpServletRequest request, HttpServletResponse response, AuthenticationException exception)
             throws IOException {
-        AuthFailure.Code code = AUTH_REQUIRED;
-        if (exception instanceof AuthFailure failure) {
-            code = failure.code();
-        } else if (exception instanceof InvalidBearerTokenException) {
-            code = AUTH_ACCESS_INVALID;
-            // Spring 会包装 JWT 校验异常。这里保留「已到期」语义，供客户端决定是否续期。
-            if (exception.getCause() instanceof JwtValidationException validation
-                    && validation.getErrors().stream().anyMatch(e -> AUTH_ACCESS_EXPIRED.name().equals(e.getErrorCode()))) {
-                code = AUTH_ACCESS_EXPIRED;
-            }
-        }
-        if (AuthHttpError.status(code) == HttpStatus.UNAUTHORIZED) {
-            response.setHeader(HttpHeaders.WWW_AUTHENTICATE, code == AUTH_REQUIRED
-                    ? "Bearer" : "Bearer error=\"invalid_token\"");
-        }
-        write(response, code);
+        write(response, exception instanceof AuthFailure failure ? failure.code() : AUTH_REQUIRED);
     }
 
     /**
@@ -90,6 +72,7 @@ public class AuthSecurityErrors implements AuthenticationEntryPoint, AccessDenie
     private void write(HttpServletResponse response, AuthFailure.Code code) throws IOException {
         if (code == AUTH_SERVICE_UNAVAILABLE) dependencyUnavailable.increment();
         response.setStatus(AuthHttpError.status(code).value());
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.setCharacterEncoding("UTF-8");
         json.writeValue(response.getOutputStream(), AuthHttpError.from(code));

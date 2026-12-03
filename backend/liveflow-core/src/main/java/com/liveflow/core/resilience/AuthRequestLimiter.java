@@ -17,4 +17,7 @@ public interface AuthRequestLimiter {
      * @throws AuthFailure 注册窗口超额，或无法确认额度
      */
     void checkRegistrationLimit(String source);
+
+    /** 为新建预会话预留独立的来源额度。 */
+    void checkAnonymousSessionLimit(String source);
 }

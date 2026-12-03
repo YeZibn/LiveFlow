@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { ApiRequestError } from '../api/requestJson'
-import type { WithAccess } from '../auth/useAuth'
+import type { WithSession } from '../auth/useAuth'
 import { decodeRoomFrame, openRoomSocket, requestMessageReceipt, requestRoomHistory, requestRoomTicket, sendRoomMessage,
   unknownSubmissionReceipt, type MessageSubmission, type RoomMessage, type SubmissionReceiptReference } from './roomMessagesClient'
 
@@ -34,10 +34,10 @@ interface PendingSubmission {
 
 /**
  * @param roomId 已加载房间的 UUID
- * @param withAccess 当前会话的受保护请求入口
+ * @param withSession 当前会话的受保护请求入口
  * @returns 面板连接、历史、草稿与发送回执状态
  */
-export function useRoomMessages(roomId: string, withAccess: WithAccess) {
+export function useRoomMessages(roomId: string, withSession: WithSession) {
   const state = ref<'connecting' | 'ready' | 'reconnecting' | 'offline'>('connecting')
   const connectionError = ref('')
   const recent = shallowRef<RoomMessage[]>([])
@@ -128,7 +128,7 @@ export function useRoomMessages(roomId: string, withAccess: WithAccess) {
     connectionError.value = ''
     state.value = retries === 0 ? 'connecting' : 'reconnecting'
     try {
-      const issued = await withAccess(access => requestRoomTicket(access, roomId))
+      const issued = await withSession(sessionId => requestRoomTicket(sessionId, roomId))
       if (!current(attempt)) return
       const connection = openRoomSocket()
       socket = connection
@@ -250,7 +250,7 @@ export function useRoomMessages(roomId: string, withAccess: WithAccess) {
     const beforeSeq = view.before
     view.status = 'loading'
     try {
-      const page = await withAccess(access => requestRoomHistory(access, roomId, { beforeSeq }))
+      const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId, { beforeSeq }))
       // 连接重建不影响历史 GET，只有退出回看或更换房间会作废本次结果。
       if (view !== reading.value) return
       view.messages = mergeMessages(view.messages, page.items, true)
@@ -339,7 +339,7 @@ export function useRoomMessages(roomId: string, withAccess: WithAccess) {
     syncing.value = true
     let delay = 0
     try {
-      const page = await withAccess(access => requestRoomHistory(access, roomId))
+      const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId))
       if (refresh !== historyRefresh) return
       receiveMessages(page.items, true)
       refresh.failures = 0
@@ -379,7 +379,7 @@ export function useRoomMessages(roomId: string, withAccess: WithAccess) {
     const submission = pending.value
     submitting.value = true
     try {
-      const queued = await withAccess(access => sendRoomMessage(access, roomId, submission.body), { replayOnExpired: false })
+      const queued = await withSession(sessionId => sendRoomMessage(sessionId, roomId, submission.body))
       if (!active || pending.value !== submission) return
       trackReceipt(submission, queued)
       feedback.value = '已入队，等待发送确认。'
@@ -439,7 +439,7 @@ export function useRoomMessages(roomId: string, withAccess: WithAccess) {
     }
     checkingReceipt.value = true
     try {
-      const receipt = await withAccess(access => requestMessageReceipt(access, roomId, submissionId))
+      const receipt = await withSession(sessionId => requestMessageReceipt(sessionId, roomId, submissionId))
       if (!active || pending.value !== submission) return
       if (receipt.status === 'accepted') {
         clearSubmittedDraft(submission)

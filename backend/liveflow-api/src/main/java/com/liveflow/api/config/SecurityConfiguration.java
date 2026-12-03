@@ -2,13 +2,9 @@ package com.liveflow.api.config;
 
 import com.liveflow.api.auth.security.AuthSecurityErrors;
 import com.liveflow.api.auth.security.CsrfProtection;
-import com.liveflow.api.auth.security.SessionCsrfFilter;
-import com.liveflow.core.auth.session.AuthSessionStore;
-import com.liveflow.core.auth.service.AccessTokenService;
+import com.liveflow.api.auth.security.SessionSecurityFilter;
 import com.liveflow.core.auth.service.AuthService;
 import jakarta.servlet.DispatcherType;
-import java.util.List;
-import java.util.UUID;
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -17,9 +13,8 @@ import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
-import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
-import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.web.util.matcher.AndRequestMatcher;
 import org.springframework.security.web.util.matcher.DispatcherTypeRequestMatcher;
@@ -34,40 +29,29 @@ class SecurityConfiguration {
     /**
      * 构建并注册 Spring Security 过滤链。
      * 健康检查允许匿名访问，{@code local} profile 额外允许本地 WebSocket 测试端点的握手。
-     * 认证接口根据凭证用途分别校验 CSRF、JWT 与 Redis 当前会话，其余请求由默认拒绝规则处理。
+     * 认证接口根据凭证用途分别校验 CSRF 与 Redis 当前会话，其余请求由默认拒绝规则处理。
      *
      * @param http Spring Security 提供的 Web 安全构建器，用于声明授权规则
      * @param environment 当前 Spring 环境，用于判断 {@code local} profile 是否启用
      * @param csrf 按会话和用途校验 CSRF 凭证
-     * @param auth 解析 Refresh Cookie 所指向的候选会话
-     * @param decoder Access Token 的签名和声明校验器
-     * @param sessions 认证会话的权威状态仓储
+     * @param auth 认证 Session Cookie
      * @param errors 过滤链共用的认证错误响应
      * @return 由 Spring Security 用于处理入站 HTTP 请求的过滤链
      * @throws Exception 配置授权规则或构建过滤链失败时抛出，应用无法完成启动
      */
     @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http, Environment environment,
-            CsrfProtection csrf, AuthService auth, AccessTokenService decoder,
-            AuthSessionStore sessions, AuthSecurityErrors errors) throws Exception {
-        // 当前登录由 JWT 与 Redis 会话决定，Servlet 会话无需保存认证状态或待恢复请求。
+            CsrfProtection csrf, AuthService auth, AuthSecurityErrors errors) throws Exception {
+        // 当前登录由 Redis 会话决定，Servlet 会话无需保存认证状态或待恢复请求。
         return http.sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(AbstractHttpConfigurer::disable)
                 .logout(AbstractHttpConfigurer::disable)
-                // 会话绑定校验需要可信的 Bearer 身份，由会话感知过滤器统一处理。
                 .csrf(AbstractHttpConfigurer::disable)
-                .addFilterAfter(new SessionCsrfFilter(csrf, auth, errors), BearerTokenAuthenticationFilter.class)
+                .addFilterBefore(new SessionSecurityFilter(csrf, auth, errors), AuthorizationFilter.class)
                 .exceptionHandling(exceptions -> exceptions.authenticationEntryPoint(errors).accessDeniedHandler(errors))
-                .oauth2ResourceServer(resource -> resource.authenticationEntryPoint(errors)
-                        .jwt(jwt -> jwt.decoder(decoder).jwtAuthenticationConverter(token -> {
-                            // 即使 JWT 尚未到期，账号的旧会话也必须被拒绝。
-                            sessions.requireCurrent(Long.parseLong(token.getSubject()),
-                                    UUID.fromString(token.getClaimAsString("sid")));
-                            return new JwtAuthenticationToken(token, List.of());
-                        })))
                 .authorizeHttpRequests(authorize -> {
                     // 按 Actuator 端点 ID 匹配，管理端点的基础路径调整后仍能识别健康检查。
-                    // 入口已完成 Bearer、会话与 CSRF 校验，仅放行该 POST 的内部响应重派发。
+                    // 入口已完成会话与 CSRF 校验，仅放行该 POST 的内部响应重派发。
                     authorize.requestMatchers(new AndRequestMatcher(new DispatcherTypeRequestMatcher(DispatcherType.ASYNC),
                             PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST,
                                     "/api/v1/rooms/{roomId}/messages"))).permitAll();
@@ -78,8 +62,8 @@ class SecurityConfiguration {
                         authorize.requestMatchers(EndpointRequest.to("metrics")).permitAll();
                     }
                     authorize.requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf").permitAll()
-                            .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/refresh",
-                                    "/api/v1/auth/logout").permitAll()
+                            .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
+                            .requestMatchers(HttpMethod.POST, "/api/v1/auth/logout").authenticated()
                             .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").authenticated()
                             .requestMatchers(HttpMethod.GET, "/api/v1/users/me/profile").authenticated()
                             .requestMatchers(HttpMethod.PUT, "/api/v1/users/me/profile").authenticated()

@@ -1,5 +1,6 @@
 package com.liveflow.api.room.message;
 
+import com.liveflow.core.auth.session.AuthSessionStore.Session;
 import com.liveflow.core.room.message.RoomEvents.Queued;
 import com.liveflow.core.room.message.RoomEvents.Scope;
 import com.liveflow.core.room.message.RoomHistoryService;
@@ -18,7 +19,6 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.security.oauth2.jwt.Jwt;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,8 +35,7 @@ class RoomMessageControllerTest {
         UUID session = UUID.randomUUID();
         String room = UUID.randomUUID().toString();
         String clientId = UUID.randomUUID().toString();
-        var jwt = Jwt.withTokenValue("test-token").header("alg", "HS256")
-                .subject("42").claim("sid", session.toString()).build();
+        var identity = new Session(42, session, Instant.now().plusSeconds(600), "test-csrf");
         var reservation = new Queued(UUID.randomUUID(), Instant.parse("2026-11-24T00:00:00.123Z"));
         var broker = new CompletableFuture<Queued>();
         when(messages.send(new Scope(42, session, room), clientId, "测试弹幕"))
@@ -44,7 +43,7 @@ class RoomMessageControllerTest {
         var body = ("{\"clientMessageId\":\"" + clientId + "\",\"content\":\"测试弹幕\"}")
                 .getBytes(StandardCharsets.UTF_8);
 
-        var response = controller.send(jwt, room, body);
+        var response = controller.send(identity, room, body);
         var timeout = assertThrows(ExecutionException.class, () -> response.get(5, TimeUnit.SECONDS));
         var failure = (RoomMessageFailure) timeout.getCause();
         assertThat(failure.code()).isEqualTo(RoomMessageFailure.Code.MESSAGE_SUBMISSION_UNKNOWN);

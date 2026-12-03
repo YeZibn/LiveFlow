@@ -8,7 +8,7 @@ LiveFlow 是基于 Java 的直播弹幕系统。第一阶段用一个 Spring Boo
 | --- | --- | --- |
 | 后端 | Java 21、Maven Wrapper 3.9.14、Spring Boot 4.1.3 | 用 Spring MVC 提供 HTTP API，由 Spring Boot 统一管理依赖版本 |
 | 实时接入 | Spring WebSocket、原生 WebSocket、JSON | 连接管理、房间订阅、客户端消息收发 |
-| 认证 | Spring Security、JWT Access Token、Redis 登录会话和 Refresh Token 轮换 | HTTP 鉴权、登录续期和单账户单登录 |
+| 认证 | Spring Security、HttpOnly Session Cookie 和 Redis 登录会话 | HTTP 鉴权、页面恢复和单账户单登录 |
 | 数据 | MySQL 8.4.13、MyBatis-Plus 3.5.18、Flyway | 保存用户、房间和历史弹幕，管理数据库变更 |
 | 分布式状态 | Redis 8.2.11、Spring Data Redis | 房间频道广播、认证状态和限流 |
 | 消息 | Apache Kafka 4.3.2（KRaft）、Spring for Apache Kafka | 接收弹幕事件，供广播和持久化消费组分别消费 |
@@ -29,7 +29,7 @@ Spring Boot 3.5 已结束开源支持，项目使用 Spring Boot 4.1 和对应�
 | `liveflow-infrastructure` | Redis 会话和弹幕预约、Kafka Streams 裁决与消费组、Redis 房间订阅，依赖 `core` |
 | `liveflow-api` | MVC 控制器、HTTP 安全、WebSocket 接入和应用配置，依赖另外两个模块并打包可执行 JAR |
 
-- [账号注册与登录认证 V1](docs/design/auth/design.md) 涵盖账号注册、密码规则、区分大小写的账号索引、Redis 单会话和凭证轮换。
+- [账号注册与登录认证 V1](docs/design/auth/design.md) 涵盖账号注册、密码规则、区分大小写的账号索引、Redis 单会话和凭证校验。
 - [个人主页 V1](docs/design/profile/design.md) 涵盖个人主页入口、昵称与头像等资料的编辑流程、本人资料接口和 MySQL 存储。
 - [直播间 V1](docs/design/room/design.md) 定义一人一房、统一列表与名称搜索、UUID 进入、观看页布局，以及对应的 HTTP 接口和数据库索引。
 - [房间存在性缓存方案](docs/design/room/design.md#房间存在性缓存) 定义三实例共享回填、创建后预热和 MySQL 回源保护。
@@ -52,9 +52,6 @@ docker compose ps
 另开终端，从仓库根目录启动后端。
 
 ```bash
-# 首次本地启动时生成密钥。需要跨重启保留凭证时，从私有配置注入同一密钥。
-export LIVEFLOW_JWT_SIGNING_KEY="$(openssl rand -base64 32)"
-export LIVEFLOW_CSRF_SIGNING_KEY="$(openssl rand -base64 32)"
 export LIVEFLOW_LOCAL_SECURE_COOKIE=false
 cd backend
 ./mvnw -pl liveflow-api -am package
@@ -98,9 +95,9 @@ curl --fail http://127.0.0.1:18080/actuator/health
 
 启动前后端后，打开 Vue 登录页，点击「注册」，输入账号和两次一致的密码。注册成功后页面预填账号名，使用刚设置的密码登录。账号严格区分大小写。新密码为 10–25 个可见 ASCII 字符，并同时包含大写字母、小写字母、数字和符号。使用旧测试数据的环境可按重建流程切换。 [注册接口](docs/design/auth/api.md#注册) · [测试数据重建](docs/design/auth/database.md#开发与测试数据重建)
 
-同一账号的新登录会替换原会话。可以用两个独立浏览器会话观察替换行为，用同一个浏览器的两个标签页观察刷新与退出协调。生产环境使用 HTTPS，分别注入 JWT 与 CSRF 的 Base64 随机签名密钥，并配置 `LIVEFLOW_CSRF_ALLOWED_ORIGINS`。回环 HTTP 覆盖只适用于 `local` profile。 [签发、配置和切换](docs/design/auth/security.md#生产配置与切换)
+同一账号的新登录会替换原会话。可以用两个独立浏览器会话观察替换行为，用同一个浏览器的两个标签页观察会话恢复和退出协调。生产环境使用 HTTPS，并配置 `LIVEFLOW_CSRF_ALLOWED_ORIGINS`。回环 HTTP 覆盖只适用于 `local` profile。 [签发、配置和切换](docs/design/auth/security.md#生产配置与切换)
 
-手动联调时，先请求 `GET /api/v1/auth/csrf?scope=pre-auth`，提交注册或登录时将匿名 CSRF Cookie 值作为 `X-XSRF-TOKEN`。登录成功后改用认证态 CSRF Cookie。该 Cookie 缺失时，可用当前 Refresh Cookie 请求 `GET /api/v1/auth/csrf?scope=session` 补领。生产和回环 HTTP 的名称见 [Cookie 契约](docs/design/auth/api.md#cookie-与-csrf)。
+手动联调时，先请求 `GET /api/v1/auth/csrf?scope=pre-auth`。注册或登录提交返回 JSON 的 `token`，使用请求头 `X-CSRF-TOKEN`。登录后，以 Session Cookie 和当前 `X-Session-Id` 请求 `GET /api/v1/auth/csrf?scope=session`。业务写请求同时携带 `X-Session-Id` 和认证态令牌。Vue 只在当前标签页内存保存令牌。 [Cookie 与 CSRF](docs/design/auth/api.md#cookie-与-csrf)。
 
 登录限流采用 60 秒固定窗口，每个原样账号 5 次，每个连接来源 15 次。注册独立计数，默认每个来源 600 秒内 10 次。两个入口超限都返回 `Retry-After`。可用 `LIVEFLOW_REGISTRATION_WINDOW_SECONDS` 和 `LIVEFLOW_REGISTRATION_MAX_ATTEMPTS` 配置注册额度。当前来源以服务端看到的连接地址为准。反向代理部署时，应按实际受信代理边界配置来源地址解析。
 
@@ -110,7 +107,7 @@ curl --fail http://127.0.0.1:18080/actuator/health
 (cd backend && LIVEFLOW_AUTH_INTEGRATION=true ./mvnw clean verify)
 ```
 
-本地联调覆盖了登录、页面重载、双标签页会话协调、退出和开发探测。浏览器中的过期、迟到响应和续期结果不明确通过本地故障注入复现。后端用签名正确但已过期的 JWT 测试实际过期判定，认证依赖故障在仓储边界模拟。
+认证集成测试覆盖登录、页面恢复、会话过期、跨标签页会话目标、定向退出及房间连接撤销。认证依赖故障可在仓储边界模拟。
 
 ## 构建与停机
 

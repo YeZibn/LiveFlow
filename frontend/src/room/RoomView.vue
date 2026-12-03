@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiRequestError } from '../api/requestJson'
-import type { WithAccess } from '../auth/useAuth'
+import type { WithSession } from '../auth/useAuth'
 import RoomMessages from './RoomMessages.vue'
 import { readRoomDetails, type RoomDetails } from './roomClient'
 
 const props = defineProps<{
   roomId: string
   listReturn: string
-  withAccess: WithAccess
+  withSession: WithSession
 }>()
 
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -38,8 +38,8 @@ async function loadRoom() {
   loading.value = true
   try {
     const id = props.roomId
-    const details = await props.withAccess(access => readRoomDetails(access, id))
-    // withAccess 验证会话，组件以房间和会话为键，卸载后忽略迟到结果。
+    const details = await props.withSession(sessionId => readRoomDetails(sessionId, id))
+    // withSession 验证会话，组件以房间和会话为键，卸载后忽略迟到结果。
     if (active) room.value = details
   } catch (cause) {
     if (!active) return
@@ -97,7 +97,7 @@ async function copyLink() {
       <section class="video" aria-label="直播画面">
         <p>直播画面尚未接入</p>
       </section>
-      <RoomMessages :room-id="room.roomId" :with-access="withAccess" />
+      <RoomMessages :room-id="room.roomId" :with-session="withSession" />
     </div>
   </div>
 </template>

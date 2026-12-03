@@ -15,42 +15,77 @@ export class ApiRequestError extends Error {
   }
 }
 
-export type CsrfScope = 'pre-auth' | 'session'
+interface SessionCsrf {
+  sessionId: string
+  token?: string
+  pending?: Promise<string>
+}
 
-/**
- * @param scope 匿名写请求或认证态写请求使用的凭证用途
- * @returns 浏览器可读的对应 CSRF 值，凭证缺失时为空
- */
-export function readCsrfCookie(scope: CsrfScope): string | undefined {
-  const prefix = window.location.protocol === 'https:' ? '__Host-' : ''
-  const name = prefix + (scope === 'pre-auth' ? 'lf_csrf_pre' : 'lf_csrf') + '='
-  return document.cookie.split(';').map(cookie => cookie.trim()).find(cookie => cookie.startsWith(name))?.slice(name.length)
+let currentCsrf: SessionCsrf | undefined
+
+/** 保存当前页面的令牌作用域，先前在途的响应无法写入新作用域。 */
+export function bindSessionCsrf(sessionId?: string) {
+  if (currentCsrf?.sessionId !== sessionId) {
+    currentCsrf = sessionId ? { sessionId } : undefined
+  }
+}
+
+export async function getCsrfToken(scope: 'pre-auth' | 'session', sessionId?: string) {
+  const result = await requestJson<{ token?: unknown }>(`/api/v1/auth/csrf?scope=${scope}`, { sessionId })
+  if (typeof result.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(result.token)) {
+    throw new ApiRequestError(0, 'RESPONSE_INVALID', '服务响应无法确认。')
+  }
+  return result.token
+}
+
+export async function sessionCsrf(sessionId: string): Promise<string> {
+  const binding = currentCsrf
+  if (binding?.sessionId !== sessionId) {
+    throw new ApiRequestError(409, 'AUTH_SESSION_CHANGED', '登录会话已变化，请核对当前登录账号。')
+  }
+  if (binding.token) return binding.token
+  binding.pending ??= getCsrfToken('session', sessionId).then(token => {
+    if (currentCsrf !== binding) {
+      throw new ApiRequestError(409, 'AUTH_SESSION_CHANGED', '登录会话已变化，请核对当前登录账号。')
+    }
+    binding.token = token
+    return token
+  }).finally(() => {
+    binding.pending = undefined
+  })
+  return binding.pending
+}
+
+export function renewSessionCsrf(sessionId: string) {
+  if (currentCsrf?.sessionId === sessionId && !currentCsrf.pending) {
+    currentCsrf.token = undefined
+  }
+  return sessionCsrf(sessionId)
 }
 
 /**
- * 调用同源 JSON 接口。写请求附带 CSRF，受保护的请求由调用方提供 Bearer。
+ * 调用同源 JSON 接口。写请求附带 CSRF，受保护的请求由调用方提供页面会话标识。
  * @param path 以 /api/ 开头的接口路径
- * @param options HTTP 方法、正文、可选的 Access Token 和写请求的 CSRF 用途
+ * @param options HTTP 方法、正文、可选的页面会话标识及匿名写请求的令牌
  * @returns 成功响应的数据，204 时返回 undefined
  * @throws ApiRequestError HTTP 失败、响应无效或网络错误
  */
 export async function requestJson<T>(path: string, options: {
   method?: 'GET' | 'POST' | 'PUT'
   body?: object
-  access?: string
-  csrfScope?: CsrfScope
+  sessionId?: string
+  csrfToken?: string
 } = {}): Promise<T> {
   const headers = new Headers({ Accept: 'application/json' })
   if (options.body) {
     headers.set('Content-Type', 'application/json')
   }
   if (options.method === 'POST' || options.method === 'PUT') {
-    // Refresh Cookie 由浏览器自动发送，脚本只读取可访问的 CSRF Cookie。
-    const token = readCsrfCookie(options.csrfScope ?? 'session')
-    if (token) headers.set('X-XSRF-TOKEN', token)
+    const token = options.csrfToken ?? (options.sessionId ? await sessionCsrf(options.sessionId) : undefined)
+    if (token) headers.set('X-CSRF-TOKEN', token)
   }
-  if (options.access) {
-    headers.set('Authorization', `Bearer ${options.access}`)
+  if (options.sessionId) {
+    headers.set('X-Session-Id', options.sessionId)
   }
 
   try {
@@ -62,7 +97,7 @@ export async function requestJson<T>(path: string, options: {
       cache: 'no-store',
       signal: AbortSignal.timeout(8000),
     })
-    // CSRF 初始化和退出都是空响应，直接返回会避免把成功当作 JSON 解析失败。
+    // 退出成功返回空响应。
     if (response.status === 204) {
       return undefined as T
     }

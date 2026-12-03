@@ -1,5 +1,6 @@
 package com.liveflow.api.room.message;
 
+import com.liveflow.core.auth.session.AuthSessionStore.Session;
 import com.liveflow.api.auth.AuthHttpError;
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.room.RoomUuid;
@@ -28,7 +29,6 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.TransactionException;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -82,7 +82,7 @@ public class RoomMessageController {
 
     /**
      * 签发只能用于此房间的一次性接收票据。
-     * @param jwt 安全链已验证的当前登录身份
+     * @param session 安全链已验证的当前登录身份
      * @param roomId 路径中的房间 UUID
      * @return 不可缓存的票据及有效期
      * @throws RoomMessageFailure 房间无效、不存在或签发失败
@@ -90,21 +90,21 @@ public class RoomMessageController {
      */
     @PostMapping("/ws-ticket")
     public ResponseEntity<RoomTicketService.Issued> ticket(
-            @AuthenticationPrincipal Jwt jwt, @PathVariable("roomId") String roomId) {
-        var issued = tickets.issue(Long.parseLong(jwt.getSubject()), sessionId(jwt), roomId);
+            @AuthenticationPrincipal Session session, @PathVariable("roomId") String roomId) {
+        var issued = tickets.issue(session.userId(), session.sessionId(), roomId);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(issued);
     }
 
     /**
      * 提交一次弹幕，在 Broker 确认后提供正式回执的查询地址。
-     * @param jwt 安全链已验证的当前登录身份
+     * @param session 安全链已验证的当前登录身份
      * @param roomId 路径中的房间 UUID
      * @param body 仅允许提交标识和正文的 UTF-8 JSON
      * @return Broker 确认后的 202，附同房间下的回执地址
      * @throws RoomMessageFailure 参数、预约或生产不满足接入条件
      */
     @PostMapping(path = "/messages", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public CompletableFuture<ResponseEntity<QueuedResponse>> send(@AuthenticationPrincipal Jwt jwt,
+    public CompletableFuture<ResponseEntity<QueuedResponse>> send(@AuthenticationPrincipal Session session,
             @PathVariable("roomId") String roomId, @RequestBody byte[] body) {
         JsonNode input = reader.readValue(body);
         if (input == null || !input.isObject() || input.size() != 2
@@ -112,7 +112,7 @@ public class RoomMessageController {
             throw invalid();
         }
 
-        var attempt = messages.send(scope(jwt, roomId), input.get("clientMessageId").asString(),
+        var attempt = messages.send(scope(session, roomId), input.get("clientMessageId").asString(),
                 input.get("content").asString());
         // 只约束 HTTP 等待，实际生产、熔断回报与原预约写回继续完成。
         return attempt.confirmation().copy().orTimeout(3, TimeUnit.SECONDS).handle((queued, failure) -> {
@@ -130,7 +130,7 @@ public class RoomMessageController {
     }
 
     /**
-     * @param jwt 当前登录会话
+     * @param session 当前登录会话
      * @param roomId 作用域中的房间
      * @param submissionId 公开预约标识
      * @param query 应为空的查询参数
@@ -138,14 +138,14 @@ public class RoomMessageController {
      * @return 当前作用域的公开终态或 unconfirmed
      */
     @GetMapping("/messages/submissions/{submissionId}")
-    public ResponseEntity<Map<String, Object>> receipt(@AuthenticationPrincipal Jwt jwt,
+    public ResponseEntity<Map<String, Object>> receipt(@AuthenticationPrincipal Session session,
             @PathVariable("roomId") String roomId, @PathVariable("submissionId") String submissionId,
             @RequestParam MultiValueMap<String, String> query, HttpServletRequest request) {
         if (!RoomUuid.isCanonical(roomId) || !RoomUuid.isCanonical(submissionId) || !query.isEmpty()
                 || request.getContentLengthLong() > 0 || request.getHeader(HttpHeaders.TRANSFER_ENCODING) != null) {
             throw invalid();
         }
-        var receipt = receipts.find(scope(jwt, roomId), UUID.fromString(submissionId));
+        var receipt = receipts.find(scope(session, roomId), UUID.fromString(submissionId));
         Map<String, Object> response;
         if (receipt.isEmpty()) {
             unconfirmed.increment();
@@ -201,8 +201,8 @@ public class RoomMessageController {
         }
     }
 
-    private static Scope scope(Jwt jwt, String roomId) {
-        return new Scope(Long.parseLong(jwt.getSubject()), sessionId(jwt), roomId);
+    private static Scope scope(Session session, String roomId) {
+        return new Scope(session.userId(), session.sessionId(), roomId);
     }
 
     @ExceptionHandler(RoomMessageFailure.class)
@@ -246,14 +246,6 @@ public class RoomMessageController {
                 .body(AuthHttpError.from(failure.code()));
     }
 
-    /**
-     * 从已验证的身份提取会话标识，供票据绑定及弹幕判重使用。
-     * @param jwt 通过安全过滤链的 Access Token
-     * @return 登录会话 UUID
-     */
-    private static UUID sessionId(Jwt jwt) {
-        return UUID.fromString(jwt.getClaimAsString("sid"));
-    }
 
     /**
      * @param submissionId 本次预约的公开回执标识

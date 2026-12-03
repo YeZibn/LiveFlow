@@ -2,9 +2,9 @@
 
 ## 公共约定
 
-调用方为 LiveFlow 同源 Vue 客户端。四个接口均要求 `Authorization: Bearer <accessToken>`。后端从已通过签名与 Redis 当前会话校验的 JWT `sub` 取得账号 ID。创建和本人查询按账号归属操作。统一列表和房间详情向所有有效登录会话开放。成功响应为 `application/json`，携带 `Cache-Control: no-store`。 [直播间设计](design.md) · [认证公共约定](../auth/api.md#公共约定)
+调用方为 LiveFlow 同源 Vue 客户端。四个接口均验证 Session Cookie 和 `X-Session-Id`。后端从可信会话取得账号 ID。创建和本人查询按账号归属操作。统一列表和房间详情向所有有效登录会话开放。成功响应为 `application/json`，携带 `Cache-Control: no-store`。 [直播间设计](design.md) · [认证公共约定](../auth/api.md#公共约定)
 
-创建请求发送 `Content-Type: application/json`，沿用 认证态 CSRF Cookie 和 `X-XSRF-TOKEN` 请求头。查询请求无请求体。 [Cookie 与 CSRF](../auth/api.md#cookie-与-csrf)
+创建请求发送 `Content-Type: application/json`，使用 `X-CSRF-TOKEN` 请求头提交认证态令牌。查询请求无请求体。 [Cookie 与 CSRF](../auth/api.md#cookie-与-csrf)
 
 ## 路由
 
@@ -137,9 +137,10 @@
 | `400` | `INVALID_REQUEST` | 创建请求结构或名称无效。保留输入并提示修正。 |
 | `400` | `INVALID_REQUEST` | 列表查询参数无效或游标与关键词不匹配。保留搜索输入并从第一页重新查询。 |
 | `400` | `INVALID_REQUEST` | 详情请求的房间 ID 格式无效。显示「房间链接无效」。 |
-| `401` | 沿用认证错误码 | Bearer 缺失、无效、已过期或会话失效。账号已不存在时返回 `AUTH_SESSION_INACTIVE`。明确的 `AUTH_ACCESS_EXPIRED` 可在同会话续期后重发一次原请求。 |
+| `401` | 沿用认证错误码 | Session Cookie 缺失、无效、已过期或会话失效。账号已不存在时返回 `AUTH_SESSION_INACTIVE`。 |
 | `403` | `AUTH_CSRF_INVALID` | 创建请求未通过 CSRF 校验。保留表单，重新获取 CSRF 后允许用户提交。 |
 | `404` | `ROOM_NOT_FOUND` | 合法的 UUID 没有对应房间。显示「房间不存在」，提供返回直播间列表入口。 |
+| `409` | `AUTH_SESSION_CHANGED` | 页面会话与 Cookie 认证会话不同。重新载入身份，原操作不自动重发。 |
 | `409` | `ROOM_ALREADY_EXISTS` | 当前账号已有房间。重新读取本人房间，显示已存在的记录。 |
 | `503` | `AUTH_SERVICE_UNAVAILABLE` | 认证依赖故障。沿用认证模块处理。 |
 | `503` | `ROOM_SERVICE_UNAVAILABLE` | 房间读取或写入故障。读取可重试。创建结果可能不明确时先查询本人房间。 |

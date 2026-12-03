@@ -1,18 +1,18 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
-import type { WithAccess } from '../auth/useAuth'
+import type { WithSession } from '../auth/useAuth'
 import { useRoomMessages } from './useRoomMessages'
 
 const props = defineProps<{
   roomId: string
-  withAccess: WithAccess
+  withSession: WithSession
 }>()
 
 const { state, connectionError, messages, content, submitting, canSend, feedback, failed, reconnect, send,
   syncing, syncFeedback, cooldownSeconds, showSubmissionActions, pendingContent, canCheckReceipt,
   checkingReceipt, checkReceipt, dismissSubmission, isReading, olderStatus, hasNewMessages,
   canFollowFromBottom, beginReading, endReading, loadOlder } =
-  useRoomMessages(props.roomId, props.withAccess)
+  useRoomMessages(props.roomId, props.withSession)
 const log = ref<HTMLElement>()
 const LOAD_EARLIER_DISTANCE = 48
 let lastScrollTop = 0

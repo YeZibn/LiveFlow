@@ -1,5 +1,6 @@
 package com.liveflow.api.profile.controller;
 
+import com.liveflow.core.auth.session.AuthSessionStore.Session;
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.profile.service.UserProfileService;
 import com.liveflow.core.profile.service.UserProfileService.InvalidProfileException;
@@ -12,7 +13,6 @@ import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -37,20 +37,20 @@ public class UserProfileController {
     /**
      * 返回已保存的本人资料，首次查看时返回默认资料。
      *
-     * @param jwt 已通过签名和当前会话校验的 JWT
+     * @param session 已通过校验的会话身份
      * @return 不可缓存的本人资料响应
      * @throws AuthFailure 认证身份对应的账号已不存在
      * @throws DataAccessException 资料库读取失败
      */
     @GetMapping
-    public ResponseEntity<ProfileResponse> read(@AuthenticationPrincipal Jwt jwt) {
-        return response(profiles.read(Long.parseLong(jwt.getSubject())));
+    public ResponseEntity<ProfileResponse> read(@AuthenticationPrincipal Session session) {
+        return response(profiles.read(session.userId()));
     }
 
     /**
      * 将完整表单保存到当前账号。
      *
-     * @param jwt 已通过签名和当前会话校验的 JWT
+     * @param session 已通过校验的会话身份
      * @param body 客户端提交的资料 JSON
      * @return 不可缓存的已提交资料
      * @throws InvalidProfileException 请求结构或字段规则无效
@@ -59,10 +59,10 @@ public class UserProfileController {
      * @throws TransactionException 资料事务无法完成
      */
     @PutMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<ProfileResponse> save(@AuthenticationPrincipal Jwt jwt, @RequestBody JsonNode body) {
+    public ResponseEntity<ProfileResponse> save(@AuthenticationPrincipal Session session, @RequestBody JsonNode body) {
         UpdateProfileRequest input = parse(body);
         // 资料归属只从安全上下文取得，提交的三个字段仅用于更新资料内容。
-        return response(profiles.save(Long.parseLong(jwt.getSubject()), input.nickname(), input.avatarKey(), input.bio()));
+        return response(profiles.save(session.userId(), input.nickname(), input.avatarKey(), input.bio()));
     }
 
     /**

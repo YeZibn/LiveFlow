@@ -3,10 +3,11 @@ package com.liveflow.api.auth.controller;
 import com.liveflow.api.auth.security.CsrfProtection;
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.auth.service.AuthService;
+import com.liveflow.core.auth.session.AuthSessionStore.AnonymousSession;
+import com.liveflow.core.auth.session.AuthSessionStore.Session;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
@@ -14,20 +15,21 @@ import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
 
-/** 认证 HTTP 入口。JSON 只交付短期访问凭证，刷新凭证通过 Cookie 交付。 */
+import static com.liveflow.api.auth.security.SessionSecurityFilter.ANONYMOUS_SESSION_ATTRIBUTE;
+
+/** 认证 HTTP 入口。JSON 交付会话摘要，凭证通过 HttpOnly Cookie 交付。 */
 @RestController
 @RequestMapping("/api/v1/auth")
 public class AuthController {
@@ -38,7 +40,7 @@ public class AuthController {
 
     /**
      * @param auth 认证业务入口
-     * @param csrf 签发各用途的 CSRF Cookie
+     * @param csrf 读取与交付会话 Cookie
      * @param meters 应用指标注册表
      */
     public AuthController(AuthService auth, CsrfProtection csrf, MeterRegistry meters) {
@@ -50,40 +52,40 @@ public class AuthController {
     /**
      * 按请求用途初始化匿名凭证，或补领已确认会话的 CSRF。
      * @param query 只允许出现一次的 scope 枚举
-     * @param request 包含对应的预会话或 Refresh Cookie
-     * @param jwt 由安全链校验的可选 Bearer
-     * @return 不缓存的 204 响应及适用的 Set-Cookie
+     * @param request 包含对应的匿名预会话
+     * @param session 由安全链确认的会话身份
+     * @return 不缓存的令牌 JSON 及适用的 Set-Cookie
      * @throws AuthFailure 参数无效或无法确认补领资格
      */
     @GetMapping("/csrf")
-    public ResponseEntity<Void> csrf(@RequestParam MultiValueMap<String, String> query,
-            HttpServletRequest request, @AuthenticationPrincipal Jwt jwt) {
+    public ResponseEntity<CsrfResponse> csrf(@RequestParam MultiValueMap<String, String> query,
+            HttpServletRequest request, @AuthenticationPrincipal Session session) {
         try {
-            return issueCsrf(query, request, jwt);
+            return issueCsrf(query, request, session);
         } catch (AuthFailure failure) {
             csrfIssuanceFailed.increment();
             throw failure;
         }
     }
 
-    private ResponseEntity<Void> issueCsrf(MultiValueMap<String, String> query, HttpServletRequest request, Jwt jwt) {
+    private ResponseEntity<CsrfResponse> issueCsrf(MultiValueMap<String, String> query, HttpServletRequest request, Session session) {
         var scope = query.get("scope");
         if (query.size() != 1 || scope == null || scope.size() != 1) {
             throw new AuthFailure(AuthFailure.Code.INVALID_REQUEST);
         }
-        var response = ResponseEntity.noContent().cacheControl(CacheControl.noStore());
-        switch (scope.getFirst()) {
-            case "pre-auth" -> csrf.anonymousCookies(request).forEach(cookie -> response.header(HttpHeaders.SET_COOKIE, cookie));
-            case "session" -> {
-                // Bearer 已经由安全链验证。无 Bearer 时只读核对本次刷新会用的当前摘要。
-                var session = jwt == null ? auth.currentRefreshSession(CsrfProtection.refreshCookie(request))
-                        : auth.currentAccessSession(Long.parseLong(jwt.getSubject()),
-                                UUID.fromString(jwt.getClaimAsString("sid")));
-                response.header(HttpHeaders.SET_COOKIE, csrf.sessionCookie(session.sessionId(), session.expiresAt()));
+        var response = ResponseEntity.ok().cacheControl(CacheControl.noStore());
+        return switch (scope.getFirst()) {
+            case "pre-auth" -> {
+                var anonymous = auth.anonymousCsrf(csrf.anonymousCredential(request), request.getRemoteAddr());
+                if (anonymous.cookie() != null) {
+                    response.header(HttpHeaders.SET_COOKIE,
+                            csrf.anonymousCookie(anonymous.cookie(), anonymous.session().expiresAt()));
+                }
+                yield response.body(new CsrfResponse(anonymous.session().csrfToken()));
             }
+            case "session" -> response.body(new CsrfResponse(session.csrfToken()));
             default -> throw new AuthFailure(AuthFailure.Code.INVALID_REQUEST);
-        }
-        return response.build();
+        };
     }
 
     /**
@@ -106,91 +108,35 @@ public class AuthController {
                 .body(new CurrentUserResponse(Long.toString(account.id()), account.username()));
     }
 
-    /**
-     * 登录并在提交成功后交付新凭证。
-     * @param input 用户名与原始密码
-     * @param request 用于读取可信来源地址
-     * @return Access Token 正文及 Refresh Cookie
-     * @throws AuthFailure 输入无效、凭证错误、登录限流或会话无法确认
-     * @throws DataAccessException 账号存储不可用
-     */
+    /** 登录并在提交成功后交付会话凭证。 */
     @PostMapping("/login")
-    public ResponseEntity<TokenResponse> login(@RequestBody LoginRequest input,
-            HttpServletRequest request) {
-        var credentials = auth.login(input.username(), input.password(), request.getRemoteAddr());
-        var response = tokenResponse(credentials);
-        response.header(HttpHeaders.SET_COOKIE, csrf.sessionCookie(credentials.sessionId(), credentials.expiresAt()));
-        csrf.clearAnonymous().forEach(cookie -> response.header(HttpHeaders.SET_COOKIE, cookie));
-        return response.body(tokenBody(credentials));
+    public ResponseEntity<SessionResponse> login(@RequestBody LoginRequest input, HttpServletRequest request,
+            @RequestAttribute(ANONYMOUS_SESSION_ATTRIBUTE) AnonymousSession anonymous) {
+        var credentials = auth.login(input.username(), input.password(), request.getRemoteAddr(), anonymous);
+        var session = credentials.session();
+        var response = ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.SET_COOKIE, csrf.credentialCookie(credentials.cookie(), session.expiresAt()),
+                        csrf.clearAnonymous());
+        return response.body(summary(session, credentials.username()));
     }
 
-    /**
-     * 轮换刷新凭证，保留原登录会话。
-     * @param request 包含已通过 CSRF 绑定校验的 Refresh Cookie
-     * @return Access Token 正文及新的 Refresh Cookie
-     * @throws AuthFailure Cookie 缺失、无效、被重放或会话存储不可用
-     */
-    @PostMapping("/refresh")
-    public ResponseEntity<TokenResponse> refresh(HttpServletRequest request) {
-        var credentials = auth.refresh(CsrfProtection.refreshCookie(request));
-        return tokenResponse(credentials).body(tokenBody(credentials));
-    }
-
-    /**
-     * 只撤销指定会话。清除 Cookie 之前必须确认服务端已经撤销。
-     * @param input 页面所见的会话 ID
-     * @param request 包含已通过 CSRF 绑定校验的 Refresh Cookie
-     * @return 清除 Refresh 与认证态 CSRF Cookie 的 204 响应
-     * @throws AuthFailure 目标不匹配、Cookie 无效或撤销无法确认
-     */
+    /** 原子撤销指定会话。浏览器 Cookie 随后由登录替换或自行过期。 */
     @PostMapping("/logout")
-    public ResponseEntity<Void> logout(@RequestBody LogoutRequest input, HttpServletRequest request) {
-        // 撤销失败时保留 Cookie，迟到的旧页退出不能清除新登录。
-        auth.logout(input.sessionId(), CsrfProtection.refreshCookie(request));
-        return ResponseEntity.noContent().cacheControl(CacheControl.noStore())
-                .header(HttpHeaders.SET_COOKIE, refreshCookie("", 0), csrf.clearSession()).build();
+    public ResponseEntity<Void> logout(@RequestBody LogoutRequest input, HttpServletRequest request,
+            @AuthenticationPrincipal Session session) {
+        auth.logout(session, input.sessionId(), csrf.credential(request));
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
     }
 
-    /**
-     * 从安全上下文确定调用者并读取账号摘要。
-     * @param jwt 签名、时效和 Redis 会话均验证通过的 JWT
-     * @return 用户 ID 的字符串表示和用户名
-     * @throws AuthFailure 认证身份对应的账号已不存在
-     * @throws DataAccessException 账号存储不可用
-     */
+    /** 以当前已认证的 Cookie 恢复页面身份。 */
     @GetMapping("/me")
-    public CurrentUserResponse me(@AuthenticationPrincipal Jwt jwt) {
-        var account = auth.currentUser(Long.parseLong(jwt.getSubject()));
-        return new CurrentUserResponse(Long.toString(account.id()), account.username());
+    public ResponseEntity<SessionResponse> me(@AuthenticationPrincipal Session session) {
+        var account = auth.currentUser(session.userId());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(summary(session, account.username()));
     }
 
-    /** @param credentials 已提交的会话凭证
-     *  @return 附 Refresh Cookie 和缓存控制的响应构建器 */
-    private ResponseEntity.BodyBuilder tokenResponse(AuthService.Credentials credentials) {
-        // 刷新 Cookie 只使用会话的剩余秒数，轮换不延长登录。
-        long remaining = Math.max(0, Duration.between(Instant.now(), credentials.expiresAt()).toSeconds());
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .header(HttpHeaders.SET_COOKIE, refreshCookie(credentials.refreshToken(), remaining));
-    }
-
-    /** @param credentials 已提交的会话凭证
-     *  @return 只包含可由页面读取的短期凭证和会话摘要 */
-    private TokenResponse tokenBody(AuthService.Credentials credentials) {
-        Jwt jwt = credentials.access();
-        long expiresIn = Duration.between(jwt.getIssuedAt(), jwt.getExpiresAt()).toSeconds();
-        return new TokenResponse(jwt.getTokenValue(), "Bearer", expiresIn,
-                credentials.sessionId(), credentials.expiresAt());
-    }
-
-    /**
-     * 序列化认证接口使用的刷新 Cookie。
-     * @param value 原始刷新凭证，清除 Cookie 时传入空串
-     * @param maxAgeSeconds Cookie 剩余秒数，传入 0 时清除
-     * @return 可直接写入 Set-Cookie 的值
-     */
-    private String refreshCookie(String value, long maxAgeSeconds) {
-        return ResponseCookie.from(CsrfProtection.REFRESH_COOKIE, value).httpOnly(true).secure(csrf.secureCookies())
-                .sameSite("Lax").path("/api/v1/auth").maxAge(maxAgeSeconds).build().toString();
+    private static SessionResponse summary(Session session, String username) {
+        return new SessionResponse(Long.toString(session.userId()), username, session.sessionId(), session.expiresAt());
     }
 
     /**
@@ -211,21 +157,15 @@ public class AuthController {
      */
     public record LogoutRequest(UUID sessionId) {}
 
-    /**
-     * 登录和刷新共用的 Access Token 响应。
-     * @param accessToken 短期 JWT，由客户端保留在内存
-     * @param tokenType Authorization 请求头使用的 Bearer 类型
-     * @param expiresIn JWT 从签发到到期的有效秒数
-     * @param sessionId 浏览器可用来识别会话变更的非秘密标识
-     * @param sessionExpiresAt 整次登录的绝对截止时间，刷新后保持原值
-     */
-    public record TokenResponse(String accessToken, String tokenType, long expiresIn,
-            UUID sessionId, Instant sessionExpiresAt) {
+    public record CsrfResponse(String token) {
         @Override
         public String toString() {
-            return "TokenResponse[redacted]";
+            return "CsrfResponse[redacted]";
         }
     }
+
+    /** 页面可读取的会话摘要。 */
+    public record SessionResponse(String userId, String username, UUID sessionId, Instant sessionExpiresAt) {}
 
     /**
      * 注册成功或当前账号查询返回的账号摘要。

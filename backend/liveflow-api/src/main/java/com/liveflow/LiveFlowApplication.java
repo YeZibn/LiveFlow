@@ -2,12 +2,13 @@ package com.liveflow;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.security.autoconfigure.UserDetailsServiceAutoConfiguration;
 
 /**
  * LiveFlow 后端的 Spring Boot 应用入口。
  * 从 {@code com.liveflow} 扫描 API、业务服务和基础设施组件，再按启用的 profile 加载配置。
  */
-@SpringBootApplication
+@SpringBootApplication(exclude = UserDetailsServiceAutoConfiguration.class)
 public class LiveFlowApplication {
 
     /**

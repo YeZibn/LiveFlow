@@ -13,7 +13,7 @@ const username = ref('')
 const password = ref('')
 const registering = ref(false)
 const notice = ref('')
-const { loggedIn, restoring, busy, error, restoreFailed, sessionId, restore, login, logout, withAccess } = useAuth()
+const { loggedIn, restoring, busy, error, restoreFailed, sessionId, restore, login, logout, withSession } = useAuth()
 
 /**
  * 交给认证状态发起登录，并立即清空表单中的明文密码。
@@ -52,11 +52,11 @@ function completeRegistration(registeredUsername: string) {
 
 <template>
   <main v-if="!restoring && loggedIn" :class="{ 'profile-main': showProfile }">
-    <RoomView v-if="roomId !== undefined" :key="`${sessionId}:${roomId}`" :room-id="roomId" :with-access="withAccess"
+    <RoomView v-if="roomId !== undefined" :key="`${sessionId}:${roomId}`" :room-id="roomId" :with-session="withSession"
       :list-return="listReturn" />
-    <ProfileView v-else-if="showProfile" :key="sessionId" :with-access="withAccess"
+    <ProfileView v-else-if="showProfile" :key="sessionId" :with-session="withSession"
       :auth-busy="busy" :auth-error="error" @logout="logout" />
-    <RoomDirectory v-else :key="sessionId" :with-access="withAccess" :keyword="keyword" @search="emit('search', $event)" />
+    <RoomDirectory v-else :key="sessionId" :with-session="withSession" :keyword="keyword" @search="emit('search', $event)" />
   </main>
 
   <main v-else class="auth-layout">

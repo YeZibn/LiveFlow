@@ -1,56 +1,36 @@
 # 认证凭证与 Redis 会话
 
-单登录的选择依据和端到端流程见 [登录认证设计](design.md#方案选择与设计思路)。浏览器携带凭证的方式见 [Cookie 与 CSRF](api.md#cookie-与-csrf)。
+[认证设计](design.md) 描述业务流程，[HTTP 契约](api.md) 定义浏览器交互。
 
 ## 单会话约束
 
-Redis 按账号维护唯一的当前登录会话。每次密码登录生成新的会话 ID，在 Redis 原子提交时替换该账号先前的会话。同一会话中的多个标签页可以各自持有有效 Access Token。刷新保留会话 ID 和首次登录的截止时间。
+Redis 保存每个账号唯一的当前会话，所有接入实例按同一份权威状态鉴权。最后一次成功提交的登录生效。退出和到期撤销对应会话，已经通过鉴权的在途请求仍可按原身份完成。
 
 ## 凭证格式
 
-### Access Token
-
-Access Token 使用 HS256，签名密钥由部署环境注入。每次签发的过期时间取签发后 15 分钟与会话截止时间中的较早值。JWT 验签和 Claims 校验通过后，业务请求还需验证 Redis 当前会话。 [JWT 标准字段](https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1) · [Spring Security JWT 校验](https://docs.spring.io/spring-security/reference/7.1/servlet/oauth2/resource-server/jwt.html)
-
-| Claim | 类型 | 值 |
-| --- | --- | --- |
-| `iss` | string | `liveflow` |
-| `aud` | string array | `["liveflow-api"]` |
-| `sub` | string | MySQL 用户 ID 的十进制字符串 |
-| `sid` | string | 本次登录的会话 UUID |
-| `iat` | integer | 签发时刻，Unix 秒 |
-| `exp` | integer | 过期时刻，Unix 秒 |
-
-### Refresh Token
-
-Refresh Token 格式为 `rt1.<userId>.<sessionId>.<secret>`。`userId` 与 `sessionId` 用于定位记录。`secret` 为 32 字节安全随机数的 Base64URL 编码。Redis 保存完整 Token 的 SHA-256 摘要，凭证归属由摘要匹配结果确定。轮换沿用会话的绝对截止时间。 [RFC 9700 刷新令牌轮换](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2)
+Session Cookie 值为 `s1.<userId>.<secret>`。`userId` 是定位记录用的正十进制整数。`secret` 为 32 字节安全随机数的无填充 Base64URL 规范编码。只有完整 Cookie 的 SHA-256 摘要校验通过后，定位字段才成为可信身份。返回给页面的 `sessionId` 是独立的 UUID，用于核对操作目标和绑定 CSRF、房间票据。
 
 ## Redis 数据结构
 
-键为 `liveflow:auth:session:{userId}`，值为 Hash。使用 `expiresAtMs` 设置整个 Hash 的绝对过期时间，同一会话中的已消费记录随 Hash 一起到期。 [Redis 绝对过期](https://redis.io/docs/latest/commands/pexpireat/)
+键为 `liveflow:auth:session:v3:{userId}`，值为 Hash。整个键按 `expiresAtMs` 设置绝对过期。首发后的固定有效期为 7 天。
 
-| Hash 字段 | 值 | 语义 |
-| --- | --- | --- |
-| `sessionId` | UUID 字符串 | 当前会话的 ID |
-| `refreshHash` | SHA-256 摘要 | 当前可用于轮换的 Refresh Token |
-| `createdAtMs` | Unix 毫秒 | 本次登录建立时间 |
-| `expiresAtMs` | Unix 毫秒 | 创建后 7 天的会话绝对截止时间 |
-| `used:<digest>` | `1` | 当前会话内已消费的 Refresh Token 摘要 |
+| 字段 | 含义 |
+| --- | --- |
+| `sessionId` | 当前会话 UUID |
+| `credentialHash` | 完整 Cookie 的 SHA-256 小写十六进制摘要 |
+| `expiresAtMs` | 绝对截止时间，Unix 毫秒 |
+| `csrfToken` | 当前会话的随机同步器令牌 |
+
+匿名预会话使用 `liveflow:auth:csrf-pre:<凭证摘要>` 定位独立 Redis 字符串键。Cookie 值为 `p1.<secret>`，秘密同样为 32 字节随机值的 Base64URL 编码。记录编码为 `expiresAtMs:csrfToken`，创建时一次性写入固定 15 分钟绝对期限。
 
 ## 原子操作与失败处理
 
-由 `AuthSessionRepository` 执行 Redis Lua 脚本。修改会话的脚本应在同一次执行中完成条件检查和写入。 [Redis Lua 原子执行](https://redis.io/docs/latest/develop/programmability/eval-intro/)
-
-| 操作与前置条件 | 结果 |
+| 操作 | 语义 |
 | --- | --- |
-| 登录通过密码认证 | 原子替换整个 Hash 并设置绝对过期时间，旧会话及其摘要历史随旧记录移除。成功提交后才返回新凭证。 |
-| 受保护请求携带校验通过的 JWT | 查询 `sub` 对应的当前会话。会话存在且 `sid` 匹配才通过。 |
-| 刷新时会话匹配，摘要等于 `refreshHash` | 写入 `used:<旧摘要>`，替换 `refreshHash`，保留 `sessionId` 和原过期时间。 |
-| 刷新时会话匹配，摘要命中 `used:<digest>` | 删除当前会话，返回 `AUTH_REFRESH_REUSED`。同一会话此前签发的凭证在下一次验证时失效。 |
-| 刷新时会话已被替换、已过期或摘要未知 | 返回 `AUTH_REFRESH_INVALID`，保留已有的当前会话。 |
-| 退出目标、Refresh Token 所属会话和 Redis 当前会话匹配，且摘要可识别 | 删除当前会话。当前摘要与该会话已消费的摘要均可用于退出。 |
-| 退出目标与 Cookie 会话不同，或凭证无法验证 | 根据 [HTTP 契约](api.md#错误响应) 返回 `409` 或 `401`，保留当前会话和 Cookie。 |
+| 登录 | 先条件消费已验证的匿名预会话，再用 Lua 写入含令牌的认证记录并设置绝对过期，确认提交后才交付 Cookie。 |
+| HTTP 鉴权 | 一次读取当前记录，检查期限并恒定时间比较摘要。鉴权和页面恢复不写回，也不续期。 |
+| 退出 | 在 Redis 原子核对目标会话及凭证摘要后删除。迟到退出保留接任会话，退出响应不修改浏览器 Cookie。 |
+| Ticket 和长连接复查 | 依据已绑定的账号和会话标识检查 Redis 当前会话。 |
+| 存储失败 | 受保护接口拒绝放行，结果不明的认证写入返回 `503`。 |
 
-刷新、退出与重新登录近同时发生时，Redis 的原子执行顺序决定写入结果。旧请求在任何顺序下都只能改变它匹配的会话。Redis 超时或故障时按 [认证接口约定](api.md#错误响应) 返回 `503`，鉴权拒绝放行。
-
-会话绑定 CSRF 的生产加固方案复用同一会话生命周期。刷新、退出与认证态 CSRF 补领各自的凭证资格见 [重放检测、恢复和并发](security.md#重放检测恢复和并发)。
+当前发布与回滚见 [CSRF 同步器令牌方案](csrf-synchronizer-token.md#切换与验收)。

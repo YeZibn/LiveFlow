@@ -8,7 +8,7 @@
 
 ### Requirement: 已创建直播间目录
 
-系统 MUST 提供 `GET /api/v1/rooms`，要求有效 Bearer 和当前会话。成功 MUST 返回 `200`、`Cache-Control: no-store` 和 JSON `{items, nextCursor}`。每项 MUST 包含 `roomId`、`title`、`ownerName`、`createdAt`、`isMine`。`roomId` 为房间标准小写 UUID v4，`createdAt` 为带三位小数秒的 UTC ISO 8601 字符串，`isMine` 由认证账号与房主归属比较得到。房主有昵称时 MUST 使用昵称，无资料或昵称为空时 MUST 使用保留原拼写的登录用户名。所有已创建房间均可读取，包括本人房间。响应 MUST 隐藏内部账号 ID。
+系统 MUST 提供 `GET /api/v1/rooms`，要求能够通过 Session Cookie 鉴权的当前会话及匹配的页面会话标识。成功 MUST 返回 `200`、`Cache-Control: no-store` 和 JSON `{items, nextCursor}`。每项 MUST 包含 `roomId`、`title`、`ownerName`、`createdAt`、`isMine`。`roomId` 为房间标准小写 UUID v4，`createdAt` 为带三位小数秒的 UTC ISO 8601 字符串，`isMine` 由认证账号与房主归属比较得到。房主有昵称时 MUST 使用昵称，无资料或昵称为空时 MUST 使用保留原拼写的登录用户名。所有已创建房间均可读取，包括本人房间。响应 MUST 隐藏内部账号 ID。
 
 #### Scenario: 读取本人和其他账号的房间
 

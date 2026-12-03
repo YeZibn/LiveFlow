@@ -3,6 +3,8 @@ package com.liveflow.core.auth.service;
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.auth.mapper.UserMapper;
 import com.liveflow.core.auth.session.AuthSessionStore;
+import com.liveflow.core.auth.session.AuthSessionStore.AnonymousSession;
+import com.liveflow.core.auth.session.AuthSessionStore.Session;
 import com.liveflow.core.resilience.AuthRequestLimiter;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -13,7 +15,6 @@ import java.util.regex.Pattern;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.argon2.Argon2PasswordEncoder;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
 
 import static com.liveflow.core.auth.AuthFailure.Code.*;
@@ -29,24 +30,21 @@ public class AuthService {
     private final UserMapper users;
     private final AuthSessionStore sessions;
     private final AuthRequestLimiter limits;
-    private final AccessTokenService tokens;
     private final Argon2PasswordEncoder passwords = new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
 
     // 缺少账号时也执行同样的密码哈希工作，保持凭证错误路径一致。
     private final String absentAccountHash = passwords.encode(UUID.randomUUID().toString());
 
     /**
-     * 创建认证编排服务并绑定账号存储、会话存储和 JWT 签发器。
+     * 创建认证编排服务并绑定账号存储与会话存储。
      * @param users 用于创建账号及读取账号和密码哈希的入口
      * @param sessions 当前登录会话的权威仓储
      * @param limits 登录和注册额度裁决
-     * @param tokens 用于签发短期访问凭证的组件
      */
-    public AuthService(UserMapper users, AuthSessionStore sessions, AuthRequestLimiter limits, AccessTokenService tokens) {
+    public AuthService(UserMapper users, AuthSessionStore sessions, AuthRequestLimiter limits) {
         this.users = users;
         this.sessions = sessions;
         this.limits = limits;
-        this.tokens = tokens;
     }
 
     /**
@@ -87,12 +85,12 @@ public class AuthService {
      * @param username 用户提交的 ASCII 用户名
      * @param password 用户提交的原始密码
      * @param source 可信连接的来源地址
+     * @param anonymous 通过 CSRF 校验的匿名预会话
      * @return 已提交会话的客户端凭证和有效期
      * @throws AuthFailure 输入无效、密码错误、限流或无法确认会话
      * @throws DataAccessException 账号存储不可用
-     * @throws org.springframework.security.oauth2.jwt.JwtEncodingException 无法签发 Access Token
      */
-    public Credentials login(String username, String password, String source) {
+    public Credentials login(String username, String password, String source, AnonymousSession anonymous) {
         if (!validUsername(username) || password == null || password.isEmpty()
                 || password.getBytes(StandardCharsets.UTF_8).length > 256) {
             throw new AuthFailure(INVALID_REQUEST);
@@ -105,88 +103,64 @@ public class AuthService {
             throw new AuthFailure(AUTH_INVALID_CREDENTIALS);
         }
 
-        // Redis 以毫秒保存截止时间，首发和刷新返回同一精度。
-        Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
-        Instant expiresAt = now.plus(Duration.ofDays(7));
-        var refresh = RefreshToken.issue(account.id(), UUID.randomUUID());
-        // 签发失败时保留旧会话，Redis 确认替换后才向客户端交付新凭证。
-        Jwt jwt = tokens.issue(refresh.userId(), refresh.sessionId(), expiresAt);
-        sessions.replace(refresh.userId(), refresh.sessionId(), refresh.digest(), now, expiresAt);
-        return new Credentials(jwt, refresh.sessionId(), expiresAt, refresh.value());
+        Instant expiresAt = Instant.now().truncatedTo(ChronoUnit.MILLIS).plus(Duration.ofDays(7));
+        var session = new Session(account.id(), UUID.randomUUID(), expiresAt, SessionCredential.randomValue());
+        var credential = SessionCredential.issue(account.id());
+        sessions.consumeAnonymous(anonymous);
+        sessions.replace(session, credential.digest());
+        return new Credentials(session, username, credential.value());
     }
 
-    /**
-     * 保持原会话截止时间，轮换 Refresh Token 后签发新的 Access Token。
-     * @param cookie 浏览器现有 Refresh Cookie 值
-     * @return 新凭证及原有会话信息
-     * @throws AuthFailure 凭证不可用、已重放或依赖不可用
-     * @throws org.springframework.security.oauth2.jwt.JwtEncodingException 轮换后无法签发 Access Token
-     */
-    public Credentials refresh(String cookie) {
-        var current = RefreshToken.parse(cookie);
-        var next = RefreshToken.issue(current.userId(), current.sessionId());
-        // 在 Redis 一次性消费旧摘要，并取回原会话的截止时间。
-        Instant expiresAt = sessions.rotate(current.userId(), current.sessionId(), current.digest(), next.digest());
-        // 到这里旧凭证已被消耗。若响应结果不明确，客户端应重新登录。
-        Jwt jwt = tokens.issue(next.userId(), next.sessionId(), expiresAt);
-        return new Credentials(jwt, next.sessionId(), expiresAt, next.value());
+    /** 返回浏览器现有预会话的令牌，缺失时创建一个短期会话。 */
+    public AnonymousCredentials anonymousCsrf(String cookie, String source) {
+        var existing = findAnonymous(cookie);
+        if (existing != null) return new AnonymousCredentials(existing, null);
+
+        limits.checkAnonymousSessionLimit(source);
+        String credential = "p1." + SessionCredential.randomValue();
+        Instant expiresAt = Instant.now().truncatedTo(ChronoUnit.MILLIS).plus(Duration.ofMinutes(15));
+        var issued = new AnonymousSession(SessionCredential.digest(credential), SessionCredential.randomValue(), expiresAt);
+        sessions.createAnonymous(issued);
+        return new AnonymousCredentials(issued, credential);
     }
 
-    /**
-     * @param cookie 浏览器提交的刷新凭证
-     * @return 仅供计算 CSRF 绑定的候选会话 ID
-     * @throws AuthFailure 凭证缺失或格式无效
-     */
-    public UUID refreshSessionHint(String cookie) {
-        return RefreshToken.parse(cookie).sessionId();
+    /** 解析预会话 Cookie，并从 Redis 读取仍有效的会话。 */
+    public AnonymousSession findAnonymous(String cookie) {
+        return SessionCredential.isAnonymous(cookie) ? sessions.findAnonymous(SessionCredential.digest(cookie)) : null;
     }
 
-    /**
-     * @param cookie 用于补领 CSRF 的刷新凭证
-     * @return 只读确认的会话 ID 和截止时间
-     * @throws AuthFailure 无法确认当前刷新摘要或会话
-     */
-    public CsrfSession currentRefreshSession(String cookie) {
-        var refresh = RefreshToken.parse(cookie);
-        return new CsrfSession(refresh.sessionId(),
-                sessions.currentExpiry(refresh.userId(), refresh.sessionId(), refresh.digest()));
+    /** 新凭证仅在创建时交付，复用时 cookie 为空。 */
+    public record AnonymousCredentials(AnonymousSession session, String cookie) {
+        @Override
+        public String toString() {
+            return "AnonymousCredentials[redacted]";
+        }
     }
 
-    /**
-     * @param userId 已经通过 Bearer 鉴权的账号 ID
-     * @param sessionId 已经通过 Bearer 鉴权的会话 ID
-     * @return 只读确认的会话 ID 和截止时间
-     * @throws AuthFailure 无法确认当前会话
-     */
-    public CsrfSession currentAccessSession(long userId, UUID sessionId) {
-        return new CsrfSession(sessionId, sessions.currentExpiry(userId, sessionId, null));
+    /** 验证浏览器凭证并返回可信会话身份。 */
+    public Session authenticate(String cookie) {
+        var credential = SessionCredential.parse(cookie);
+        return sessions.authenticate(credential.userId(), credential.digest());
     }
 
-    /** @param sessionId 当前会话 ID
-     *  @param expiresAt 当前会话的绝对截止 */
-    public record CsrfSession(UUID sessionId, Instant expiresAt) {}
-
-    /**
-     * 撤销页面明确指向的登录会话。
-     * @param target 页面正在操作的会话 ID
-     * @param cookie 浏览器当前 Refresh Cookie 值
-     * @throws AuthFailure 目标错误、已失效或撤销无法确认
-     */
-    public void logout(UUID target, String cookie) {
+    /** 撤销页面明确指向且仍由此凭证持有的会话。 */
+    public void logout(Session session, UUID target, String cookie) {
         if (target == null) {
             throw new AuthFailure(INVALID_REQUEST);
         }
-        var refresh = RefreshToken.parse(cookie);
-        // Cookie 可能被另一标签页更新，退出仍以页面提交的会话为目标。
-        if (!target.equals(refresh.sessionId())) {
+        if (!target.equals(session.sessionId())) {
             throw new AuthFailure(AUTH_SESSION_CHANGED);
         }
-        sessions.revoke(refresh.userId(), target, refresh.digest());
+        var credential = SessionCredential.parse(cookie);
+        if (credential.userId() != session.userId()) {
+            throw new AuthFailure(AUTH_SESSION_INACTIVE);
+        }
+        sessions.revoke(session.userId(), target, credential.digest());
     }
 
     /**
      * 查询当前调用者自己的账号摘要。
-     * @param userId 从通过鉴权的 JWT 取得的用户 ID
+     * @param userId 从已验证会话取得的用户 ID
      * @return 当前用户公开信息
      * @throws AuthFailure 账号已不存在
      * @throws DataAccessException 账号存储不可用
@@ -208,14 +182,8 @@ public class AuthService {
         return username != null && USERNAME.matcher(username).matches();
     }
 
-    /**
-     * 服务内部的凭证交付结果。Controller 将刷新凭证写入 HttpOnly Cookie。
-     * @param access 已签发的 Access Token
-     * @param sessionId 服务端登记的登录会话 ID
-     * @param expiresAt Redis 会话的绝对截止时间
-     * @param refreshToken 待写入 Cookie 的原始刷新凭证
-     */
-    public record Credentials(Jwt access, UUID sessionId, Instant expiresAt, String refreshToken) {
+    /** 服务内部的会话交付结果，原始凭证只通过 HttpOnly Cookie 交付。 */
+    public record Credentials(Session session, String username, String cookie) {
         @Override
         public String toString() {
             return "Credentials[redacted]";

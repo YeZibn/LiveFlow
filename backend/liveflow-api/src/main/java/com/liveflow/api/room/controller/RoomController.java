@@ -1,5 +1,6 @@
 package com.liveflow.api.room.controller;
 
+import com.liveflow.core.auth.session.AuthSessionStore.Session;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.room.RoomUuid;
@@ -18,7 +19,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.transaction.TransactionException;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -57,20 +57,20 @@ public class RoomController {
 
     /**
      * 查询本人房间，尚未创建时返回显式空值。
-     * @param jwt 已验证签名与当前会话的 JWT
+     * @param session 已验证的会话身份
      * @return 不可缓存的本人房间响应
      * @throws AuthFailure 账号已不存在
      * @throws DataAccessException 房间读取失败
      */
     @GetMapping("/api/v1/users/me/room")
-    public ResponseEntity<CurrentRoomResponse> read(@AuthenticationPrincipal Jwt jwt) {
-        RoomResponse room = rooms.read(Long.parseLong(jwt.getSubject())).map(RoomResponse::from).orElse(null);
+    public ResponseEntity<CurrentRoomResponse> read(@AuthenticationPrincipal Session session) {
+        RoomResponse room = rooms.read(session.userId()).map(RoomResponse::from).orElse(null);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new CurrentRoomResponse(room));
     }
 
     /**
      * 浏览全部已创建房间或按名称搜索。
-     * @param jwt 安全过滤链已确认会话的 JWT
+     * @param session 安全过滤链确认的会话身份
      * @param parameters 原始查询参数，保留重复值用于严格校验
      * @return 不可缓存的目录分页结果
      * @throws InvalidRoomRequestException 查询参数重复、未知或页大小格式无效
@@ -78,14 +78,14 @@ public class RoomController {
      * @throws DataAccessException 房间读取失败
      */
     @GetMapping("/api/v1/rooms")
-    public ResponseEntity<DirectoryResponse> list(@AuthenticationPrincipal Jwt jwt,
+    public ResponseEntity<DirectoryResponse> list(@AuthenticationPrincipal Session session,
             @RequestParam MultiValueMap<String, String> parameters) {
         if (parameters.entrySet().stream().anyMatch(entry ->
                 !DIRECTORY_PARAMETERS.contains(entry.getKey()) || entry.getValue().size() != 1)) {
             throw new InvalidRoomRequestException();
         }
         // 本人标记始终依据可信账号。请求参数只允许提供搜索和分页条件。
-        var page = rooms.list(Long.parseLong(jwt.getSubject()), parameters.getFirst("q"),
+        var page = rooms.list(session.userId(), parameters.getFirst("q"),
                 parseLimit(parameters.getFirst("limit")), parameters.getFirst("cursor"));
         var items = page.items().stream().map(room -> new DirectoryItem(room.roomId(), room.title(),
                 room.ownerName(), UTC_MILLIS.format(room.createdAt().toInstant(ZoneOffset.UTC)), room.isMine()))
@@ -135,7 +135,7 @@ public class RoomController {
 
     /**
      * 校验创建请求并为认证账号创建房间。
-     * @param jwt 已验证签名与当前会话的 JWT
+     * @param session 已验证的会话身份
      * @param body 客户端提交的 JSON 字节
      * @return 已提交房间的不可缓存响应
      * @throws JacksonException JSON 无法解析
@@ -147,13 +147,13 @@ public class RoomController {
      * @throws TransactionException 事务无法完成
      */
     @PostMapping(path = "/api/v1/rooms", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<RoomResponse> create(@AuthenticationPrincipal Jwt jwt, @RequestBody byte[] body) {
+    public ResponseEntity<RoomResponse> create(@AuthenticationPrincipal Session session, @RequestBody byte[] body) {
         JsonNode input = requestReader.readValue(body);
         if (input == null || !input.isObject() || input.size() != 1 || !input.path("title").isString()) {
             throw new InvalidRoomRequestException();
         }
-        // 房主只能来自已验证的 JWT，正文只提供名称。
-        Room room = rooms.create(Long.parseLong(jwt.getSubject()), input.get("title").asString());
+        // 房主只能来自已验证的会话身份，正文只提供名称。
+        Room room = rooms.create(session.userId(), input.get("title").asString());
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore()).body(RoomResponse.from(room));
     }
 
