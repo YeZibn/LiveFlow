@@ -1,7 +1,7 @@
-# LiveFlow 第二阶段性能优化设计：WebSocket 热点房间微批合并帧
+# LiveFlow 第二阶段性能优化设计：WebSocket 房间级微批合并帧
 
-- **文档状态**：已确认（待实现）
-- **基线与拐点证据**：[第一阶段优化对比与 1,500 连接阶梯压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase1.md)
+- **文档状态**：已确认（修订为 Kafka 式统一微批，待同步代码与规范）
+- **基线与拐点证据**：[第一阶段优化对比与 1,500 连接阶梯压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase1.md) · [第二阶段对比压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase2.md)
 - **关联设计**：[第一阶段热路径性能优化设计](phase1-hot-path-optimization.md) · [直播间弹幕 V2 设计](../room-messages/v2/design.md)
 
 ---
@@ -18,18 +18,19 @@
 
 ### 1.2 优化目标与非目标
 - **本阶段目标**：
-  1. 在 `RoomSocketHandler` 房间维度引入 **微批合并帧（Micro-Batch Coalescing）**，将短时间窗口（默认 **80 ms**）或定量上限（默认 **20 条**）内到达的同房间弹幕一次性序列化为单个批量帧 `messages` 并共享给所有成员；
-  2. 保持**冷房零额外延迟**：稀疏弹幕（距上次推送已超过窗口）首条直接以原单帧 `message` 立即下发，仅在连续弹幕流期间自动合包；
-  3. 保持**协议向后兼容**：单条 flush 仍发原 `message` 帧，多条 flush 发新增的 `messages` 批量帧；前端同时兼容两类帧；
+  1. 借鉴 Kafka Producer 的 `linger.ms + batch.size` 机制，在 `RoomSocketHandler` 按**房间（Room）维度**引入统一微批合并帧：以时间窗口（默认 **80 ms**）、条数上限（默认 **20 条**）与字节上限（默认 **16 KB**）三阈值统一触发 Flush；
+  2. 去除隐式的冷热房间分支判断（无需维护 `lastFlushedAt`），使并发与稀疏场景走同一条可预测的缓冲与刷出路径，且突发 2–3 条弹幕也可直接合包；
+  3. 保持**协议向后兼容**：单条 Flush 仍发原 `message` 帧，≥ 2 条 Flush 仅序列化一次并下发 `messages` 批量帧；前端同时兼容两类帧；
   4. 提供配置一键开关（`batch-window-millis=0` 退化为逐条直发）。
 - **本阶段非目标**：
   - 不改变 Kafka 生产/消费、Redis Pub/Sub 通道协议与 MySQL 历史存储；
-  - 不做弹幕抽样丢弃（仍坚持全量不丢交付）。
+  - 不做弹幕抽样丢弃（仍坚持全量不丢交付）；
+  - 不引入复杂的冷热房间状态机（80 ms 处于人眼 100–150 ms 感知阈值内，以极小固定等待换取显著更低的复杂度与写放大）。
 
 ### 1.3 验收目标（同环境三实例对比）
 在相同本地三实例环境（`18081/18082/18083`，单实例 `-Xmx512m`，6 分区 Kafka，开启 `room-cache`）下：
-- **1,500 并发连接 × 35–40 条/秒 × 15 秒**（目标 **52.5 万–60 万次交付**，扇出速率 **≥ 50,000 条/秒**）：交付率 **≥ 99.5%**（目标 100%）、0 重复、0 落库丢失、`1013` 背压断连大幅消除；
-- **低负载基线（30 连接稀疏发送）**：保持冷房首条直发，端到端 P50 延迟维持在 **~30 ms** 级别，不因合包引入明显额外等待。
+- **900 并发连接高扇出推送（50–70 条/秒）**：交付率 **100%**、0 重复、0 异常断连、0 落库丢失，扇出交付速率突破 **50,000+ 条/秒**，WS 实际写帧量下降 **80%+**；
+- **边界与单测验证**：验证 `batchOpenedAt` 不被后续消息重置、达到 20 条或 16 KB 立即提前 Flush、80 ms 到期定时 Flush、单条发 `message` / 多条发 `messages`，以及 `batch-window-millis=0` 一键回退直发。
 
 ---
 
@@ -70,50 +71,49 @@
 
 ## 3. 详细设计
 
-### 3.1 后端房间级微批缓冲与冷热自适应（`RoomSocketHandler`）
+### 3.1 后端房间级 Kafka 式微批缓冲（`RoomSocketHandler`）
 
-#### 1. `Room` 内部状态扩展
-在 [RoomSocketHandler.java](../../../backend/liveflow-api/src/main/java/com/liveflow/api/room/message/RoomSocketHandler.java#L588-L599) 的 `Room` 内部类中新增：
+#### 1. `Room` 内部状态
+在 [RoomSocketHandler.java](../../../backend/liveflow-api/src/main/java/com/liveflow/api/room/message/RoomSocketHandler.java) 的 `Room` 内部类中仅保留三个微批字段（均由房间锁保护，不保留 `lastFlushedAt`）：
 ```java
 final List<MessageItem> pending = new ArrayList<>();
 long batchOpenedAt;
-long lastFlushedAt;
+int pendingBytes;
 ```
-其中 `MessageItem` 为不带 `type` 字段的消息载体：`record MessageItem(String roomSeq, UUID messageId, String senderName, String content, String sentAt) {}`，以及批量帧封装：`record BatchMessageFrame(String type, List<MessageItem> items) {}`。
+其中 `MessageItem` 为不带 `type` 字段的消息载体：`record MessageItem(String roomSeq, UUID messageId, String senderName, String content, String sentAt) {}`，批量帧封装为 `record BatchMessageFrame(String type, List<MessageItem> items) {}`。
 
-#### 2. `deliver(Room room, Message message)` 冷热自适应逻辑
+#### 2. 统一 Flush 触发条件
+$$\text{Flush} = (\text{pending.size} \ge \text{batchMaxSize}) \lor (\text{pendingBytes} \ge \text{batchMaxBytes}) \lor (\text{now} - \text{batchOpenedAt} \ge \text{batchWindowNanos})$$
+
+#### 3. `deliver(Room room, Message message)` 逻辑
 ```text
-收到 Redis Pub/Sub 弹幕消息 -> 转换 MessageItem：
+收到 Redis Pub/Sub 弹幕消息 -> 构造 MessageItem 并估算其序列化字节数 itemBytes：
   获取 synchronized (room):
     1. 若房间已失效、retiring、未 ready 或已 stopped，直接丢弃返回。
     2. 若 batchWindowNanos == 0（关闭合包）：
-       直接序列化单帧 message 并向所有 READY 成员 offer，更新 lastFlushedAt，返回。
-    3. 冷房直发判定：
-       若 pending.isEmpty() 且 (now - room.lastFlushedAt >= batchWindowNanos)：
-         说明当前房间处于稀疏状态，直接序列化单帧 message 向所有 READY 成员 offer，
-         设置 room.lastFlushedAt = now，返回（0 额外等待延迟）。
-    4. 连续流合包路径：
-       若 pending.isEmpty()，记录 room.batchOpenedAt = now；
+       直接序列化单帧 message 并向所有 READY 成员 offer，返回。
+    3. 统一入队（不区分房间冷热）：
+       若 pending.isEmpty()，记录 room.batchOpenedAt = now（后续消息不得重置，防止窗口饿死）；
        pending.add(item)；
-       若 pending.size() >= batchMaxSize（默认 20）：
-         立即调用 flushLocked(room, now) 提前下发。
+       room.pendingBytes += itemBytes；
+       若 pending.size() >= batchMaxSize（默认 20）或 room.pendingBytes >= batchMaxBytes（默认 16 KB）：
+         立即调用 flushLocked(room) 提前下发。
 ```
 
-#### 3. 定时窗口驱动 `flushBatches()`
-- 现有 `maintain()` 周期为 `250 ms`，粒度过粗，不适合驱动 `80 ms` 微批窗口。
+#### 4. 定时窗口驱动 `flushBatches()`
 - 新增轻量定时任务 `@Scheduled(fixedDelay = 25)` 的 `flushBatches()`：
-  - 遍历 `rooms.values()`，对存在待发数据且 `now - room.batchOpenedAt >= batchWindowNanos` 的房间调用 `flushLocked(room, now)`；
-  - 每次 `flushLocked(room, now)`：
+  - 遍历 `rooms.values()`，对非空且 `now - room.batchOpenedAt >= batchWindowNanos` 的房间调用 `flushLocked(room)`；
+  - 每次 `flushLocked(room)`：
     1. 若 `pending.isEmpty()` 直接返回；
     2. `pending.size() == 1` → 序列化为 `MessageFrame("message", ...)`；
     3. `pending.size() >= 2` → 序列化为 `BatchMessageFrame("messages", List.copyOf(pending))`（**整批仅序列化一次 `TextMessage`**）；
-    4. `pending.clear()`，`room.batchOpenedAt = 0`，`room.lastFlushedAt = now`；
+    4. `pending.clear()`，`room.batchOpenedAt = 0`，`room.pendingBytes = 0`；
     5. 遍历 `room.members`，对每个 `READY` 成员调用 `offer(member, frame)`（共享同一份 `TextMessage` 对象）。
 
-#### 4. 锁与生命周期边界
-- **序列化开销**：20 条弹幕打包为一个 JSON 约 3–5 KB，单次序列化耗时 < 0.05 ms，且与 `room` 成员遍历在同一同步块内保证同房间帧顺序与 `ready` / `resync_required` 严格有序。
-- **退订与停机清理**：在 `disconnected(Room)`、`stop()` 及 `maintain()` 清理 `retiring` 房间时，同步清空 `room.pending`，防止旧订阅缓冲的残余消息在重连后乱序或向关闭房间下发。
-- **出站背压兼容**：每个 `Connection` 的 `outgoing` 队列仍按 `QUEUE_BYTES (128 KB)`、`queueCapacity (64)` 与 `QUEUE_AGE (2 s)` 实施背压；单帧 20 条仅占 ~4 KB，不会触发单帧超限。
+#### 5. 锁、字节边界与生命周期
+- **字节上限估算**：单条弹幕最坏约 550–600 字节（100 字符 UTF-8 + UUID/昵称/时间戳/JSON 包装），估算值按 `item.content().length() * 3 + item.senderName().length() * 3 + 160`（保守上界，无额外分配）；达到 `batchMaxBytes`（默认 `16384` = 16 KB）即刻 Flush，确保单帧远小于连接出站队列 `QUEUE_BYTES = 128 KB`。
+- **退订与停机清理**：在 `disconnected(Room)`、`stop()` 及 `maintain()` 清理 `retiring` 房间时，同步清空 `room.pending`、`room.batchOpenedAt = 0` 与 `room.pendingBytes = 0`，防止旧订阅缓冲的残余消息在重连后乱序或向关闭房间下发。
+- **取舍说明**：相比冷房首条直发，统一微批会使稀疏房间的单条弹幕多等待 80–105 ms，但换来了更少的状态字段、零分支特判、突发 2–3 条也能直接合包，以及更易测试与维护的确定性行为。
 
 ---
 
@@ -144,6 +144,7 @@ liveflow:
     connection-limit: ${LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT:512}
     batch-window-millis: ${LIVEFLOW_ROOM_MESSAGES_BATCH_WINDOW_MILLIS:80}
     batch-max-size: ${LIVEFLOW_ROOM_MESSAGES_BATCH_MAX_SIZE:20}
+    batch-max-bytes: ${LIVEFLOW_ROOM_MESSAGES_BATCH_MAX_BYTES:16384}
 ```
 
 - **一键回滚**：设置 `LIVEFLOW_ROOM_MESSAGES_BATCH_WINDOW_MILLIS=0` 即可立即退化为全量单帧直发 `message`，无需回滚代码。
@@ -154,7 +155,7 @@ liveflow:
 ## 5. 验证计划
 
 1. **单元测试与前端构建**：
-   - 后端补充 `RoomSocketHandler` 微批单元测试：验证冷房首条直发 `message`、窗口内连续多条合并为 `messages`、满 `batchMaxSize` 立即提前 flush、`batch-window-millis=0` 关闭合包、以及 `disconnected`/`stop` 清空 `pending`。
+   - 后端更新 `RoomSocketMicroBatchTest`：验证窗口到期单条发 `message` / 多条发 `messages`、达到 `batchMaxSize`（20 条）立即提前 Flush、达到 `batchMaxBytes`（16 KB）立即提前 Flush、`batchOpenedAt` 不被后续消息重置、`batch-window-millis=0` 关闭合包，以及 `disconnected`/`stop` 清空 `pending`。
    - 前端执行 `npm run build`（`vue-tsc --noEmit && vite build`）校验类型与构建；运行后端 `./mvnw clean verify`。
 2. **1,500 连接高扇出对比压测**：
    - 升级压测客户端 `bench_viewer_worker.mjs` 支持统计 `messages` 批量帧中的每条 `item`（精确计数、逐条 `roomSeq` 去重校验、逐条端到端延迟采样）；

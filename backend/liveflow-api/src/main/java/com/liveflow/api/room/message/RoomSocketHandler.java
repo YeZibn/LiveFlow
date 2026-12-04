@@ -73,6 +73,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final long writeTimeoutMillis;
     private final long batchWindowNanos;
     private final int batchMaxSize;
+    private final int batchMaxBytes;
     private final Semaphore capacity;
     private final Semaphore unauthenticated;
     private final Counter slowConnections;
@@ -100,7 +101,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             int connectionLimit, int pendingLimit, int queueCapacity,
             long authSeconds, long recheckSeconds, long writeMillis) {
         this(tickets, sessions, broadcast, history, metrics, json,
-                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis, 0, 20);
+                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis, 0, 20, 16384);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -113,10 +114,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             @Value("${liveflow.room-messages.recheck-seconds:15}") long recheckSeconds,
             @Value("${liveflow.room-messages.write-millis:5000}") long writeMillis,
             @Value("${liveflow.room-messages.batch-window-millis:80}") long batchWindowMillis,
-            @Value("${liveflow.room-messages.batch-max-size:20}") int batchMaxSize) {
+            @Value("${liveflow.room-messages.batch-max-size:20}") int batchMaxSize,
+            @Value("${liveflow.room-messages.batch-max-bytes:16384}") int batchMaxBytes) {
         if (connectionLimit < 1 || pendingLimit < 1 || queueCapacity < 1
                 || authSeconds < 1 || recheckSeconds < 1 || writeMillis < 1
-                || batchWindowMillis < 0 || batchMaxSize < 1) {
+                || batchWindowMillis < 0 || batchMaxSize < 1 || batchMaxBytes < 1) {
             throw new IllegalArgumentException("房间连接上限、队列容量、微批参数和时间参数无效");
         }
         this.tickets = tickets;
@@ -136,6 +138,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         this.writeTimeoutMillis = writeMillis;
         this.batchWindowNanos = Duration.ofMillis(batchWindowMillis).toNanos();
         this.batchMaxSize = batchMaxSize;
+        this.batchMaxBytes = batchMaxBytes;
     }
 
     /**
@@ -262,8 +265,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         synchronized (room) {
             if (rooms.get(room.id) == room && !room.retiring) {
                 room.ready = false;
-                room.pending.clear();
-                room.batchOpenedAt = 0;
+                clearPendingLocked(room);
             }
         }
     }
@@ -299,26 +301,27 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private void deliver(Room room, Message message) {
         var item = new MessageItem(message.roomSeq(), message.messageId(),
                 message.senderName(), message.content(), message.sentAt());
-        long now = System.nanoTime();
+        int itemBytes = estimateBytes(item);
         synchronized (room) {
             if (rooms.get(room.id) != room || room.retiring || !room.ready || stopped) return;
-            if (batchWindowNanos == 0 || (room.pending.isEmpty() && now - room.lastFlushedAt >= batchWindowNanos)) {
-                // 关闭合包或冷房稀疏弹幕：零等待直接以单帧下发。
+            if (batchWindowNanos == 0) {
                 dispatchFrameLocked(room, text(new MessageFrame("message", item.roomSeq(), item.messageId(),
-                        item.senderName(), item.content(), item.sentAt())), now);
+                        item.senderName(), item.content(), item.sentAt())));
                 return;
             }
             if (room.pending.isEmpty()) {
-                room.batchOpenedAt = now;
+                // 仅首条入队时记录批次开启时间，避免持续来消息导致窗口不断延后。
+                room.batchOpenedAt = System.nanoTime();
             }
             room.pending.add(item);
-            if (room.pending.size() >= batchMaxSize) {
-                flushLocked(room, now);
+            room.pendingBytes += itemBytes;
+            if (room.pending.size() >= batchMaxSize || room.pendingBytes >= batchMaxBytes) {
+                flushLocked(room);
             }
         }
     }
 
-    /** 定时刷出达到微批窗口时长的房间弹幕缓冲，消除单帧写放大。 */
+    /** 定时刷出达到微批时间窗口的房间弹幕缓冲，消除高扇出单帧写放大。 */
     @Scheduled(fixedDelay = 25)
     public void flushBatches() {
         if (batchWindowNanos == 0 || stopped) return;
@@ -327,13 +330,13 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             synchronized (room) {
                 if (rooms.get(room.id) != room || room.retiring || !room.ready || room.pending.isEmpty()) continue;
                 if (now - room.batchOpenedAt >= batchWindowNanos) {
-                    flushLocked(room, now);
+                    flushLocked(room);
                 }
             }
         }
     }
 
-    private void flushLocked(Room room, long now) {
+    private void flushLocked(Room room) {
         if (room.pending.isEmpty()) return;
         TextMessage frame;
         if (room.pending.size() == 1) {
@@ -343,18 +346,26 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         } else {
             frame = text(new BatchMessageFrame("messages", List.copyOf(room.pending)));
         }
-        room.pending.clear();
-        room.batchOpenedAt = 0;
-        dispatchFrameLocked(room, frame, now);
+        clearPendingLocked(room);
+        dispatchFrameLocked(room, frame);
     }
 
-    private void dispatchFrameLocked(Room room, TextMessage frame, long now) {
-        room.lastFlushedAt = now;
+    private void dispatchFrameLocked(Room room, TextMessage frame) {
         for (var member : room.members) {
             synchronized (member) {
                 if (member.state == State.READY) offer(member, frame);
             }
         }
+    }
+
+    private static void clearPendingLocked(Room room) {
+        room.pending.clear();
+        room.batchOpenedAt = 0;
+        room.pendingBytes = 0;
+    }
+
+    private static int estimateBytes(MessageItem item) {
+        return item.content().length() * 3 + item.senderName().length() * 3 + 160;
     }
 
     /**
@@ -434,8 +445,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
                 if (room.emptySince == 0) room.emptySince = now;
                 if (now - room.emptySince < SUBSCRIPTION_GRACE || room.subscribing && room.cancel == null) continue;
                 room.retiring = true;
-                room.pending.clear();
-                room.batchOpenedAt = 0;
+                clearPendingLocked(room);
                 cancel = room.cancel;
             }
             if (cancel != null) cancelSubscription(cancel);
@@ -504,8 +514,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             Runnable cancel;
             synchronized (room) {
                 rooms.remove(room.id, room);
-                room.pending.clear();
-                room.batchOpenedAt = 0;
+                clearPendingLocked(room);
                 room.retired.complete(null);
                 cancel = room.cancel;
             }
@@ -667,7 +676,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         boolean retiring;
         long emptySince;
         long batchOpenedAt;
-        long lastFlushedAt;
+        int pendingBytes;
         Runnable cancel;
 
         Room(String id) { this.id = id; }

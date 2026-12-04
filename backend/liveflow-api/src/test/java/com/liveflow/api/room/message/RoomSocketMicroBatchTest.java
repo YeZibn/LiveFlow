@@ -26,67 +26,78 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** 验证 RoomSocketHandler 热点房间冷热自适应微批合并帧行为。 */
+/** 验证 RoomSocketHandler Kafka 式房间微批（时间窗口、条数上限、字节上限与关闭开关）。 */
 class RoomSocketMicroBatchTest {
 
     private static final String ROOM_ID = "11111111-1111-4111-8111-111111111111";
     private final JsonMapper json = JsonMapper.builder().build();
 
     @Test
-    void coldMessageSendsImmediatelyAndBurstCoalescesIntoBatchFrame() throws Exception {
+    void flushesImmediatelyWhenBatchMaxSizeReached() throws Exception {
         var sent = new LinkedBlockingQueue<JsonNode>();
         var listenerRef = new AtomicReference<Consumer<Message>>();
-        var handler = createHandler(500, 3, sent, listenerRef);
+        var handler = createHandler(500, 3, 16384, sent, listenerRef);
         try {
             var listener = listenerRef.get();
-            // 第 1 条：冷房稀疏消息，立即以单帧 message 发送（0 等待）
-            listener.accept(msg("1", "首条直发"));
-            JsonNode first = sent.poll(1, TimeUnit.SECONDS);
-            assertThat(first).isNotNull();
-            assertThat(first.get("type").asString()).isEqualTo("message");
-            assertThat(first.get("roomSeq").asString()).isEqualTo("1");
-
-            // 第 2、3、4 条：窗口内连续到达，攒满 batchMaxSize=3 立即提前合包为单个 messages 帧
-            listener.accept(msg("2", "合包A"));
-            listener.accept(msg("3", "合包B"));
+            listener.accept(msg("1", "合包A"));
+            listener.accept(msg("2", "合包B"));
             assertThat(sent.poll(50, TimeUnit.MILLISECONDS)).isNull();
-            listener.accept(msg("4", "合包C"));
 
+            listener.accept(msg("3", "合包C"));
             JsonNode batch = sent.poll(1, TimeUnit.SECONDS);
             assertThat(batch).isNotNull();
             assertThat(batch.get("type").asString()).isEqualTo("messages");
             assertThat(batch.get("items").size()).isEqualTo(3);
-            assertThat(batch.get("items").get(0).get("roomSeq").asString()).isEqualTo("2");
-            assertThat(batch.get("items").get(2).get("roomSeq").asString()).isEqualTo("4");
+            assertThat(batch.get("items").get(0).get("roomSeq").asString()).isEqualTo("1");
+            assertThat(batch.get("items").get(2).get("roomSeq").asString()).isEqualTo("3");
         } finally {
             handler.stop();
         }
     }
 
     @Test
-    void windowExpiryFlushesSingleAsMessageAndMultipleAsMessages() throws Exception {
+    void flushesImmediatelyWhenBatchMaxBytesReached() throws Exception {
         var sent = new LinkedBlockingQueue<JsonNode>();
         var listenerRef = new AtomicReference<Consumer<Message>>();
-        var handler = createHandler(40, 20, sent, listenerRef);
+        // 单条估算约 160 + 2*3 + 50*3 = 316 字节，2 条即超过 500 字节上限
+        var handler = createHandler(500, 20, 500, sent, listenerRef);
         try {
             var listener = listenerRef.get();
-            // 首条直发
-            listener.accept(msg("1", "冷房1"));
-            assertThat(sent.poll(1, TimeUnit.SECONDS).get("type").asString()).isEqualTo("message");
+            listener.accept(msg("1", "a".repeat(50)));
+            assertThat(sent.poll(50, TimeUnit.MILLISECONDS)).isNull();
 
-            // 窗口内只来 1 条 -> 到期 flush 仍发单帧 message
-            listener.accept(msg("2", "单条到期"));
-            Thread.sleep(55);
+            listener.accept(msg("2", "b".repeat(50)));
+            JsonNode batch = sent.poll(1, TimeUnit.SECONDS);
+            assertThat(batch).isNotNull();
+            assertThat(batch.get("type").asString()).isEqualTo("messages");
+            assertThat(batch.get("items").size()).isEqualTo(2);
+        } finally {
+            handler.stop();
+        }
+    }
+
+    @Test
+    void windowExpiryFlushesSingleAsMessageAndMultipleAsMessagesWithoutResettingWindow() throws Exception {
+        var sent = new LinkedBlockingQueue<JsonNode>();
+        var listenerRef = new AtomicReference<Consumer<Message>>();
+        var handler = createHandler(45, 20, 16384, sent, listenerRef);
+        try {
+            var listener = listenerRef.get();
+            // 窗口内只有 1 条 -> 到期仍发单帧 message
+            listener.accept(msg("1", "单条到期"));
+            assertThat(sent.poll(20, TimeUnit.MILLISECONDS)).isNull();
+            Thread.sleep(35);
             handler.flushBatches();
             JsonNode single = sent.poll(1, TimeUnit.SECONDS);
             assertThat(single).isNotNull();
             assertThat(single.get("type").asString()).isEqualTo("message");
-            assertThat(single.get("roomSeq").asString()).isEqualTo("2");
+            assertThat(single.get("roomSeq").asString()).isEqualTo("1");
 
-            // 窗口内来 2 条 -> 到期 flush 发批量帧 messages
-            listener.accept(msg("3", "批1"));
-            listener.accept(msg("4", "批2"));
-            Thread.sleep(55);
+            // 窗口内陆续来 2 条，第 2 条不重置 batchOpenedAt -> 按第 1 条起算 45ms 到期合包发 messages
+            listener.accept(msg("2", "批1"));
+            Thread.sleep(25);
+            listener.accept(msg("3", "批2"));
+            Thread.sleep(30);
             handler.flushBatches();
             JsonNode batch = sent.poll(1, TimeUnit.SECONDS);
             assertThat(batch).isNotNull();
@@ -101,7 +112,7 @@ class RoomSocketMicroBatchTest {
     void zeroBatchWindowDisablesBatching() throws Exception {
         var sent = new LinkedBlockingQueue<JsonNode>();
         var listenerRef = new AtomicReference<Consumer<Message>>();
-        var handler = createHandler(0, 20, sent, listenerRef);
+        var handler = createHandler(0, 20, 16384, sent, listenerRef);
         try {
             var listener = listenerRef.get();
             listener.accept(msg("1", "直发1"));
@@ -117,14 +128,15 @@ class RoomSocketMicroBatchTest {
     }
 
     @SuppressWarnings("unchecked")
-    private RoomSocketHandler createHandler(long batchWindowMillis, int batchMaxSize,
+    private RoomSocketHandler createHandler(long batchWindowMillis, int batchMaxSize, int batchMaxBytes,
             BlockingQueue<JsonNode> sent, AtomicReference<Consumer<Message>> listenerRef) throws Exception {
         var tickets = mock(RoomTicketService.class);
         var sessions = mock(AuthSessionStore.class);
         var broadcast = mock(RoomMessageBroadcast.class);
         var history = mock(RoomHistoryService.class);
         var handler = new RoomSocketHandler(tickets, sessions, broadcast, history,
-                new SimpleMeterRegistry(), json, 16, 8, 64, 5, 15, 5000, batchWindowMillis, batchMaxSize);
+                new SimpleMeterRegistry(), json, 16, 8, 64, 5, 15, 5000,
+                batchWindowMillis, batchMaxSize, batchMaxBytes);
         handler.start();
 
         String ticket = "a".repeat(43);
