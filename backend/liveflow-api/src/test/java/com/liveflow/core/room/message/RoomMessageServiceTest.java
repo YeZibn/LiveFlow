@@ -3,51 +3,67 @@ package com.liveflow.core.room.message;
 import com.liveflow.core.profile.service.UserProfileService;
 import com.liveflow.core.profile.service.UserProfileService.Profile;
 import com.liveflow.core.resilience.RoomMessageCircuitBreaker;
+import com.liveflow.core.room.message.RoomEvents.Accepted;
+import com.liveflow.core.room.message.RoomEvents.Message;
 import com.liveflow.core.room.message.RoomEvents.Queued;
+import com.liveflow.core.room.message.RoomEvents.Receipt;
 import com.liveflow.core.room.message.RoomEvents.Scope;
-import com.liveflow.core.room.message.RoomEvents.Submission;
 import com.liveflow.core.room.message.RoomMessagePorts.Admission;
 import com.liveflow.core.room.message.RoomMessagePorts.Producer;
+import com.liveflow.core.room.message.RoomMessagePorts.PublishSlot;
+import com.liveflow.core.room.message.RoomMessagePorts.Receipts;
 import com.liveflow.core.room.message.RoomMessagePorts.Reservation;
-import com.liveflow.core.room.service.RoomService;
+import com.liveflow.core.room.message.RoomMessagePorts.Sequencer;
 import com.liveflow.core.room.service.RoomExistenceStore.Unavailable;
+import com.liveflow.core.room.service.RoomService;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.Test;
+import java.util.function.LongSupplier;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DataAccessResourceFailureException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.when;
 
 class RoomMessageServiceTest {
     private final RoomService rooms = mock(RoomService.class);
     private final UserProfileService profiles = mock(UserProfileService.class);
     private final Admission admission = mock(Admission.class);
+    private final Sequencer sequencer = mock(Sequencer.class);
     private final Producer producer = mock(Producer.class);
+    private final Receipts receipts = mock(Receipts.class);
+    private final RoomHistoryService history = mock(RoomHistoryService.class);
     private final RoomMessageCircuitBreaker circuit = mock(RoomMessageCircuitBreaker.class);
     private final RoomMessageCircuitBreaker.Permit permit = mock(RoomMessageCircuitBreaker.Permit.class);
-    private final RoomMessageService service = new RoomMessageService(rooms, profiles, admission, producer, circuit);
+    private final PublishSlot slot = mock(PublishSlot.class);
+    private final RoomMessageService service = new RoomMessageService(
+            rooms, profiles, admission, sequencer, producer, receipts, history, circuit);
     private final Scope scope = new Scope(42, UUID.randomUUID(), UUID.randomUUID().toString());
     private final String clientId = UUID.randomUUID().toString();
     private final String hash = RoomEvents.hash("你好");
-    private final Queued reserved = new Queued(UUID.randomUUID(), Instant.parse("2026-11-24T00:00:00.123Z"));
+    private final UUID messageId = UUID.randomUUID();
+    private final Queued reserved = new Queued(UUID.randomUUID(), Instant.parse("2026-11-24T00:00:00.123Z"), messageId);
+    private final Queued accepted = reserved.withAccepted("41", "2026-11-24T00:00:00.123Z");
 
     @BeforeEach
     void allowSend() {
         when(circuit.tryAcquire()).thenReturn(Optional.of(permit));
+        when(producer.acquireSlot()).thenReturn(slot);
+        when(sequencer.nextSequence(eq(scope.roomId()), any(LongSupplier.class))).thenReturn(41L);
     }
 
     @Test
@@ -57,51 +73,52 @@ class RoomMessageServiceTest {
         assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
                 .isInstanceOfSatisfying(RoomMessageFailure.class,
                         failure -> assertThat(failure.code()).isEqualTo(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
-        verifyNoInteractions(admission, rooms, profiles, producer, permit);
+        verifyNoInteractions(admission, rooms, profiles, sequencer, producer, permit);
     }
 
     @Test
-    void brokerAcknowledgementPrecedesQueuedResultAndRetainsFirstSenderSnapshot() throws Exception {
+    void brokerAcknowledgementReturnsAssignedSequenceAndRetainsFirstSenderSnapshot() throws Exception {
         when(rooms.exists(scope.roomId())).thenReturn(true);
         when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "新名", "新名", "default", ""));
         var lease = new Reservation(reserved, UUID.randomUUID(), "首次显示名");
         when(admission.claim(scope, clientId, hash, "新名")).thenReturn(lease);
         var broker = new CompletableFuture<Void>();
-        when(producer.publish(any())).thenReturn(broker);
+        when(producer.publish(any(), eq(slot))).thenReturn(broker);
 
         var result = service.send(scope, clientId, "　你好 ");
-        assertThat(result.reservation()).isEqualTo(reserved);
+        assertThat(result.reservation()).isEqualTo(accepted);
         assertThat(result.confirmation().isDone()).isFalse();
-        verify(admission, never()).markQueued(any(), any(), any());
-        var command = ArgumentCaptor.forClass(Submission.class);
-        verify(producer).publish(command.capture());
+        verify(admission, never()).markAccepted(any(), any(), any(), any(), any());
+        var command = ArgumentCaptor.forClass(Accepted.class);
+        verify(producer).publish(command.capture(), eq(slot));
         assertThat(command.getValue().senderName()).isEqualTo("首次显示名");
-        assertThat(command.getValue().admittedAt()).isEqualTo("2026-11-24T00:00:00.123Z");
-        assertThat(command.getValue().contentHash()).isEqualTo(hash);
+        assertThat(command.getValue().roomSeq()).isEqualTo("41");
+        assertThat(command.getValue().messageId()).isEqualTo(messageId);
+        assertThat(command.getValue().sentAt()).isEqualTo("2026-11-24T00:00:00.123Z");
         broker.complete(null);
-        assertThat(result.confirmation().get(2, TimeUnit.SECONDS)).isEqualTo(reserved);
+        assertThat(result.confirmation().get(2, TimeUnit.SECONDS)).isEqualTo(accepted);
         verify(permit).succeeded();
-        verify(admission, timeout(1000)).markQueued(scope, clientId, lease);
+        verify(admission, timeout(1000)).markAccepted(scope, clientId, lease, "41", "2026-11-24T00:00:00.123Z");
     }
 
     @Test
     void knownBrokerAcknowledgementBypassesDatabaseAndProducer() {
-        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.of(reserved));
+        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.of(accepted));
 
-        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(reserved);
+        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(accepted);
         verify(permit).release();
-        verifyNoInteractions(rooms, profiles, producer);
+        verifyNoInteractions(rooms, profiles, sequencer, producer);
     }
 
     @Test
     void findsConcurrentAcknowledgementWhenProfileLookupFails() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
         when(profiles.read(42)).thenThrow(new DataAccessResourceFailureException("test"));
-        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.empty(), Optional.of(reserved));
+        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.empty(), Optional.of(accepted));
 
-        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(reserved);
+        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(accepted);
         verify(permit).release();
-        verifyNoInteractions(producer);
+        verifyNoInteractions(sequencer, producer);
     }
 
     @Test
@@ -110,21 +127,21 @@ class RoomMessageServiceTest {
         when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "原名", "原名", "default", ""));
         var reservation = new Reservation(reserved, UUID.randomUUID(), "原名");
         when(admission.claim(scope, clientId, hash, "原名")).thenReturn(reservation);
-        when(producer.publish(any())).thenReturn(CompletableFuture.completedFuture(null));
-        doThrow(new DataAccessResourceFailureException("writeback")).when(admission).markQueued(scope, clientId, reservation);
+        when(producer.publish(any(), eq(slot))).thenReturn(CompletableFuture.completedFuture(null));
+        doThrow(new DataAccessResourceFailureException("writeback"))
+                .when(admission).markAccepted(scope, clientId, reservation, "41", "2026-11-24T00:00:00.123Z");
 
-        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(reserved);
-        verify(admission, timeout(1000)).markQueued(scope, clientId, reservation);
+        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(accepted);
+        verify(admission, timeout(1000)).markAccepted(scope, clientId, reservation, "41", "2026-11-24T00:00:00.123Z");
         verify(permit).succeeded();
         verify(permit, never()).failed(any(), any());
     }
 
     @Test
-    void unavailablePartitionReturnsPermitBeforeClaimingCooldown() {
+    void producerSlotRejectionHappensBeforeClaimingCooldown() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
         when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "显示名", "显示名", "default", ""));
-        doThrow(new RoomMessageFailure(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE))
-                .when(producer).requireAdmission(scope.roomId());
+        when(producer.acquireSlot()).thenThrow(new RoomMessageFailure(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
 
         assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
                 .isInstanceOfSatisfying(RoomMessageFailure.class,
@@ -132,7 +149,56 @@ class RoomMessageServiceTest {
         verify(permit).release();
         verify(permit, never()).failed(any(), any());
         verify(admission, never()).claim(any(), any(), any(), any());
-        verify(producer, never()).publish(any());
+        verify(sequencer, never()).nextSequence(any(), any());
+    }
+
+    @Test
+    void sequencerFailureRollsBackClaimAndReleasesSlot() {
+        when(rooms.exists(scope.roomId())).thenReturn(true);
+        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "显示名", "显示名", "default", ""));
+        var reservation = new Reservation(reserved, UUID.randomUUID(), "显示名");
+        when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(reservation);
+        when(sequencer.nextSequence(eq(scope.roomId()), any(LongSupplier.class)))
+                .thenThrow(RoomMessageFailure.dependency(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE,
+                        RoomMessageCircuitBreaker.Dependency.REDIS, null));
+
+        assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
+                .isInstanceOfSatisfying(RoomMessageFailure.class,
+                        failure -> assertThat(failure.code()).isEqualTo(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
+        verify(slot).release();
+        verify(admission).rollback(scope, clientId, reservation);
+        verify(producer, never()).publish(any(), any());
+    }
+
+    @Test
+    void syncPreSendFailureRollsBackClaim() {
+        when(rooms.exists(scope.roomId())).thenReturn(true);
+        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "显示名", "显示名", "default", ""));
+        var reservation = new Reservation(reserved, UUID.randomUUID(), "显示名");
+        when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(reservation);
+        when(producer.publish(any(), eq(slot)))
+                .thenThrow(new RoomMessageFailure(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
+
+        assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
+                .isInstanceOfSatisfying(RoomMessageFailure.class,
+                        failure -> assertThat(failure.code()).isEqualTo(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
+        verify(admission).rollback(scope, clientId, reservation);
+    }
+
+    @Test
+    void pendingReceiptFallsBackToMysqlByMessageIdAndCachesAccepted() {
+        UUID submissionId = reserved.submissionId();
+        var pending = new Receipt(1, submissionId, scope.roomId(), "42", scope.sessionId(),
+                "pending", messageId, null, null, null, "2026-11-24T00:30:00.123Z");
+        when(receipts.find(scope, submissionId)).thenReturn(Optional.of(pending));
+        when(history.findByMessageId(scope.roomId(), messageId))
+                .thenReturn(Optional.of(new Message("41", messageId, "显示名", "你好", "2026-11-24T00:00:00.123Z")));
+
+        var resolved = service.findReceipt(scope, submissionId).orElseThrow();
+        assertThat(resolved.status()).isEqualTo("accepted");
+        assertThat(resolved.roomSeq()).isEqualTo("41");
+        assertThat(resolved.messageId()).isEqualTo(messageId);
+        verify(receipts).cacheAccepted(scope, resolved);
     }
 
     @Test
@@ -157,19 +223,8 @@ class RoomMessageServiceTest {
         assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
                 .isInstanceOfSatisfying(RoomMessageFailure.class,
                         failure -> assertThat(failure.dependency()).isEqualTo(RoomMessageCircuitBreaker.Dependency.MYSQL));
-        verify(permit).failed(org.mockito.ArgumentMatchers.eq(RoomMessageCircuitBreaker.Dependency.MYSQL), any());
+        verify(permit).failed(eq(RoomMessageCircuitBreaker.Dependency.MYSQL), any());
         verify(permit, never()).release();
-        verify(admission, never()).claim(any(), any(), any(), any());
-        verifyNoInteractions(profiles, producer);
-    }
-
-    @Test
-    void roomLookupBudgetRejectionCanStillReturnAConcurrentQueuedResult() {
-        when(rooms.exists(scope.roomId())).thenThrow(new Unavailable());
-        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.empty(), Optional.of(reserved));
-
-        assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(reserved);
-        verify(permit).release();
         verify(admission, never()).claim(any(), any(), any(), any());
         verifyNoInteractions(profiles, producer);
     }

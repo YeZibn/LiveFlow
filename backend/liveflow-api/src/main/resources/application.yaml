@@ -51,7 +51,6 @@ management:
 
 liveflow:
   instance-id: ${LIVEFLOW_INSTANCE_ID:local}
-  cluster-member-ids: ${LIVEFLOW_CLUSTER_MEMBER_IDS:}
   rooms:
     cache:
       # 旁路模式也执行回源预算。缓存客户端与业务 Redis 连接独立。
@@ -78,14 +77,12 @@ liveflow:
     allowed-origin: ${LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN:}
     v2:
       accepting: ${LIVEFLOW_ROOM_MESSAGES_ACCEPTING:true}
-      snapshot-freshness: ${LIVEFLOW_ROOM_MESSAGES_SNAPSHOT_FRESHNESS:12s}
-      handoff-grace: ${LIVEFLOW_ROOM_MESSAGES_HANDOFF_GRACE:8s}
+      partitions: ${LIVEFLOW_ROOM_MESSAGES_PARTITIONS:6}
+      sequence-recovery-gap: ${LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP:1000}
       group-session-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS:10000}
       group-heartbeat-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_HEARTBEAT_MILLIS:2000}
-      backlog-limit: ${LIVEFLOW_ROOM_MESSAGES_BACKLOG_LIMIT:2m}
       replication-factor: ${LIVEFLOW_ROOM_MESSAGES_KAFKA_REPLICAS:1}
       min-insync-replicas: ${LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR:1}
-      state-directory: ${LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY:/tmp/liveflow-room-streams-v2}
   auth:
     secure-cookie: true
     captcha:

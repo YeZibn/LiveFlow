@@ -142,8 +142,8 @@ public final class RedisRoomMessageBroadcast implements RoomMessageBroadcast {
         RedisMessageListenerContainer roomMessageListeners(RedisConnectionFactory factory) {
             var container = new RedisMessageListenerContainer();
             container.setConnectionFactory(factory);
-            // 订阅回调只做本地入队。内联执行维持同一 Redis 连接上的帧顺序。
-            container.setTaskExecutor(Runnable::run);
+            // 在独立虚拟线程派发房间回调，避免序列化与房间锁竞争阻塞 Lettuce Netty EventLoop。
+            container.setTaskExecutor(task -> Thread.ofVirtual().name("room-redis-deliver-", 0).start(task));
             container.setSubscriptionExecutor(task -> Thread.ofPlatform().daemon().name("room-redis-subscription").start(task));
             return container;
         }

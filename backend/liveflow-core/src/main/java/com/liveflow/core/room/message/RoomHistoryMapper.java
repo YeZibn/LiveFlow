@@ -43,6 +43,15 @@ public interface RoomHistoryMapper {
     List<State> states(@Param("roomIds") List<String> roomIds);
 
     /**
+     * 按全局唯一消息 ID 反查历史记录，供不确定态回执兜底使用。
+     * @param roomId 房间 UUID
+     * @param messageId 正式消息 UUID
+     * @return 命中的已落库记录，尚未落库时返回 null
+     */
+    @Select("SELECT " + ROW + " FROM room_messages WHERE room_id = #{roomId} AND message_id = #{messageId}")
+    Row findByMessageId(@Param("roomId") String roomId, @Param("messageId") String messageId);
+
+    /**
      * 分别沿房间序号主键与全局消息 ID 唯一键核对，允许两条查询命中同一行。
      * @param candidates 待裁决的非空批次
      * @return 命中任一键的历史记录

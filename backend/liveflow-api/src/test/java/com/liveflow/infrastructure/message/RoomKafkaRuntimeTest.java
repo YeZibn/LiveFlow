@@ -25,36 +25,31 @@ import static org.mockito.Mockito.*;
 
 class RoomKafkaRuntimeTest {
     private final RoomKafkaSettings settings = new RoomKafkaSettings(mock(KafkaAdmin.class), (short) 1, 1,
-            "/tmp/example-streams", true, true, 10_000, 2_000);
-    private final RoomMessageTopology topology = new RoomMessageTopology("test");
+            true, true, 10_000, 2_000);
+    private final RoomMessageTopology topology = new RoomMessageTopology("test", 6);
     private final RoomKafkaProducer producer = mock(RoomKafkaProducer.class);
-    private final RoomKafkaStreamsRuntime streams = mock(RoomKafkaStreamsRuntime.class);
     private final RoomKafkaConsumerGroupRuntime consumers = mock(RoomKafkaConsumerGroupRuntime.class);
     private final RoomKafkaMaintenanceScheduler maintenance = mock(RoomKafkaMaintenanceScheduler.class);
 
     @Test
     void rollsBackPartialStartupAndKeepsTheOriginalFailure() throws Exception {
         var runtime = runtime();
-        var startFailure = new IllegalStateException("Streams start failed");
+        var startFailure = new IllegalStateException("Consumers start failed");
         var closeFailure = new IllegalStateException("Producer close failed");
-        doThrow(startFailure).when(streams).start();
+        doThrow(startFailure).when(consumers).start();
         doThrow(closeFailure).when(producer).stop();
 
         var reported = assertThrows(IllegalStateException.class, runtime::start);
         assertThat(reported.getCause()).isSameAs(startFailure);
         assertThat(startFailure.getSuppressed()).containsExactly(closeFailure);
         assertThat(runtime.isRunning()).isFalse();
-        var order = inOrder(runtime, producer, streams, consumers, maintenance);
+        var order = inOrder(runtime, producer, consumers, maintenance);
         order.verify(runtime).configureTopics();
         order.verify(producer).prepare();
-        order.verify(streams).prepare();
         order.verify(consumers).start();
-        order.verify(streams).start();
         order.verify(producer).closeAdmission();
         order.verify(maintenance).stop();
-        order.verify(streams).withdrawAdmission();
         order.verify(producer).stop();
-        order.verify(streams).stop();
         order.verify(consumers).stop();
         verify(producer, never()).openAdmission();
     }
@@ -64,30 +59,27 @@ class RoomKafkaRuntimeTest {
         var runtime = runtime();
         runtime.start();
         assertThat(runtime.isRunning()).isTrue();
-        doThrow(new IllegalStateException("Streams close failed")).when(streams).stop();
+        doThrow(new IllegalStateException("Producer close failed")).when(producer).stop();
 
         runtime.stop();
         runtime.stop();
 
         assertThat(runtime.isRunning()).isFalse();
-        var order = inOrder(producer, streams, consumers, maintenance);
-        order.verify(streams).start();
+        var order = inOrder(producer, consumers, maintenance);
+        order.verify(consumers).start();
         order.verify(maintenance).start();
         order.verify(producer).openAdmission();
         order.verify(producer).closeAdmission();
         order.verify(maintenance).stop();
-        order.verify(streams).withdrawAdmission();
         order.verify(producer).stop();
-        order.verify(streams).stop();
         order.verify(consumers).stop();
         verify(consumers, times(1)).stop();
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void holdsProducerPermitUntilActualConfirmationAndReleasesItOnSyncFailure() {
-        var sender = new RoomKafkaProducer(settings, mock(RoomAdmissionStatus.class), topology,
-                JsonMapper.builder().build(), new SimpleMeterRegistry());
+    void holdsProducerPermitUntilActualConfirmationAndReleasesItOnSyncFailure() throws Exception {
+        var sender = new RoomKafkaProducer(settings, topology, JsonMapper.builder().build(), new SimpleMeterRegistry());
         var callbacks = new ArrayList<Callback>();
         try (var construction = mockConstruction(KafkaProducer.class, (client, context) ->
                 when(client.send(any(ProducerRecord.class), any(Callback.class)))
@@ -98,21 +90,21 @@ class RoomKafkaRuntimeTest {
                         }))) {
             sender.prepare();
             sender.openAdmission();
-            var event = new RoomEvents.Submission(1, UUID.randomUUID(), UUID.randomUUID().toString(), "1",
-                    UUID.randomUUID(), UUID.randomUUID().toString(), "测试", RoomEvents.hash("测试"),
-                    "观众", RoomEvents.UTC_MILLIS.format(Instant.now()));
-            assertThatThrownBy(() -> sender.publish(event).join()).isInstanceOf(CompletionException.class);
-            var actual = sender.publish(event);
+            var event = new RoomEvents.Accepted(1, UUID.randomUUID().toString(), "1", UUID.randomUUID(),
+                    "1", "观众", "测试", RoomEvents.UTC_MILLIS.format(Instant.now()));
+            assertThrows(RoomMessageFailure.class, () -> sender.publish(event, sender.acquireSlot()));
+
+            var actual = sender.publish(event, sender.acquireSlot());
             var httpWait = actual.copy().orTimeout(Duration.ofMillis(1).toMillis(), TimeUnit.MILLISECONDS);
             assertThatThrownBy(httpWait::join).isInstanceOf(CompletionException.class);
             assertThat(actual).isNotDone();
-            for (int i = 1; i < 256; i++) sender.publish(event);
+            for (int i = 1; i < 256; i++) sender.publish(event, sender.acquireSlot());
             assertThat(callbacks).hasSize(256);
-            assertThrows(RoomMessageFailure.class, () -> sender.publish(event));
+            assertThrows(RoomMessageFailure.class, sender::acquireSlot);
 
             callbacks.getFirst().onCompletion(null, null);
-            assertThat(actual).isCompleted();
-            sender.publish(event);
+            actual.get(2, TimeUnit.SECONDS);
+            sender.publish(event, sender.acquireSlot());
             assertThat(callbacks).hasSize(257);
             sender.stop();
             verify(construction.constructed().getFirst()).close(Duration.ofSeconds(3));
@@ -120,7 +112,7 @@ class RoomKafkaRuntimeTest {
     }
 
     private RoomKafkaRuntime runtime() throws Exception {
-        var runtime = spy(new RoomKafkaRuntime(settings, topology, producer, streams, consumers, maintenance));
+        var runtime = spy(new RoomKafkaRuntime(settings, topology, producer, consumers, maintenance));
         doNothing().when(runtime).configureTopics();
         return runtime;
     }

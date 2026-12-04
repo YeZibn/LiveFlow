@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import org.springframework.dao.DuplicateKeyException;
@@ -28,6 +29,7 @@ import static com.liveflow.core.room.message.RoomMessageFailure.Code.*;
 @Service
 public class RoomHistoryService {
     private static final int CLEANUP_BATCH_SIZE = 500;
+    private static final long CLEANUP_THROTTLE_MILLIS = 50L;
     private final RoomHistoryMapper mapper;
     private final RoomService rooms;
     private final RoomHistoryProtection protection;
@@ -168,7 +170,29 @@ public class RoomHistoryService {
     }
 
     /**
+     * 读取指定房间已落库的最大序号，供 Redis 序号键丢失自愈使用。
+     * @param roomId 规范房间 UUID
+     * @return 最大落库序号，房间从未写入时返回 0
+     */
+    public long latestStoredSeq(String roomId) {
+        State state = mapper.state(roomId);
+        return state == null ? 0L : state.latestStoredSeq();
+    }
+
+    /**
+     * 按唯一消息 ID 反查已落库历史，供不确定态回执兜底使用。
+     * @param roomId 规范房间 UUID
+     * @param messageId 预约时生成的正式消息 UUID
+     * @return 已落库的公开弹幕记录
+     */
+    public Optional<Message> findByMessageId(String roomId, UUID messageId) {
+        Row row = mapper.findByMessageId(roomId, messageId.toString());
+        return row == null ? Optional.empty() : Optional.of(message(row));
+    }
+
+    /**
      * 分批清理当前截止之前的历史，房间最大落库序号持续保留。
+     * 每批删除后短休眠节流，避免大积压清理打高 MySQL IOPS。
      * @param stillOwner 每批开始前续租并确认本机仍持有清理权
      * @throws org.springframework.dao.DataAccessException 删除未能完成，后续调度继续检查
      */
@@ -178,7 +202,14 @@ public class RoomHistoryService {
         do {
             if (!stillOwner.getAsBoolean()) return;
             deleted = mapper.deleteExpired(cutoff, CLEANUP_BATCH_SIZE);
-            // 满批时可能还有积压。保持同一截止时间，并在下一批删除前重新确认租约。
+            if (deleted == CLEANUP_BATCH_SIZE) {
+                try {
+                    Thread.sleep(CLEANUP_THROTTLE_MILLIS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
         } while (deleted == CLEANUP_BATCH_SIZE);
     }
 

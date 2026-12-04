@@ -2,13 +2,13 @@
 
 ## 部署拓扑
 
-现行本地流程运行一个 Spring Boot 进程，同进程启用 MVC、WebSocket、Kafka Producer、Kafka Streams、三个输出消费组和 Redis 订阅调度。三实例方案沿用同一 JAR 与这些职责。Topic 显式创建，Streams 维护内部状态 Topic。单 Broker 环境使用一副本和最小同步副本数 1。 [本地 Compose](../../../../compose.yaml) · [Topic 约定](event-contract.md#topic-和消费组)
+现行本地流程运行一个 Spring Boot 进程，同进程启用 MVC、WebSocket、Kafka 幂等 Producer、广播与历史两个消费组、Redis 订阅调度和历史清理任务。多实例方案沿用同一 JAR，**不再运行 Kafka Streams，也无需维护本地状态目录或静态集群成员列表**。仅显式创建单一业务 Topic `liveflow.room-message.accepted.v1`。单 Broker 环境使用一副本和最小同步副本数 1。 [本地 Compose](../../../../compose.yaml) · [Topic 约定](event-contract.md#topic-和消费组)
 
 | 环境 | Kafka 与状态 | 数据与接入 |
 | --- | --- | --- |
-| 本地与单实例压测 | 1 个 Broker，业务和内部 Topic 1 副本；Streams 初始使用 1 个线程 | 本机 Compose；Vite 转发 `/api` 与 `/ws`，使用已配置的浏览器来源 |
-| 三实例联调 | 3 个应用 JVM 共享既有 Topic、消费组和 6 个分区，各自持有 Streams 状态目录 | 同源代理连接三个后端，统一 Redis、MySQL 和 CSRF 可信来源配置 |
-| 生产部署基线 | 3 副本、至少 2 个同步副本；业务 Producer `acks=all`，Streams 状态目录使用持久卷或按 changelog 重建 | 同源 TLS 代理，保留升级与空闲连接超时设置；MySQL 与 Redis 采用独立资源配额 |
+| 本地与单实例压测 | 1 个 Broker，`accepted` Topic 1 副本，默认 6 分区（可配置） | 本机 Compose；Vite 转发 `/api` 与 `/ws`，使用已配置的浏览器来源 |
+| 多实例联调 | 多台对等 JVM 共享 `accepted` Topic 与广播/历史两个消费组，无需独立状态目录和静态成员表 | 同源代理连接各后端，统一 Redis、MySQL 和 CSRF 可信来源配置 |
+| 生产部署基线 | 3 副本、至少 2 个同步副本；业务 Producer `acks=all`、幂等开启；业务 Redis 开启 AOF 持久化 | 同源 TLS 代理，保留升级与空闲连接超时设置；MySQL 与 Redis 采用独立资源配额 |
 
 生产 Redis 如共用认证与弹幕业务，应分别观测命令延迟和连接预算。Pub/Sub 使用独立连接，避免订阅生命周期占用普通命令连接。生产 Kafka 的认证和 Redis 环境前缀由部署配置提供。 [Kafka Topic 参数](https://kafka.apache.org/43/configuration/topic-configs/) · [Redis Pub/Sub 环境隔离](https://redis.io/docs/latest/develop/pubsub/#database--scoping) · [现有本地启动说明](../../../../README.md#本地启动)
 
@@ -18,32 +18,31 @@
 
 同一个环境部署 A、B、C 三个对等进程。三台都接收 HTTP 与 WebSocket 请求，并加入同样的后台任务组。同机联调使用独立端口和状态目录。需要承受主机失效时，将三个进程分布到不同主机，并单独配置入口和共享依赖的可用性。单 Broker、单 Redis 和单 MySQL 的联调环境用于验证应用进程退出与接管。
 
-| 配置项 | 三实例约定 |
+| 配置项 | 多实例约定 |
 | --- | --- |
-| `LIVEFLOW_INSTANCE_ID`、`LIVEFLOW_CLUSTER_MEMBER_IDS` | 分别表示本机唯一标识与同一环境的成员标识。联调可用 `a`、`b`、`c`，三台使用同一份成员清单。单实例缺省成员为 `local`。 |
-| `LIVEFLOW_PORT`、`LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY` | 同机三个进程须用不同的端口和目录。示例端口 `18081`、`18082`、`18083`。 |
-| MySQL、Redis、Kafka、CSRF | 三台指向同一套服务并使用相同的可信来源配置、Redis 环境名、Kafka 命名空间、Streams 应用 ID 和 Group ID。 |
+| `LIVEFLOW_INSTANCE_ID` | 本机唯一标识（仅用于日志与维护租约归属，不再需要静态 `LIVEFLOW_CLUSTER_MEMBER_IDS`）。 |
+| `LIVEFLOW_PORT` | 同机多进程使用不同端口，示例端口 `18081`、`18082`、`18083`（不再需要 Streams 状态目录）。 |
+| MySQL、Redis、Kafka、CSRF | 各实例指向同一套服务并使用相同的可信来源配置、Redis 环境名、Kafka 命名空间与 Group ID。 |
+| `LIVEFLOW_ROOM_MESSAGES_PARTITIONS` | `accepted` 主题分区数，默认 `6`（新环境可配 `12`/`24`），各实例须一致。 |
+| `LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP` | Redis 房间序号键丢失时基于 MySQL `latest_stored_seq` 的自愈安全步长，默认 `1000`。 |
 | `LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN` | 代理对外域名和协议对应的浏览器 Origin。生产使用 HTTPS 与安全 Cookie。 |
 | `LIVEFLOW_FORWARD_HEADERS_STRATEGY`、`LIVEFLOW_TRUSTED_PROXY_REGEX` | 启用受信转发头时，前者设为 `native`，后者匹配能直连后端的代理来源。缺省只信任回环地址，后端应仅在受控网络接受代理流量。 |
-| `LIVEFLOW_ROOM_MESSAGES_SNAPSHOT_FRESHNESS`、`LIVEFLOW_ROOM_MESSAGES_HANDOFF_GRACE`、`LIVEFLOW_ROOM_MESSAGES_BACKLOG_LIMIT` | 联调起点依次为 12 秒、8 秒和 2 分钟。交接窗口不超过快照有效期，积压阈值为正式接收的 12 分钟期限留出恢复余量。 |
-| `LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS`、`LIVEFLOW_ROOM_MESSAGES_GROUP_HEARTBEAT_MILLIS` | 分别为 10,000 和 2,000 毫秒。用于 Kafka Streams 及输出组的经典协议，Broker 需接受该会话时限。正常退出主动离组，异常退出由 Kafka 超时检测。 |
+| `LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS`、`LIVEFLOW_ROOM_MESSAGES_GROUP_HEARTBEAT_MILLIS` | 分别为 10,000 和 2,000 毫秒。用于广播组与历史组的经典消费协议。正常退出主动离组，异常退出由 Kafka 超时检测。 |
 | 入口限制 | HTTP 和 WebSocket 新握手在可接流量的实例间分配。WebSocket 的代理空闲超时覆盖心跳，发送 POST 禁用代理自动重试。入口覆盖来自外部的转发头，只从受信代理解析客户端地址。 |
 
-入口就绪指本机已经启动、能够接收请求且未进入排空。代理或发布流程直接读取各上游的 `/actuator/health/readiness`，排空时从新流量摘除。共享依赖和分区的可用性由各接口处理。`/actuator/health` 用于观察本机和依赖，发布流程另检查分区状态、消费组位点与房间水位。普通 Nginx 模板使用被动故障摘除，计划排空由运维先标记上游 `down` 并重载代理。 [接入判定](event-contract.md#三实例分区交接与接入判断) · [WebSocket 代理](https://nginx.org/en/docs/http/websocket.html)
+入口就绪指本机已经启动、能够接收请求且未进入排空。代理或发布流程直接读取各上游的 `/actuator/health/readiness`，排空时从新流量摘除。共享依赖的可用性由各接口处理。`/actuator/health` 用于观察本机和依赖。普通 Nginx 模板使用被动故障摘除，计划排空由运维先标记上游 `down` 并重载代理。 [多实例消费与接管](event-contract.md#多实例消费与接管) · [WebSocket 代理](https://nginx.org/en/docs/http/websocket.html)
 
 首次联调按以下顺序启动。
 
-1. 启动共享依赖，预先执行本轮 Flyway 迁移并核对 Topic 配置。迁移只由发布流程中的一个执行者运行，实例启动用于验证共享表和 Topic 已就绪。
-2. 以独立端口、实例标识和状态目录启动 A、B、C。等待三个进程通过入口就绪检查，并核对提交分区的恢复状态和三个输出组的分区分配。
-3. 将三个上游加入同源代理。用不同实例完成 Ticket 签发和兑换、发送和回执查询。三台各接一个观众，核对同房间事件的 `messageId`、`roomSeq` 与 MySQL 读回结果一致。
+1. 启动共享依赖，预先执行 Flyway 迁移并核对 `accepted` Topic 配置。
+2. 以独立端口和实例标识启动各进程，等待通过入口就绪检查并核对广播/历史消费组的分区分配。
+3. 将上游加入同源代理。用不同实例完成 Ticket 签发和兑换、发送和历史查询。三台各接一个观众，核对同房间事件的 `messageId`、`roomSeq` 与 MySQL 读回结果一致。
 
-从仓库根目录在三个终端分别启动同一 JAR。以下为实例 A 的联调配置，B、C 对应改用各自的实例标识、端口和目录。三个进程从环境取得同一签名密钥与依赖连接参数。
+从仓库根目录在三个终端分别启动同一 JAR。以下为实例 A 的联调配置，B、C 对应改用各自的实例标识与端口：
 
 ```bash
 LIVEFLOW_INSTANCE_ID=a \
-LIVEFLOW_CLUSTER_MEMBER_IDS=a,b,c \
 LIVEFLOW_PORT=18081 \
-LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY="$PWD/backend/target/liveflow-streams-a" \
 LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN=http://127.0.0.1:18080 \
 LIVEFLOW_LOCAL_SECURE_COOKIE=false \
 LIVEFLOW_FORWARD_HEADERS_STRATEGY=native \
@@ -59,7 +58,8 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 
 | 范围 | 初始值 | 调整依据 |
 | --- | --- | --- |
-| Kafka 分区 | 提交、正式事件、回执 Topic 各 6 分区 | 不同房间可并行。提交与正式事件的分区变更依照迁移规则执行 |
+| Kafka 分区 | `accepted` Topic 默认 6 分区（通过 `liveflow.room-messages.v2.partitions` 可配置） | 按房间并发规模扩展，新环境可直接设 12/24 |
+| 房间序号自愈步长 | 默认 `1000`（`liveflow.room-messages.v2.sequence-recovery-gap`） | 覆盖 Redis 丢键时 Kafka 在途未落库消息的上限 |
 | Kafka 保留 | 应用 Topic 72 小时；业务和回执状态窗口见事件文档 | 最长停机、原始提交积压、历史追平和磁盘容量 |
 | Producer 预算 | 应用生产阶段预算约 3 秒，`max.block.ms=500`、`delivery.timeout.ms=2500`、`request.timeout.ms=1500` | 生产超时标记结果未知，保留已登记的预约和回执查询期限 |
 | 广播新鲜窗口 | 正式受理后 10 秒 | 超期只由历史恢复，避免恢复后向实时连接突发回放 |
@@ -73,20 +73,14 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 
 ## 本地启动和检查
 
-1. 从仓库根目录运行 `docker compose up -d --wait`，再按本地参数创建业务 Topic。以下命令用于本地单 Broker。生产使用对应集群的创建工具和副本参数。
+1. 从仓库根目录运行 `docker compose up -d --wait`，再按本地参数创建 `accepted` 业务 Topic（应用启动时也会自动创建缺失的 Topic 并校验分区数）。以下命令用于本地单 Broker：
 
    ```bash
-   for topic in liveflow.room-message.submissions.v1 liveflow.room-message.accepted.v1; do
-     docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
-       --bootstrap-server kafka:29092 --create --if-not-exists --topic "$topic" \
-       --partitions 6 --replication-factor 1 --config min.insync.replicas=1 \
-       --config retention.ms=259200000 --config cleanup.policy=delete
-   done
-
    docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
-     --bootstrap-server kafka:29092 --create --if-not-exists --topic liveflow.room-message.receipts.v1 \
+     --bootstrap-server kafka:29092 --create --if-not-exists \
+     --topic liveflow.room-message.accepted.v1 \
      --partitions 6 --replication-factor 1 --config min.insync.replicas=1 \
-     --config retention.ms=259200000 --config cleanup.policy=compact,delete
+     --config retention.ms=259200000 --config cleanup.policy=delete
    ```
 
 2. 按现行单实例流程启动后端。Flyway 应用 V9，应用创建缺少的业务 Topic 并检查已有配置。当前实现由同一个进程取得全部分区后开放相关接口。按 [现有本地启动说明](../../../../README.md#本地启动) 启动 Vue。
@@ -99,13 +93,23 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 
 | 环境变量 | 用法 |
 | --- | --- |
-| `LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY` | Streams 状态目录路径。本地默认使用临时目录，部署使用可持久化的挂载路径 |
-| `LIVEFLOW_ROOM_MESSAGES_KAFKA_REPLICAS`、`LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR` | 本地默认 1 和 1，生产三 Broker 使用 3 和 2。运维同时配置 Broker 内部事务日志及消费位点的可靠性 |
-| `LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT` | 默认每实例 512，待鉴权连接上限为每实例 64。三实例容量按压测和故障余量调整。 |
-| `LIVEFLOW_ROOM_MESSAGES_ACCEPTING` | 默认 `true`。`false` 暂停向 Kafka 写入新提交，后台消费者继续排空，已经确认的预约仍可返回 |
-| `LIVEFLOW_ROOM_MESSAGES_V2_ENVIRONMENT`、`LIVEFLOW_ROOM_MESSAGES_V2_KAFKA_NAMESPACE` | 分别隔离 Redis 和 Kafka 测试环境。已有环境沿用原命名与消费组 |
+| `LIVEFLOW_ROOM_MESSAGES_PARTITIONS` | `accepted` 主题分区数，默认 `6` |
+| `LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP` | Redis 序号键丢失时基于 MySQL 水位的自愈跳跃步长，默认 `1000` |
+| `LIVEFLOW_ROOM_MESSAGES_KAFKA_REPLICAS`、`LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR` | 本地默认 1 和 1，生产三 Broker 使用 3 和 2 |
+| `LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT` | 默认每实例 512，待鉴权连接上限为每实例 64 |
+| `LIVEFLOW_ROOM_MESSAGES_ACCEPTING` | 默认 `true`。`false` 暂停向 Kafka 写入新弹幕，后台广播/历史消费者继续排空 |
+| `LIVEFLOW_ROOM_MESSAGES_V2_ENVIRONMENT`、`LIVEFLOW_ROOM_MESSAGES_V2_KAFKA_NAMESPACE` | 分别隔离 Redis 和 Kafka 测试环境 |
 
 ## 发布与回退
+
+### Redis 定序直写切换
+
+本轮重构无需 MySQL DDL 迁移，仅需一次短暂停写窗口（数分钟）完成前后端成对切换：
+
+1. 将旧版所有实例设为 `LIVEFLOW_ROOM_MESSAGES_ACCEPTING=false` 暂停新弹幕写入，等待旧版 Streams 与 `history` 消费组排空 `submissions`、`accepted` 和 `receipts` 主题，确认消费位点全部追平。
+2. 停止旧版进程，成对部署新版后端与 Vue 前端，并恢复 `LIVEFLOW_ROOM_MESSAGES_ACCEPTING=true`。无需手工预热 Redis 序号键：各房间收到首条新版弹幕时，`next-room-seq.lua` 触发无锁自愈，自动从 MySQL `latest_stored_seq + 1000` 起续号。
+3. 验证跨实例发送直接返回含 `messageId`/`roomSeq` 的 `202`、实时广播、历史落库、增量补拉及 `PENDING` 回执兜底均正常后，按运维窗口下线删除旧的 `submissions`、`receipts` 主题及 Streams 内部 Changelog 主题。
+4. 如需回退：暂停写入并停止新版进程，恢复旧版制品（切换前请保留旧版 Streams 状态目录备份以便回退）。
 
 ### Kafka 运行时拆分切换
 
@@ -156,17 +160,16 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 
 | 故障 | 行为与恢复 |
 | --- | --- |
-| Kafka 无法确认写入 | 返回结果未确认，有预约标识时通过 GET 查询。发送依赖故障计入熔断，恢复由用户发起的新弹幕验证。 [发送熔断](../../resilience/design.md#发送熔断) |
-| 正式受理积压 | 监控最老待处理提交的年龄，积压接近可接收期限时收紧入口。逾期命令按事件契约生成终态或结束查询期，减少长时间不确定。 |
-| 单实例异常退出 | 入口移出该实例。健康实例继续接收 HTTP 和 WebSocket，Kafka 重新分配原任务。受影响观众重新申请 Ticket 并刷新最近历史。 |
-| 单实例 Streams 客户端异常 | 关闭本机 Streams 客户端并告警。健康实例接管；确认持续故障时记录受影响分区并保留位点。 |
-| Redis 发布暂时失败 | 广播组暂停受影响分区并退避，继续维持消费者心跳。恢复后按顺序重放。超过 10 秒新鲜窗口的事件推进广播组进度，历史组持续处理。网关可通过历史进度通知触发最近窗口刷新。 |
-| Redis 整体不可用 | 认证、Ticket、提交限流、回执投影和广播可能同时受影响。已正式提交的 Kafka 事件保留，历史消费可单独继续。服务恢复后按 Kafka 重建未过期回执。 |
-| MySQL 无法写入或提交结果不明 | 历史组保留消费位置并按依赖故障恢复，浏览器继续展示已收到的实时弹幕。需要读取房间和资料的新提交可能因 MySQL 失败被拒绝。 |
+| Kafka 无法确认写入 | 返回 `503 MESSAGE_SUBMISSION_UNKNOWN`（附 `submissionId`），回执查询在 `pending` 时按 `messageId` 反查 MySQL 唯一索引兜底。发送依赖故障计入熔断。 [发送熔断](../../resilience/design.md#发送熔断) |
+| 定序阶段依赖失败或 Producer 未发送即同步失败 | 执行 `rollback-claim.lua` 原子回滚本次冷却、预约和回执占位，用户可立即重试。 |
+| Redis 房间序号键丢失（故障切换或重启） | `next-room-seq.lua` 返回 `MISS`，自动查 MySQL `latest_stored_seq + 1000` 并以 `SET NX` + `INCR` 无锁自愈，永不发生序号回退。 |
+| 单实例异常退出或动态扩缩容 | 入口移出故障实例。健康实例继续接收 HTTP 和 WebSocket，Kafka 自动重新平衡广播与历史分区。受影响观众重连并按 `afterSeq` 增量补拉。 |
+| `accepted` 主题出现单条无法解码的毒丸消息 | 广播组与历史组均记录错误日志与 `liveflow.room.messages.poison` 指标后单条跳过，同分区其余房间继续推进。 |
+| Redis 发布暂时失败 | 广播组暂停受影响分区并退避，维持消费者心跳。恢复后按顺序重放。超过 10 秒新鲜窗口的事件直接跳过实时广播，由前端增量补拉兜底。 |
+| Redis 整体不可用 | 认证、Ticket、预约定序和实时广播受影响；已入队 Kafka 的事件仍由历史组独立持久化到 MySQL。 |
+| MySQL 无法写入或提交结果不明 | 历史组保留消费位置并退避重放，浏览器继续展示已收到的实时弹幕。 |
 | 历史偶发缺号或单条事件发生键冲突 | 有效事件继续落库。保留期内的迟到事件可补写。冲突只跳过本条并记录，后续同房间与同分区其他房间继续推进。 |
-| 积压接近 Kafka 保留期 | 用分区已提交位置、最早可重放位置和积压年龄判断风险，优先保护日志保留并恢复正常消费。 |
-| 已提交位点越界、事件无法解码或从旧库快照恢复 | 明确受影响分区，核对可恢复的 MySQL 数据和 Kafka 日志。持久分区故障按原位置阻断，恢复后再开放对应历史范围。恢复旧库时用备份和 Kafka 位点核对需要重放的范围。 |
-| 应用重启或网关失去 Redis 订阅 | 重新申请 Ticket 或恢复活跃房间订阅，浏览器刷新最近历史窗口。回执可以从原 Topic 恢复。如需主动触发完整回执窗口重建，移除当前环境的 `<env>:liveflow:rooms:message:receipt-projection:<Kafka 命名空间或 main>` 标记。 |
+| 积压接近 Kafka 保留期或已提交位点越界 | 监控消费组 lag，优先恢复消费能力；位点越界时按需使用共享阻断记录与人工位点修复流程处理。 |
 
 持久阻断修复先核对职责组、Topic、分区、房间、故障位置和 `revision`。对位点越界先恢复数据或确认可验证的新位置。调整 Kafka 消费位点时先退出相关消费组的所有成员，按 Kafka 的消费组操作流程应用修复后的位点。确认 MySQL 最大落库序号和可重放记录后，按完整主键和已核验的 `revision` 清除该条阻断，重新接入并确认分区进度推进。 [阻断记录](database.md#处理阻断记录)
 

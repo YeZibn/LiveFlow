@@ -7,15 +7,14 @@ import com.liveflow.core.room.mapper.RoomMapper;
 import com.liveflow.core.room.message.RoomEvents;
 import com.liveflow.core.room.message.RoomEvents.Accepted;
 import com.liveflow.core.room.message.RoomEvents.Scope;
-import com.liveflow.core.room.message.RoomEvents.Submission;
 import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomHistoryService.HistoryRecord;
 import com.liveflow.core.room.message.RoomMessageFailure;
 import com.liveflow.core.room.message.RoomMessagePorts.Admission;
+import com.liveflow.infrastructure.message.RedisMessageState;
 import com.liveflow.infrastructure.message.RoomKafkaConsumerGroupRuntime;
 import com.liveflow.infrastructure.message.RoomKafkaMaintenanceScheduler;
 import com.liveflow.infrastructure.message.RoomKafkaProducer;
-import com.liveflow.infrastructure.message.RoomKafkaStreamsRuntime;
 import com.liveflow.infrastructure.auth.AuthSessionRepository;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -108,18 +107,17 @@ class AuthIntegrationTest {
         registry.add("liveflow.room-messages.recheck-seconds", () -> 1);
         registry.add("liveflow.room-messages.v2.kafka-namespace", () -> MESSAGE_TEST_NAMESPACE);
         registry.add("liveflow.room-messages.v2.environment", () -> MESSAGE_TEST_NAMESPACE);
-        registry.add("liveflow.room-messages.v2.state-directory", () -> STREAMS_TEST_DIRECTORY);
     }
 
     @Autowired JdbcTemplate jdbc;
     @MockitoSpyBean StringRedisTemplate redis;
     @Autowired JsonMapper json;
     @Autowired Admission admissions;
+    @Autowired RedisMessageState messageState;
     @MockitoSpyBean RoomHistoryService history;
     @Autowired KafkaAdmin kafkaAdmin;
     @Autowired RoomSocketHandler sockets;
     @MockitoSpyBean RoomKafkaProducer producer;
-    @Autowired RoomKafkaStreamsRuntime streams;
     @Autowired RoomKafkaConsumerGroupRuntime consumerGroups;
     @Autowired RoomKafkaMaintenanceScheduler maintenance;
     @MockitoSpyBean AuthSessionRepository sessions;
@@ -135,11 +133,10 @@ class AuthIntegrationTest {
     @BeforeEach
     void createAccount() throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-        while ((!streams.admissionReady() || !consumerGroups.receiptsReady()) && System.nanoTime() < deadline) {
+        while (!consumerGroups.consumersReady() && System.nanoTime() < deadline) {
             Thread.sleep(100);
         }
-        assertThat(streams.admissionReady()).as("Kafka Streams 分区已恢复").isTrue();
-        assertThat(consumerGroups.receiptsReady()).as("回执消费组已取得分区").isTrue();
+        assertThat(consumerGroups.consumersReady()).as("广播与历史消费组已取得分区").isTrue();
 
         username = "auth_" + UUID.randomUUID().toString().substring(0, 12).replace("-", "");
         password = UUID.randomUUID().toString();
@@ -1058,10 +1055,6 @@ class AuthIntegrationTest {
             var secondTab = new Browser();
             secondTab.cookies.put(SESSION_COOKIE, browser.cookies.get(SESSION_COOKIE));
             secondTab.sessionCsrf(targetSessionId);
-            // 开始并发发送前同步更新准入快照，避免使用建立连接前的采样结果。
-            streams.observeAdmissionPartitions();
-            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
-                    assertThatCode(() -> producer.requireAdmission(room)).doesNotThrowAnyException());
             String id = UUID.randomUUID().toString();
             String path = messagePath(room, "messages");
             var start = new CyclicBarrier(2);
@@ -1082,9 +1075,10 @@ class AuthIntegrationTest {
             }
             var queuedResponse = responses.stream().filter(response -> response.statusCode() == 202).findFirst().orElseThrow();
             var queued = roomResponse(queuedResponse, 202);
-            assertThat(queued.get("status").asString()).isEqualTo("queued");
+            assertThat(queued.get("status").asString()).isEqualTo("accepted");
+            assertThat(queued.get("roomSeq").asString()).isEqualTo("1");
             assertThat(queued.has("retryUntil")).isFalse();
-            assertThat(queued.size()).isEqualTo(3);
+            assertThat(queued.size()).isEqualTo(6);
             for (var response : responses) {
                 if (response.statusCode() == 503) {
                     assertThat(json.readTree(response.body()).get("submissionId")).isEqualTo(queued.get("submissionId"));
@@ -1093,7 +1087,7 @@ class AuthIntegrationTest {
             String key = MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:message:{" + userId + "}:submit:"
                     + login.get("sessionId").asString() + ":" + room + ":" + id;
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
-                    assertThat(redis.opsForHash().get(key, "phase")).isEqualTo("QUEUED"));
+                    assertThat(redis.opsForHash().get(key, "phase")).isEqualTo("ACCEPTED"));
             assertThat(roomResponse(browser.sendPath("POST", path, messageBody(id, "你好"), targetSessionId, true), 202))
                     .isEqualTo(queued);
             String receiptPath = queuedResponse.headers().firstValue("Location").orElseThrow();
@@ -1192,11 +1186,12 @@ class AuthIntegrationTest {
             assertThat(pending.receipt()).isEqualTo(old.queued());
             assertThat(redis.opsForHash().get(key, "leaseId")).isEqualTo(old.leaseId().toString());
             assertThat(redis.opsForHash().get(key, "senderName")).isEqualTo("首次昵称");
-            admissions.markQueued(scope, clientId, new com.liveflow.core.room.message.RoomMessagePorts.Reservation(
-                    old.queued(), UUID.randomUUID(), "其他许可"));
+            admissions.markAccepted(scope, clientId, new com.liveflow.core.room.message.RoomMessagePorts.Reservation(
+                    old.queued(), UUID.randomUUID(), "其他许可"), "1", "2026-11-24T00:00:00.123Z");
             assertThat(redis.opsForHash().get(key, "phase")).isEqualTo("PENDING");
-            admissions.markQueued(scope, clientId, old);
-            assertThat(admissions.findQueued(scope, clientId, hash)).contains(old.queued());
+            admissions.markAccepted(scope, clientId, old, "1", "2026-11-24T00:00:00.123Z");
+            assertThat(admissions.findQueued(scope, clientId, hash))
+                    .contains(old.queued().withAccepted("1", "2026-11-24T00:00:00.123Z"));
             assertThat(cooldownDeadline()).isEqualTo(deadline);
         } finally {
             redis.delete(key);
@@ -1326,7 +1321,8 @@ class AuthIntegrationTest {
             }
             return sent;
         }).when(producer).publish(org.mockito.ArgumentMatchers.argThat(
-                event -> event != null && id.equals(event.clientMessageId())));
+                event -> event != null && room.equals(event.roomId()) && "原弹幕".equals(event.content())),
+                org.mockito.ArgumentMatchers.any());
 
         var unknown = browser.sendPath("POST", endpoint, messageBody(id, "原弹幕"), targetSessionId, true);
         failure(unknown, 503, "MESSAGE_SUBMISSION_UNKNOWN");
@@ -1356,64 +1352,61 @@ class AuthIntegrationTest {
     }
 
     @Test
-    void transactionalKafkaReplayReturnsCanonicalMessageAndRebuildsReceipts() throws Exception {
+    void redisSequencingRecoversFromLostKeyPendingReceiptFallsBackToMysqlAndSkipsPoison() throws Exception {
         var browser = new Browser();
         JsonNode login = browser.login();
         String targetSessionId = sessionId(login);
         String room = createRoomFor(browser, targetSessionId);
         UUID session = UUID.fromString(login.get("sessionId").asString());
-        String user = Long.toString(userId);
-        String client = UUID.randomUUID().toString();
-        String recent = RoomEvents.UTC_MILLIS.format(Instant.now());
-        String overdue = RoomEvents.UTC_MILLIS.format(Instant.now().minusSeconds(721));
-        String messages = messagePath(room, "messages");
-        var first = new Submission(1, UUID.randomUUID(), room, user, session, client, "首条",
-                RoomEvents.hash("首条"), username, recent);
-        var repeat = new Submission(1, UUID.randomUUID(), room, user, session, client, "首条",
-                first.contentHash(), "其他昵称", recent);
-        var changed = new Submission(1, UUID.randomUUID(), room, user, session, client, "异文",
-                RoomEvents.hash("异文"), username, recent);
-        var expired = new Submission(1, UUID.randomUUID(), room, user, session, UUID.randomUUID().toString(),
-                "超期", RoomEvents.hash("超期"), username, overdue);
-        for (var record : List.of(first, first, repeat, changed, expired)) {
-            producer.publish(record).get(5, TimeUnit.SECONDS);
+        String path = messagePath(room, "messages");
+
+        // 1. 首条正常发送，202 直接携带 messageId 和 roomSeq=1，等待历史落库。
+        var firstRes = roomResponse(browser.sendPath("POST", path,
+                messageBody(UUID.randomUUID().toString(), "首条"), targetSessionId, true), 202);
+        assertThat(firstRes.get("status").asString()).isEqualTo("accepted");
+        assertThat(firstRes.get("roomSeq").asString()).isEqualTo("1");
+        String firstSubmissionId = firstRes.get("submissionId").asString();
+        awaitJson(browser, targetSessionId, path, value -> "1".equals(value.get("latestStoredSeq").asString()));
+
+        // 2. 模拟 Redis 回执停在 pending，通过 MySQL 唯一索引反查兜底返回 accepted。
+        String receiptKey = MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:message:{" + userId + "}:receipt:"
+                + session + ":" + room + ":" + firstSubmissionId;
+        redis.opsForHash().put(receiptKey, "status", "pending");
+        redis.opsForHash().delete(receiptKey, "roomSeq", "sentAt");
+        var fallback = roomResponse(browser.sendPath("GET", path + "/submissions/" + firstSubmissionId,
+                null, targetSessionId, false), 200);
+        assertThat(fallback.get("status").asString()).isEqualTo("accepted");
+        assertThat(fallback.get("messageId")).isEqualTo(firstRes.get("messageId"));
+        assertThat(fallback.get("roomSeq").asString()).isEqualTo("1");
+
+        // 3. 模拟 Redis 丢失房间序号键，验证从 MySQL 水位 (1) + 1000 = 1001 无锁自愈并分配 1002。
+        redis.delete(messageState.sequenceKey(room));
+        redis.expire(cooldownKey(), Duration.ZERO);
+        var recovered = roomResponse(browser.sendPath("POST", path,
+                messageBody(UUID.randomUUID().toString(), "自愈后"), targetSessionId, true), 202);
+        assertThat(recovered.get("roomSeq").asString()).isEqualTo("1002");
+        awaitJson(browser, targetSessionId, path, value -> "1002".equals(value.get("latestStoredSeq").asString()));
+
+        // 4. 向 accepted 主题注入一条损坏 JSON 毒丸，随后发送新弹幕仍可正常落库不被阻断。
+        String acceptedTopic = MESSAGE_TEST_NAMESPACE + ".liveflow.room-message.accepted.v1";
+        try (var rawProducer = new KafkaProducer<>(kafkaAdmin.getConfigurationProperties(),
+                new StringSerializer(), new StringSerializer())) {
+            rawProducer.send(new ProducerRecord<>(acceptedTopic, room, "{not-valid-json")).get(5, TimeUnit.SECONDS);
         }
+        redis.expire(cooldownKey(), Duration.ZERO);
+        var afterPoison = roomResponse(browser.sendPath("POST", path,
+                messageBody(UUID.randomUUID().toString(), "毒丸之后"), targetSessionId, true), 202);
+        assertThat(afterPoison.get("roomSeq").asString()).isEqualTo("1003");
+        awaitJson(browser, targetSessionId, path, value -> "1003".equals(value.get("latestStoredSeq").asString()));
 
-        String prefix = messages + "/submissions/";
-        var accepted = awaitJson(browser, targetSessionId, prefix + first.submissionId(),
-                value -> value.get("status").asString().equals("accepted"));
-        var replay = awaitJson(browser, targetSessionId, prefix + repeat.submissionId(),
-                value -> value.get("status").asString().equals("accepted"));
-        assertThat(replay.get("messageId")).isEqualTo(accepted.get("messageId"));
-        assertThat(replay.get("roomSeq").asString()).isEqualTo("1");
-        assertThat(replay.get("sentAt")).isEqualTo(accepted.get("sentAt"));
-        var conflict = awaitJson(browser, targetSessionId, prefix + changed.submissionId(),
-                value -> "rejected".equals(value.get("status").asString()));
-        assertThat(conflict.get("code").asString()).isEqualTo("MESSAGE_ID_CONFLICT");
-        var rejection = awaitJson(browser, targetSessionId, prefix + expired.submissionId(),
-                value -> "rejected".equals(value.get("status").asString()));
-        assertThat(rejection.get("code").asString()).isEqualTo("MESSAGE_SUBMISSION_EXPIRED");
-
-        var latest = awaitJson(browser, targetSessionId, messages, value -> value.get("latestStoredSeq").asString().equals("1"));
-        assertThat(latest.get("items").size()).isOne();
-        assertThat(latest.get("items").get(0).get("senderName").asString()).isEqualTo(username);
-
-        String receiptKey = MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:message:{" + userId + "}:receipt:" + session + ":" + room + ":"
-                + first.submissionId();
-        redis.delete(receiptKey);
-        redis.delete(MESSAGE_TEST_NAMESPACE + ":liveflow:rooms:message:receipt-projection:" + MESSAGE_TEST_NAMESPACE);
-        maintenance.restoreReceipts();
-        assertThat(awaitJson(browser, targetSessionId, prefix + first.submissionId(),
-                value -> value.get("status").asString().equals("accepted"))).isEqualTo(accepted);
-        assertThat(redis.getExpire(receiptKey)).isBetween(1740L, 1800L);
-
-        String wrongRoom = messagePath(UUID.randomUUID().toString(), "messages/submissions/" + first.submissionId());
+        // 5. 跨房间/跨会话查询回执仍返回 unconfirmed。
+        String wrongRoom = messagePath(UUID.randomUUID().toString(), "messages/submissions/" + firstSubmissionId);
         assertThat(roomResponse(browser.sendPath("GET", wrongRoom, null, targetSessionId, false), 200)
                 .get("status").asString()).isEqualTo("unconfirmed");
         var newBrowser = new Browser();
         String replacement = sessionId(newBrowser.login());
-        assertThat(roomResponse(newBrowser.sendPath("GET", prefix + first.submissionId(), null, replacement, false), 200)
-                .get("status").asString()).isEqualTo("unconfirmed");
+        assertThat(roomResponse(newBrowser.sendPath("GET", path + "/submissions/" + firstSubmissionId,
+                null, replacement, false), 200).get("status").asString()).isEqualTo("unconfirmed");
     }
 
     @Test

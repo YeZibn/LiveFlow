@@ -4,24 +4,22 @@ import com.liveflow.core.room.message.RoomHistoryProtection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
-/** MySQL 持久阻断由接任方读取，独立于实例快照和消费者生命周期。 */
+/** MySQL 持久阻断由接任方读取，保留用于极端位点越界处置。 */
 @Repository
 class RoomProcessingBlocks implements RoomHistoryProtection {
     private final JdbcTemplate jdbc;
     private final RoomMessageTopology topology;
-    private final RoomMessageInstance instance;
+    private final String instanceId;
 
-    /** @param jdbc 与历史事务共享的主库访问
-     * @param topology 弹幕主题和消费组命名
-     * @param instance 报告故障的当前实例身份
-     */
-    RoomProcessingBlocks(JdbcTemplate jdbc, RoomMessageTopology topology, RoomMessageInstance instance) {
+    RoomProcessingBlocks(JdbcTemplate jdbc, RoomMessageTopology topology,
+            @Value("${liveflow.instance-id:local}") String instanceId) {
         this.jdbc = jdbc;
         this.topology = topology;
-        this.instance = instance;
+        this.instanceId = instanceId;
     }
 
     /** @param group 职责组
@@ -39,7 +37,7 @@ class RoomProcessingBlocks implements RoomHistoryProtection {
                 VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3)) AS incoming
                 ON DUPLICATE KEY UPDATE reason=incoming.reason, observed_offset=incoming.observed_offset,
                     reported_by=incoming.reported_by, updated_at=incoming.updated_at, revision=room_message_processing_blocks.revision+1
-                """, group, topic, partition, roomId, reason, offset, instance.id());
+                """, group, topic, partition, roomId, reason, offset, instanceId);
     }
 
     /** @param group 职责组
@@ -73,7 +71,7 @@ class RoomProcessingBlocks implements RoomHistoryProtection {
             }
             Set<String> affected = new HashSet<>();
             for (String room : roomIds) {
-                if (blocked.contains(room) || blockedPartitions.contains(RoomMessageTopology.partition(room))) {
+                if (blocked.contains(room) || blockedPartitions.contains(topology.partition(room))) {
                     affected.add(room);
                 }
             }

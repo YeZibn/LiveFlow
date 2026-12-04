@@ -23,7 +23,12 @@ export interface SubmissionReceiptReference {
   receiptExpiresAt: string
 }
 
-export interface QueuedSubmission extends SubmissionReceiptReference { status: 'queued' }
+export interface QueuedSubmission extends SubmissionReceiptReference {
+  status: 'accepted'
+  messageId: string
+  roomSeq: string
+  sentAt: string
+}
 
 export type MessageReceipt =
   | { submissionId: string; status: 'unconfirmed' }
@@ -74,7 +79,9 @@ export async function requestRoomTicket(sessionId: string, roomId: string): Prom
  */
 export async function sendRoomMessage(sessionId: string, roomId: string, body: MessageSubmission): Promise<QueuedSubmission> {
   const result = await requestJson<QueuedSubmission>(`${roomUrl(roomId)}/messages`, { method: 'POST', sessionId, body })
-  if (result.status !== 'queued' || !isUuid(result.submissionId) || !isTimestamp(result.receiptExpiresAt)) {
+  if (result.status !== 'accepted' || !isUuid(result.submissionId) || !isUuid(result.messageId)
+    || !isSequence(result.roomSeq) || result.roomSeq === '0' || !isTimestamp(result.sentAt)
+    || !isTimestamp(result.receiptExpiresAt)) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '发送结果无法确认。')
   }
   return result

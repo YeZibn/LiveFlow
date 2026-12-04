@@ -5,7 +5,6 @@ import com.liveflow.core.room.message.RoomEvents.Queued;
 import com.liveflow.core.room.message.RoomEvents.Scope;
 import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomMessageFailure;
-import com.liveflow.core.room.message.RoomMessagePorts.Receipts;
 import com.liveflow.core.room.message.RoomMessageService;
 import com.liveflow.core.room.message.RoomMessageService.SendAttempt;
 import com.liveflow.core.room.message.RoomTicketService;
@@ -31,12 +30,13 @@ class RoomMessageControllerTest {
     void responseTimeoutCarriesReceiptWithoutCompletingTheBrokerFuture() {
         var messages = mock(RoomMessageService.class);
         var controller = new RoomMessageController(mock(RoomTicketService.class), messages, mock(RoomHistoryService.class),
-                mock(Receipts.class), new SimpleMeterRegistry(), JsonMapper.builder().build());
+                new SimpleMeterRegistry(), JsonMapper.builder().build());
         UUID session = UUID.randomUUID();
         String room = UUID.randomUUID().toString();
         String clientId = UUID.randomUUID().toString();
         var identity = new Session(42, session, Instant.now().plusSeconds(600), "test-csrf");
-        var reservation = new Queued(UUID.randomUUID(), Instant.parse("2026-11-24T00:00:00.123Z"));
+        var reservation = new Queued(UUID.randomUUID(), Instant.parse("2026-11-24T00:00:00.123Z"), UUID.randomUUID())
+                .withAccepted("41", "2026-11-24T00:00:00.123Z");
         var broker = new CompletableFuture<Queued>();
         when(messages.send(new Scope(42, session, room), clientId, "测试弹幕"))
                 .thenReturn(new SendAttempt(reservation, broker));
@@ -52,8 +52,31 @@ class RoomMessageControllerTest {
         assertThat(error.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNull();
         assertThat(error.getBody()).containsEntry("submissionId", reservation.submissionId())
                 .containsEntry("receiptExpiresAt", "2026-11-24T00:30:00.123Z");
-        // 后续确认可以继续写回原预约，而当前 HTTP 响应已经结束。
         assertThat(broker).isNotDone();
         assertThat(broker.complete(reservation)).isTrue();
+    }
+
+    @Test
+    void confirmedSendReturnsAcceptedWithMessageIdAndRoomSeq() throws Exception {
+        var messages = mock(RoomMessageService.class);
+        var controller = new RoomMessageController(mock(RoomTicketService.class), messages, mock(RoomHistoryService.class),
+                new SimpleMeterRegistry(), JsonMapper.builder().build());
+        UUID session = UUID.randomUUID();
+        String room = UUID.randomUUID().toString();
+        String clientId = UUID.randomUUID().toString();
+        var identity = new Session(42, session, Instant.now().plusSeconds(600), "test-csrf");
+        var accepted = new Queued(UUID.randomUUID(), Instant.parse("2026-11-24T00:00:00.123Z"), UUID.randomUUID())
+                .withAccepted("41", "2026-11-24T00:00:00.123Z");
+        when(messages.send(new Scope(42, session, room), clientId, "测试弹幕"))
+                .thenReturn(new SendAttempt(accepted, CompletableFuture.completedFuture(accepted)));
+        var body = ("{\"clientMessageId\":\"" + clientId + "\",\"content\":\"测试弹幕\"}")
+                .getBytes(StandardCharsets.UTF_8);
+
+        var entity = controller.send(identity, room, body).get(2, TimeUnit.SECONDS);
+        assertThat(entity.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(entity.getBody().status()).isEqualTo("accepted");
+        assertThat(entity.getBody().messageId()).isEqualTo(accepted.messageId());
+        assertThat(entity.getBody().roomSeq()).isEqualTo("41");
+        assertThat(entity.getBody().sentAt()).isEqualTo("2026-11-24T00:00:00.123Z");
     }
 }

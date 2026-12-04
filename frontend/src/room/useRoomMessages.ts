@@ -166,9 +166,11 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
         } else if (state.value === 'ready') {
           if (frame.type === 'message') {
             receiveMessages([frame], false)
-          } else if (frame.type === 'resync_required'
-            || (frame.type === 'history_progress' && BigInt(frame.latestStoredSeq) > latestSeen)) {
-            refreshHistory()
+          } else if (frame.type === 'resync_required') {
+            refreshHistory(0)
+          } else if (frame.type === 'history_progress' && BigInt(frame.latestStoredSeq) > latestSeen) {
+            // 为全房间同步收到的进度通知叠加 0-1500ms 随机抖动，消除 DB 惊群。
+            refreshHistory(Math.floor(Math.random() * 1500))
           }
         }
       }
@@ -312,12 +314,12 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   }
 
   /** 将多次同步提示合并成一个请求，已在途时最多保留一次后续刷新。 */
-  function refreshHistory() {
+  function refreshHistory(initialDelay = 0) {
     const refresh = historyRefresh
     if (!refresh) return
     if (!refresh.inFlight && refresh.timer === undefined) refresh.failures = 0
     refresh.queued = true
-    scheduleHistory(refresh, 0)
+    scheduleHistory(refresh, initialDelay)
   }
 
   /**
@@ -332,16 +334,48 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     }, delay)
   }
 
-  /** @param refresh 发起本轮查询的连接状态，用对象身份隔离迟到响应 */
+  /**
+   * 同步房间历史：
+   * - 首次进房（latestSeen === 0n）：无游标读取最近 100 条建立初始窗口。
+   * - 后续重连 / resync_required / history_progress：使用 afterSeq 增量范围分页补拉。
+   *   将下界回退 20 条（max(0, latestSeen - 20)），用于捞回 Redis 并发定序下毫秒级乱序迟到的弹幕；
+   *   最多连续补拉 5 页（约 500 条），若仍有未读页（超长断线）则直接回退拉取最近 100 条重置窗口。
+   * @param refresh 发起本轮查询的连接状态，用对象身份隔离迟到响应
+   */
   async function synchronize(refresh: HistoryRefresh) {
     refresh.queued = false
     refresh.inFlight = true
     syncing.value = true
     let delay = 0
     try {
-      const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId))
-      if (refresh !== historyRefresh) return
-      receiveMessages(page.items, true)
+      if (latestSeen === 0n) {
+        const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId))
+        if (refresh !== historyRefresh) return
+        receiveMessages(page.items, true)
+        if (BigInt(page.latestStoredSeq) > latestSeen) latestSeen = BigInt(page.latestStoredSeq)
+      } else {
+        // 回退 20 条乱序缓冲窗口进行增量补拉，最多连续 5 页，超长断线回退最近 100 条。
+        let afterSeq: string | null = (latestSeen > 20n ? latestSeen - 20n : 0n).toString()
+        let throughSeq: string | undefined
+        let pages = 0
+        while (afterSeq !== null && pages < 5) {
+          const cursor: { afterSeq: string; throughSeq?: string } = throughSeq === undefined
+            ? { afterSeq } : { afterSeq, throughSeq }
+          const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId, cursor))
+          if (refresh !== historyRefresh) return
+          receiveMessages(page.items, true)
+          if (BigInt(page.latestStoredSeq) > latestSeen) latestSeen = BigInt(page.latestStoredSeq)
+          throughSeq = page.throughSeq
+          afterSeq = page.nextAfterSeq
+          pages++
+        }
+        if (afterSeq !== null) {
+          const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId))
+          if (refresh !== historyRefresh) return
+          receiveMessages(page.items, true)
+          if (BigInt(page.latestStoredSeq) > latestSeen) latestSeen = BigInt(page.latestStoredSeq)
+        }
+      }
       refresh.failures = 0
       syncFeedback.value = ''
     } catch (failure) {
@@ -379,12 +413,14 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     const submission = pending.value
     submitting.value = true
     try {
-      const queued = await withSession(sessionId => sendRoomMessage(sessionId, roomId, submission.body))
+      // 后端已在 Broker 确认后直接返回含 messageId 与 roomSeq 的 202 (status=accepted)，
+      // 收到即代表发送成功，无需再开启常规 500ms 回执轮询；实时帧到达时按 messageId/roomSeq 自动去重。
+      await withSession(sessionId => sendRoomMessage(sessionId, roomId, submission.body))
       if (!active || pending.value !== submission) return
-      trackReceipt(submission, queued)
-      feedback.value = '已入队，等待发送确认。'
-      const until = Date.now() + POLL_MILLIS
-      receiptTimer = window.setTimeout(() => void checkReceipt(until, 500), 500)
+      clearSubmittedDraft(submission)
+      failed.value = false
+      feedback.value = '弹幕已发送。'
+      clearPending()
     } catch (cause) {
       if (!active || pending.value !== submission) return
       failed.value = true

@@ -9,7 +9,6 @@ import com.liveflow.core.room.message.RoomEvents.Scope;
 import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomMessageFailure;
 import com.liveflow.core.room.service.RoomExistenceStore;
-import com.liveflow.core.room.message.RoomMessagePorts.Receipts;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
 import com.liveflow.core.room.message.RoomMessageService;
@@ -53,25 +52,22 @@ public class RoomMessageController {
     private final RoomMessageService messages;
     private final ObjectReader reader;
     private final RoomHistoryService history;
-    private final Receipts receipts;
     private final io.micrometer.core.instrument.Counter unconfirmed;
     private final io.micrometer.core.instrument.Counter catchups;
     private final io.micrometer.core.instrument.Counter sendUnknown;
 
     /**
-     * @param tickets 房间票据服务
-     * @param messages 弹幕提交与生产确认服务
-     * @param history 以一致性快照提供历史的服务
-     * @param receipts 当前登录范围内的回执投影
-     * @param metrics 无房间或账号标签的请求指标
-     * @param json 应用 JSON 映射器
+     * @param tickets 房间一次性连接票据服务
+     * @param messages 弹幕发送编排、生产确认及回执兜底查询服务
+     * @param history 以一致性快照提供历史分页的服务
+     * @param metrics 无房间或账号标签的请求观测指标
+     * @param json 应用 JSON 映射器（开启重复键与尾部残留字符严格校验）
      */
     public RoomMessageController(RoomTicketService tickets, RoomMessageService messages, RoomHistoryService history,
-            Receipts receipts, MeterRegistry metrics, JsonMapper json) {
+            MeterRegistry metrics, JsonMapper json) {
         this.tickets = tickets;
         this.messages = messages;
         this.history = history;
-        this.receipts = receipts;
         this.unconfirmed = metrics.counter("liveflow.room.messages.receipt.unconfirmed");
         this.catchups = metrics.counter("liveflow.room.messages.history.catchup");
         this.sendUnknown = metrics.counter("liveflow.room.messages.send.unknown");
@@ -123,8 +119,10 @@ public class RoomMessageController {
                         .withReceipt(attempt.reservation());
             }
             String location = "/api/v1/rooms/" + roomId + "/messages/submissions/" + queued.submissionId();
-            var response = new QueuedResponse(queued.submissionId(), "queued",
-                    RoomEvents.UTC_MILLIS.format(queued.receiptExpiresAt()));
+            // 入口已完成房间定序并获得 Broker 持久化确认，直接以 status=accepted 返回正式字段，
+            // 前端无需再开启常规回执轮询。
+            var response = new QueuedResponse(queued.submissionId(), "accepted", queued.messageId(),
+                    queued.roomSeq(), queued.sentAt(), RoomEvents.UTC_MILLIS.format(queued.receiptExpiresAt()));
             return ResponseEntity.accepted().location(URI.create(location)).cacheControl(CacheControl.noStore()).body(response);
         });
     }
@@ -145,17 +143,15 @@ public class RoomMessageController {
                 || request.getContentLengthLong() > 0 || request.getHeader(HttpHeaders.TRANSFER_ENCODING) != null) {
             throw invalid();
         }
-        var receipt = receipts.find(scope(session, roomId), UUID.fromString(submissionId));
+        var receipt = messages.findReceipt(scope(session, roomId), UUID.fromString(submissionId));
         Map<String, Object> response;
         if (receipt.isEmpty()) {
             unconfirmed.increment();
             response = Map.of("submissionId", submissionId, "status", "unconfirmed");
         } else {
             var value = receipt.get();
-            response = "accepted".equals(value.status())
-                    ? Map.of("submissionId", submissionId, "status", "accepted", "messageId", value.messageId(),
-                            "roomSeq", value.roomSeq(), "sentAt", value.sentAt())
-                    : Map.of("submissionId", submissionId, "status", "rejected", "code", value.code());
+            response = Map.of("submissionId", submissionId, "status", "accepted", "messageId", value.messageId(),
+                    "roomSeq", value.roomSeq(), "sentAt", value.sentAt());
         }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(response);
     }
@@ -249,8 +245,12 @@ public class RoomMessageController {
 
     /**
      * @param submissionId 本次预约的公开回执标识
-     * @param status 固定为 queued
+     * @param status 固定为 accepted
+     * @param messageId 正式弹幕全局唯一 UUID
+     * @param roomSeq 房间内递增序号
+     * @param sentAt 正式受理 UTC 毫秒时间
      * @param receiptExpiresAt 查询截止，UTC 毫秒
      */
-    public record QueuedResponse(UUID submissionId, String status, String receiptExpiresAt) {}
+    public record QueuedResponse(UUID submissionId, String status, UUID messageId, String roomSeq, String sentAt,
+            String receiptExpiresAt) {}
 }

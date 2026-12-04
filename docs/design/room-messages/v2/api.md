@@ -37,42 +37,45 @@ Ticket 签发、WebSocket 兑票、新弹幕发送和历史查询，通过鉴权
 }
 ```
 
-`202 Accepted` 带 `Location` 响应头，指向 `/api/v1/rooms/{roomId}/messages/submissions/{submissionId}`。响应使用下表字段。新版 Vue 和 API 同步切换，旧 `retryUntil` 字段随发送重试协议移除。通过发送熔断检查后，同一标识和正文的已入队预约可以读回原 `202`。 [Kafka 写入确认](event-contract.md#生产和确认) · [HTTP 202 语义](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3) · [发布与回退](../../resilience/deployment-and-operations.md#发布与回退)
+`202 Accepted` 带 `Location` 响应头，指向 `/api/v1/rooms/{roomId}/messages/submissions/{submissionId}`。响应使用下表字段。入口在 Broker 确认写入 `accepted` 主题后即锁定正式消息 ID 与房间序号，同标识同正文的重复请求直接幂等读回原 `202`。 [Kafka 写入确认](event-contract.md#生产和确认) · [HTTP 202 语义](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.3)
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `submissionId` | string | 预约公开 UUID，也是回执查询标识。 |
-| `status` | string | 固定为 `queued`，表示 Kafka 已确认入队。正式接收由回执确认。 |
+| `submissionId` | string | 预约公开 UUID，也是不确定态回执查询标识。 |
+| `status` | string | 固定为 `accepted`，表示已完成定序并获得 Kafka Broker 写入确认。 |
+| `messageId` | string | 正式弹幕的全局唯一 UUID v4。 |
+| `roomSeq` | string | 房间内递增的正整数序号（规范十进制字符串）。 |
+| `sentAt` | string | 正式受理的 UTC 时间（三位小数秒 ISO 8601）。 |
 | `receiptExpiresAt` | string | UTC 时间，首次 Redis 许可后 30 分钟。 |
 
 ```json
 {
   "submissionId": "4154ce3d-d846-4bd5-8fa9-a79b156a11ed",
-  "status": "queued",
+  "status": "accepted",
+  "messageId": "967b8ca4-0d7d-4656-b0aa-3dfaec51589e",
+  "roomSeq": "41",
+  "sentAt": "2026-11-24T08:30:00.123Z",
   "receiptExpiresAt": "2026-11-24T09:00:00.000Z"
 }
 ```
 
-鉴权和输入通过后，先检查发送熔断许可，再访问发送专用 Redis 及 MySQL。暂停或半开名额已用尽时返回 `503 ROOM_MESSAGES_UNAVAILABLE`，请求在房间存在性检查和建立预约前结束。 [发送熔断](../../resilience/design.md#发送熔断) · [账号冷却](../../resilience/api.md)
-
-三实例使用同一发送接口。读取已有提交绑定后，创建新预约前按 `roomId` 检查目标提交分区的接入状态。目标分区长期不可处理或已阻断时，返回 `503 ROOM_MESSAGES_UNAVAILABLE`，本次未创建预约，也未占用账号冷却。通过检查后仍以 Broker 确认为 `202` 的依据。 [三实例分区交接](event-contract.md#三实例分区交接与接入判断)
+鉴权和输入通过后，依次检查发送熔断许可、既有预约、房间存在性与发送者显示名，并在进入 Redis 预约前预占本机 Producer 并发名额。若在消息未进入 Kafka 前（如定序失败、名额已满或本机停写）失败，服务端回滚本次预约与冷却并返回 `503 ROOM_MESSAGES_UNAVAILABLE`。 [发送熔断](../../resilience/design.md#发送熔断) · [账号冷却](../../resilience/api.md)
 
 ### 发送交互
 
-- 用户点击发送后冻结本次正文和客户端标识。一轮操作最多发出一次 POST，提交期间禁用重复点击。会话失效或切换时结束本次操作，页面不会自动重发该 POST。移除「重试原弹幕」操作。
-- 收到 `429` 时保留输入，按 `Retry-After` 显示账号冷却。已知当前提交未发往 Kafka 时提示「弹幕暂未发送」并保留草稿。用户主动发起新的提交时生成新的客户端标识。
-- 已入队时显示「已入队，等待发送确认」。结果未知时显示「发送结果未确认，消息可能已送达」，保留独立的正文快照。服务端提供 `submissionId` 时可用 GET 查询；网络中断且未取得查询标识时，可通过实时列表或历史观察结果。
+- 用户点击发送后冻结本次正文和客户端标识。一轮操作最多发出一次 POST，提交期间禁用重复点击。会话失效或切换时结束本次操作，页面不会自动重发该 POST。
+- 收到 `429` 时保留输入，按 `Retry-After` 显示账号冷却。已知当前提交未发往 Kafka（`503 ROOM_MESSAGES_UNAVAILABLE`）时提示「弹幕暂未发送」并保留草稿。用户主动发起新的提交时生成新的客户端标识。
+- 收到 `202 Accepted`（`status: "accepted"`）即直接确认发送成功，**不再常规轮询回执接口**。结果未知（`503 MESSAGE_SUBMISSION_UNKNOWN`）时显示「发送结果未确认，消息可能已送达」，保留独立正文快照并在服务端返回 `submissionId` 时提供 GET 回执查询。
 
 ## 查询提交回执
 
-`submissionId` 为标准小写 UUID v4。接口只查询当前认证账号、会话和房间的回执，无请求体或查询参数。回执由 Kafka 已提交的终态投影。读到 `accepted` 时可确认发送完成；`rejected` 给出业务错误码；`unconfirmed` 表示当前查不到终态。该结果也适用于无权查看的标识，避免透露其他会话的提交。 [Redis 回执投影](storage.md#回执投影)
+`submissionId` 为标准小写 UUID v4。接口只查询当前认证账号、会话和房间的提交结果，主要用于 `MESSAGE_SUBMISSION_UNKNOWN` 等不确定态兜底。
 
-请求可落到任意实例。Redis 可读时返回当前可见终态或 `unconfirmed`，消费者交接期间也可查询已投影的回执。Redis 查询失败时返回 `503 ROOM_MESSAGES_UNAVAILABLE`。当前会话确认失败时沿用认证错误。
+请求可落到任意实例。服务端先读取 Redis 中该作用域的回执记录：命中 `accepted` 直接返回；若状态仍为 `pending`（例如 Broker 确认后 Redis 写回失败或进程崩溃），则使用记录中的 `messageId` 反查 MySQL `room_messages` 唯一索引，若已落库则返回 `accepted` 并尽力回写 Redis；查无记录或尚未落库时返回 `unconfirmed`（同时避免透露其他会话的提交）。Redis 或兜底查询依赖不可用时返回 `503 ROOM_MESSAGES_UNAVAILABLE`。 [回执索引与兜底](storage.md#回执索引与兜底)
 
 | `status` | 字段 |
 | --- | --- |
 | `accepted` | `submissionId`、`status`、`messageId`、`roomSeq`、`sentAt` |
-| `rejected` | `submissionId`、`status`、`code`，取值为 `MESSAGE_ID_CONFLICT` 或 `MESSAGE_SUBMISSION_EXPIRED` |
 | `unconfirmed` | `submissionId`、`status` |
 
 ```json
@@ -85,7 +88,7 @@ Ticket 签发、WebSocket 兑票、新弹幕发送和历史查询，通过鉴权
 }
 ```
 
-前端获得 `202` 后可轮询回执，初始间隔为 500 毫秒，未确认时退避并限制同一提交只保留一个查询。连续查询 10 秒仍未确认时，显示「待确认」并提供手动查询。`MESSAGE_SUBMISSION_UNKNOWN` 带有回执标识时提供手动查询。到达回执截止、离开房间或会话切换时停止追踪。回执查询使用 GET。
+仅在 `MESSAGE_SUBMISSION_UNKNOWN` 且附带 `submissionId` 时，前端提供回执查询（支持退避轮询与手动查询），到达回执截止、离开房间或会话切换时停止追踪。
 
 ## 查询历史
 
@@ -181,8 +184,8 @@ Ticket 签发、WebSocket 兑票、新弹幕发送和历史查询，通过鉴权
 
 | 字段 | 约定 |
 | --- | --- |
-| `roomSeq` | 房间内独立的正整数序号，供实时和历史合并 |
-| `messageId` | Kafka 正式接收时生成的标准小写 UUID v4 |
+| `roomSeq` | 房间内独立的正整数序号（Redis 入口定序），供实时和历史合并 |
+| `messageId` | 发送入口首次预约时生成的标准小写 UUID v4 |
 | `senderName` | 消息中的显示名快照，有昵称时用昵称，缺省时保留原账号拼写 |
 | `content` | 服务端规范化的纯文本 |
 | `sentAt` | 受理时间，页面用本地时区格式化为 `HH:mm:ss` |
@@ -199,7 +202,7 @@ Ticket 签发、WebSocket 兑票、新弹幕发送和历史查询，通过鉴权
 | `409` | `MESSAGE_ID_CONFLICT` | 相同提交标识已绑定不同正文 |
 | `429` | `MESSAGE_RATE_LIMITED` | 额度用尽，返回整数秒 `Retry-After` |
 | `503` | `AUTH_SERVICE_UNAVAILABLE` | 当前会话无法确认 |
-| `503` | `ROOM_MESSAGES_UNAVAILABLE` | 发送因熔断、依赖故障或本机容量拒绝在生产前停止。若 Redis 预约已登记，冷却按原截止到期。回执和历史读取各自不可用时也使用此码 |
+| `503` | `ROOM_MESSAGES_UNAVAILABLE` | 发送因熔断、依赖故障、本机停写或并发名额拒绝在进入 Kafka 前停止（定序或同步发送失败时已回滚预约与冷却）。回执和历史读取各自不可用时也使用此码 |
 | `503` | `MESSAGE_SUBMISSION_UNKNOWN` | Kafka 提交结果未知，或同一绑定仍待确认。当前会话的预约已知时，响应体同时附 `submissionId` 与 `receiptExpiresAt` |
 
 发送 `503` 不附 `Retry-After`。HTTP 超时、连接中断或来源不明确的网关响应按结果未知处理。收到 `202` 后，正式流程发现冲突或过期时通过终态回执报告。 [提交绑定](storage.md#账号额度和提交绑定)
@@ -219,7 +222,7 @@ Ticket 签发、WebSocket 兑票、新弹幕发送和历史查询，通过鉴权
 
 1. 首次 `ready` 后，实时帧立即进入最近窗口，并并行请求最近 100 条历史。合并后按 `roomSeq` 升序保留最新 100 条。用户跟随最新时，列表随新消息滚动到底部。
 2. 最近窗口和回看列表遵循同一去重规则。每个 `messageId` 和 `roomSeq` 最多出现一次。实时记录相互冲突时保留先显示项，遇到已落库的同键记录则以持久记录为准。只合并实际返回的记录。迟到弹幕落在当前展示的序号范围内时允许按序插入。
-3. 重连就绪、收到 `resync_required` 或收到高于浏览器已见最大序号的 `history_progress` 时刷新最近窗口。已见最大序号来自实际收到的记录。最近查询最多一个在途，期间到达的多个提示合并成一次后续刷新。序号缺口本身不会触发请求。历史查询失败时保留内容，最近查询沿用有上限的退避策略。连接异常时按带抖动的退避策略重连，每次重新申请 Ticket。 [历史写入](database.md#历史写入和水位)
+3. 首次 `ready` 读取最近 100 条历史；之后的重连就绪、收到 `resync_required` 或收到高于浏览器已见最大序号的 `history_progress` 时，改用 `afterSeq` / `throughSeq` 增量范围接口补拉，起点回退 20 条（`afterSeq = max(0, latestSeen - 20)`）以覆盖毫秒级乱序到达的迟到弹幕，连续最多翻页 5 页（超过则直接拉取最近 100 条重置窗口）。收到 `history_progress` 时增加 `0–1500ms` 随机抖动延迟再发请求，消除大房间周期性 DB 惊群。已见最大序号来自实际收到的记录。最近查询最多一个在途，期间到达的多个提示合并成一次后续刷新。历史查询失败时保留内容，沿用有上限的退避策略。连接异常时按带抖动的退避策略重连，每次重新申请 Ticket。 [历史写入](database.md#历史写入和水位)
 4. 最近查询响应需匹配当前房间、会话和连接代次。向上查询响应需匹配当前房间、会话和本次回看，WebSocket 重连期间可继续完成。换房、切换账号或会话、页面卸载时清理所有显示状态及请求，忽略迟到响应。
 
 ### 向上加载更早的弹幕

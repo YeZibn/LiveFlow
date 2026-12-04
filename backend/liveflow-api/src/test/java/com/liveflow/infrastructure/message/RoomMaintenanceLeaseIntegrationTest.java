@@ -24,7 +24,7 @@ class RoomMaintenanceLeaseIntegrationTest {
         try {
             var redis = new StringRedisTemplate(factory);
             String scope = "lease-it-" + UUID.randomUUID();
-            var topology = new RoomMessageTopology("verify");
+            var topology = new RoomMessageTopology("verify", 6);
             var first = new RoomMaintenanceLease(redis, topology, scope);
             var second = new RoomMaintenanceLease(redis, topology, scope);
             String leaseKey = scope + ":liveflow:rooms:message:maintenance:verify:receipt-rebuild";
