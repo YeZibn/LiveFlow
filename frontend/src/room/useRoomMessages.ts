@@ -7,7 +7,6 @@ import { decodeRoomFrame, openRoomSocket, requestMessageReceipt, requestRoomHist
 const RECONNECT_DELAYS = [500, 1200, 3000]
 const HISTORY_LIMIT = 100
 const HISTORY_RETRY_DELAYS = [250, 500, 1000, 2000]
-const POLL_MILLIS = 10_000
 
 interface HistoryRefresh {
   inFlight: boolean
@@ -64,7 +63,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   const checkingReceipt = ref(false)
   let latestSeen = 0n
   let historyRefresh: HistoryRefresh | undefined
-  let receiptTimer: number | undefined
   let receiptExpiry: number | undefined
   let cooldownTimer: number | undefined
   let socket: WebSocket | undefined
@@ -460,12 +458,8 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
       Math.max(0, Date.parse(receipt.receiptExpiresAt) - Date.now()))
   }
 
-  /**
-   * @param until 自动查询截止时间，手动查询时省略
-   * @param delay 本轮查询退避的毫秒数
-   * @returns 更新终态、等待反馈或安排下一轮查询
-   */
-  async function checkReceipt(until?: number, delay = 500) {
+  /** 手动查询发送结果未知时的服务端回执，更新终态或保持可继续查询。 */
+  async function checkReceipt() {
     const submission = pending.value
     if (!submission?.receipt || checkingReceipt.value || !active) return
     const { submissionId, receiptExpiresAt } = submission.receipt
@@ -501,13 +495,8 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     } finally {
       if (active && pending.value === submission) checkingReceipt.value = false
     }
-    const next = Math.min(2 * delay, 2500)
-    if (until !== undefined && Date.now() + next < until) {
-      receiptTimer = window.setTimeout(() => void checkReceipt(until, next), next)
-    } else {
-      feedback.value = submission.unknown ? '发送结果未确认，消息可能已送达。' : '弹幕待确认，可手动查询。'
-      showSubmissionActions.value = true
-    }
+    feedback.value = '发送结果未确认，消息可能已送达。'
+    showSubmissionActions.value = true
   }
 
   /**
@@ -542,7 +531,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     pending.value = undefined
     showSubmissionActions.value = false
     checkingReceipt.value = false
-    window.clearTimeout(receiptTimer)
     window.clearTimeout(receiptExpiry)
   }
 

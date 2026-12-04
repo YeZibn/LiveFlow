@@ -22,6 +22,8 @@ spring:
     hikari:
       # 从连接池获取数据库连接最多等待 3 秒，单位为毫秒。
       connection-timeout: 3000
+      maximum-pool-size: ${LIVEFLOW_MYSQL_POOL_MAX_SIZE:25}
+      minimum-idle: ${LIVEFLOW_MYSQL_POOL_MIN_IDLE:5}
   data:
     redis:
       host: ${LIVEFLOW_REDIS_HOST:127.0.0.1}
@@ -31,8 +33,8 @@ spring:
   task:
     scheduling:
       pool:
-        # 水位、心跳、清理和回执重放各自推进。
-        size: 5
+        # 用于过期历史清理及轻量后台调度任务。
+        size: 2
   kafka:
     # 可覆盖完整的 broker 地址列表，本地默认连接 Kafka 的 EXTERNAL 监听器。
     bootstrap-servers: ${LIVEFLOW_KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:${LIVEFLOW_KAFKA_PORT:19092}}
@@ -79,10 +81,13 @@ liveflow:
       accepting: ${LIVEFLOW_ROOM_MESSAGES_ACCEPTING:true}
       partitions: ${LIVEFLOW_ROOM_MESSAGES_PARTITIONS:6}
       sequence-recovery-gap: ${LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP:1000}
+      block-cache-millis: ${LIVEFLOW_ROOM_MESSAGES_BLOCK_CACHE_MILLIS:1500}
       group-session-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS:10000}
       group-heartbeat-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_HEARTBEAT_MILLIS:2000}
       replication-factor: ${LIVEFLOW_ROOM_MESSAGES_KAFKA_REPLICAS:1}
       min-insync-replicas: ${LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR:1}
+  profile:
+    display-name-cache-ttl-seconds: ${LIVEFLOW_PROFILE_DISPLAY_NAME_CACHE_TTL_SECONDS:600}
   auth:
     secure-cookie: true
     captcha:

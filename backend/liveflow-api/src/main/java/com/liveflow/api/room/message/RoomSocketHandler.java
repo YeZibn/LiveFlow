@@ -341,15 +341,22 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         disconnect(socket, status);
     }
 
-    /** 驱动首帧期限、心跳、会话复查及空房间退订。 */
+    private static final int RECHECK_BATCH_SIZE = 100;
+
+    /** 驱动首帧期限、心跳、批量会话复查及空房间退订。 */
     @Scheduled(fixedDelay = 250)
     public void maintain() {
         long now = System.nanoTime();
+        List<Connection> dueRechecks = new ArrayList<>();
         for (var connection : connections.values()) {
             synchronized (connection) {
-                if (connection.state == State.READY) maintainReady(connection, now);
+                if (connection.state == State.READY) maintainReady(connection, now, dueRechecks);
                 else if (timedOut(connection)) close(connection, CloseStatus.POLICY_VIOLATION, null);
             }
+        }
+        for (int start = 0; start < dueRechecks.size(); start += RECHECK_BATCH_SIZE) {
+            var batch = List.copyOf(dueRechecks.subList(start, Math.min(start + RECHECK_BATCH_SIZE, dueRechecks.size())));
+            Thread.startVirtualThread(() -> recheckBatch(batch));
         }
         for (Room room : rooms.values()) {
             Runnable cancel;
@@ -434,7 +441,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         }
     }
 
-    private void maintainReady(Connection connection, long now) {
+    private void maintainReady(Connection connection, long now, List<Connection> dueRechecks) {
         if (connection.awaitingPong && now - connection.lastPing >= HEARTBEAT_TIMEOUT) {
             close(connection, CloseStatus.SESSION_NOT_RELIABLE, null);
         } else if (!connection.awaitingPong && now - connection.lastPing >= HEARTBEAT_INTERVAL) {
@@ -444,22 +451,38 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         }
         if (connection.state == State.READY && !connection.checking && now - connection.lastCheck >= recheckInterval) {
             connection.checking = true;
-            Thread.startVirtualThread(() -> recheck(connection));
+            dueRechecks.add(connection);
         }
     }
 
-    private void recheck(Connection connection) {
-        Binding binding = connection.binding;
+    private void recheckBatch(List<Connection> batch) {
+        var targets = batch.stream()
+                .map(c -> new AuthSessionStore.SessionTarget(c.binding.userId(), c.binding.sessionId()))
+                .toList();
         try {
-            sessions.requireCurrent(binding.userId(), binding.sessionId());
+            var states = sessions.checkCurrentBatch(targets);
+            for (int i = 0; i < batch.size(); i++) {
+                var connection = batch.get(i);
+                var state = states.get(i);
+                if (state == AuthSessionStore.SessionState.INACTIVE) {
+                    failAuth(connection, new AuthFailure(AuthFailure.Code.AUTH_SESSION_INACTIVE));
+                } else if (state == AuthSessionStore.SessionState.REPLACED) {
+                    failAuth(connection, new AuthFailure(AuthFailure.Code.AUTH_SESSION_REPLACED));
+                }
+            }
         } catch (AuthFailure failure) {
-            failAuth(connection, failure);
+            for (var connection : batch) failAuth(connection, failure);
         } catch (RuntimeException failure) {
-            fail(connection, "AUTH_SERVICE_UNAVAILABLE", "认证服务暂不可用", CloseStatus.SERVER_ERROR);
+            for (var connection : batch) {
+                fail(connection, "AUTH_SERVICE_UNAVAILABLE", "认证服务暂不可用", CloseStatus.SERVER_ERROR);
+            }
         } finally {
-            synchronized (connection) {
-                connection.lastCheck = System.nanoTime();
-                connection.checking = false;
+            long checkedAt = System.nanoTime();
+            for (var connection : batch) {
+                synchronized (connection) {
+                    connection.lastCheck = checkedAt;
+                    connection.checking = false;
+                }
             }
         }
     }

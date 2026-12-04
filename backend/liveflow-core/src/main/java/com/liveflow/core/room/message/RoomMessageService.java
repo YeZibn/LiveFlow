@@ -140,16 +140,12 @@ public class RoomMessageService {
      */
     private SendAttempt submit(Scope scope, String clientMessageId, String content, Permit permit) {
         String hash = RoomEvents.hash(content);
-        var original = admission.findQueued(scope, clientMessageId, hash);
-        if (original.isPresent()) {
-            return existing(original.get(), permit);
-        }
         String sender;
         try {
             if (!rooms.exists(scope.roomId())) {
                 throw new RoomMessageFailure(ROOM_NOT_FOUND);
             }
-            sender = profiles.read(scope.userId()).displayName();
+            sender = profiles.readDisplayName(scope.userId());
         } catch (RoomExistenceStore.Unavailable | DataAccessException | TransactionException unavailable) {
             // 查房或资料查询期间，另一个相同请求可能已经取得 Broker 确认，优先读回既有结果。
             var concurrent = admission.findQueued(scope, clientMessageId, hash);

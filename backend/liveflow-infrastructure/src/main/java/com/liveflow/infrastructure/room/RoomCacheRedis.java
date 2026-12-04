@@ -111,6 +111,37 @@ final class RoomCacheRedis implements AutoCloseable {
                         Long.toString(settings.positiveTtl().sampleMillis())));
     }
 
+    /**
+     * 读取缓存的房间详情原始值。
+     * @param roomId 标准小写房间 UUID
+     * @return JSON 字符串、负缓存哨兵或未命中时的 null
+     * @throws Failure 缓存读取失败
+     */
+    String readDetails(String roomId) {
+        return execute(settings.redis().commandTimeout(), commands -> commands.get(detailsKey(roomId)));
+    }
+
+    /**
+     * 写入房间详情正缓存或负缓存。
+     * @param roomId 标准小写房间 UUID
+     * @param payload JSON 正文或负缓存哨兵
+     * @param present true 使用正缓存 TTL，false 使用负缓存 TTL
+     * @throws Failure 缓存写入失败
+     */
+    void writeDetails(String roomId, String payload, boolean present) {
+        long ttlMs = present ? settings.positiveTtl().sampleMillis() : settings.negativeTtl().sampleMillis();
+        execute(settings.redis().commandTimeout(), commands -> commands.psetex(detailsKey(roomId), ttlMs, payload));
+    }
+
+    /**
+     * 删除指定房间的详情缓存。
+     * @param roomId 标准小写房间 UUID
+     * @throws Failure 缓存删除失败
+     */
+    void evictDetails(String roomId) {
+        execute(settings.redis().commandTimeout(), commands -> commands.del(detailsKey(roomId)));
+    }
+
     private boolean settle(String roomId, Fill fill, String mode, long expiration) {
         Long result = execute(settings.redis().commandTimeout(), commands ->
                 commands.eval(finishScript, ScriptOutputType.INTEGER, keys(roomId),
@@ -121,6 +152,10 @@ final class RoomCacheRedis implements AutoCloseable {
     private String[] keys(String roomId) {
         String prefix = settings.environment() + ":liveflow:room:exists:v1:{" + roomId + "}:";
         return new String[]{prefix + "value", prefix + "fill"};
+    }
+
+    private String detailsKey(String roomId) {
+        return settings.environment() + ":liveflow:room:details:v1:{" + roomId + "}";
     }
 
     private static CachedResult value(String content) {

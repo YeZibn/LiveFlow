@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.dao.DuplicateKeyException;
@@ -28,6 +29,7 @@ public class RoomService {
 
     private final RoomMapper rooms;
     private final RoomExistenceStore existence;
+    private final RoomDetailsStore details;
     private final TransactionTemplate transaction;
 
     /**
@@ -36,8 +38,21 @@ public class RoomService {
      * @param transactionManager MySQL 事务管理器
      */
     public RoomService(RoomMapper rooms, RoomExistenceStore existence, PlatformTransactionManager transactionManager) {
+        this(rooms, existence, RoomDetailsStore.direct(rooms), transactionManager);
+    }
+
+    /**
+     * @param rooms 房间数据访问 Mapper
+     * @param existence 房间存在性读取及提交后预热
+     * @param details 房间详情共享缓存存储
+     * @param transactionManager MySQL 事务管理器
+     */
+    @Autowired
+    public RoomService(RoomMapper rooms, RoomExistenceStore existence, RoomDetailsStore details,
+            PlatformTransactionManager transactionManager) {
         this.rooms = rooms;
         this.existence = existence;
+        this.details = details;
         this.transaction = new TransactionTemplate(transactionManager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -68,7 +83,7 @@ public class RoomService {
      * @throws DataAccessException 存储读取失败
      */
     public Optional<RoomMapper.DetailsRow> readDetails(String roomId) {
-        return Optional.ofNullable(rooms.findDetails(roomId));
+        return details.find(roomId);
     }
 
     /**
@@ -140,6 +155,12 @@ public class RoomService {
         }
         // TransactionTemplate 已确认提交，只有最终获胜的 UUID 可以发布正缓存。
         existence.warmCreated(created.roomId());
+        try {
+            RoomMapper.DetailsRow row = rooms.findDetails(created.roomId());
+            if (row != null) details.warm(row);
+        } catch (RuntimeException ignored) {
+            // 详情预热失败不影响已提交的创建结果，后续首次访问将自动回填。
+        }
         return created;
     }
 

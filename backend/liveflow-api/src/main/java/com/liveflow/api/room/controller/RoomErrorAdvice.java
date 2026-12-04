@@ -3,6 +3,7 @@ package com.liveflow.api.room.controller;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.liveflow.api.auth.AuthHttpError;
 import com.liveflow.core.auth.AuthFailure;
+import com.liveflow.core.room.service.RoomExistenceStore;
 import com.liveflow.core.room.service.RoomService.InvalidDirectoryQueryException;
 import com.liveflow.core.room.service.RoomService.InvalidTitleException;
 import com.liveflow.core.room.service.RoomService.RoomAlreadyExistsException;
@@ -49,7 +50,7 @@ class RoomErrorAdvice {
         return ResponseEntity.status(AuthHttpError.status(failure.code())).body(AuthHttpError.from(failure.code()));
     }
 
-    @ExceptionHandler({DataAccessException.class, TransactionException.class})
+    @ExceptionHandler({DataAccessException.class, TransactionException.class, RoomExistenceStore.Unavailable.class})
     ResponseEntity<RoomError> storageUnavailable() {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .body(new RoomError("ROOM_SERVICE_UNAVAILABLE", "直播间服务暂不可用，请稍后再试", Map.of()));

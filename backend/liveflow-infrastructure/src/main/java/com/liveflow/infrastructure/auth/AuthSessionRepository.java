@@ -5,10 +5,15 @@ import com.liveflow.core.auth.session.AuthSessionStore;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Repository;
@@ -48,6 +53,46 @@ public class AuthSessionRepository implements AuthSessionStore {
         if (!sessionId.toString().equals(current)) {
             throw new AuthFailure(AUTH_SESSION_REPLACED);
         }
+    }
+
+    @Override
+    public List<SessionState> checkCurrentBatch(List<SessionTarget> targets) {
+        if (targets.isEmpty()) return List.of();
+        List<Long> uniqueUsers = new ArrayList<>(new LinkedHashSet<>(targets.stream().map(SessionTarget::userId).toList()));
+        byte[] field = "sessionId".getBytes(StandardCharsets.UTF_8);
+        List<Object> raw;
+        try {
+            raw = redis.executePipelined((RedisCallback<Object>) connection -> {
+                for (Long uid : uniqueUsers) {
+                    connection.hashCommands().hGet(key(uid).getBytes(StandardCharsets.UTF_8), field);
+                }
+                return null;
+            });
+        } catch (DataAccessException ex) {
+            throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
+        }
+        if (raw.size() != uniqueUsers.size()) {
+            throw new AuthFailure(AUTH_SERVICE_UNAVAILABLE);
+        }
+        Map<Long, String> currentByUser = new HashMap<>(uniqueUsers.size() * 2);
+        for (int i = 0; i < uniqueUsers.size(); i++) {
+            Object val = raw.get(i);
+            if (val != null) {
+                currentByUser.put(uniqueUsers.get(i), val.toString());
+            }
+        }
+        List<SessionState> states = new ArrayList<>(targets.size());
+        for (var target : targets) {
+            String current = currentByUser.get(target.userId());
+            if (current == null) {
+                states.add(SessionState.INACTIVE);
+            } else if (!target.sessionId().toString().equals(current)) {
+                states.add(SessionState.REPLACED);
+            } else {
+                states.add(SessionState.ACTIVE);
+            }
+        }
+        return states;
     }
 
     @Override

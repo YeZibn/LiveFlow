@@ -4,22 +4,36 @@ import com.liveflow.core.room.message.RoomHistoryProtection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
-/** MySQL 持久阻断由接任方读取，保留用于极端位点越界处置。 */
+/** MySQL 持久阻断由接任方读取，保留用于极端位点越界处置，并提供可配置本地短缓存。 */
 @Repository
 class RoomProcessingBlocks implements RoomHistoryProtection {
     private final JdbcTemplate jdbc;
     private final RoomMessageTopology topology;
     private final String instanceId;
+    private final long cacheTtlNanos;
+    private volatile BlockSnapshot historyBlocks;
 
+    RoomProcessingBlocks(JdbcTemplate jdbc, RoomMessageTopology topology, String instanceId) {
+        this(jdbc, topology, instanceId, 1500L);
+    }
+
+    @Autowired
     RoomProcessingBlocks(JdbcTemplate jdbc, RoomMessageTopology topology,
-            @Value("${liveflow.instance-id:local}") String instanceId) {
+            @Value("${liveflow.instance-id:local}") String instanceId,
+            @Value("${liveflow.room-messages.v2.block-cache-millis:1500}") long cacheTtlMillis) {
+        if (cacheTtlMillis < 0) {
+            throw new IllegalArgumentException("阻断表缓存 TTL 不能为负数");
+        }
         this.jdbc = jdbc;
         this.topology = topology;
         this.instanceId = instanceId;
+        this.cacheTtlNanos = TimeUnit.MILLISECONDS.toNanos(cacheTtlMillis);
     }
 
     /** @param group 职责组
@@ -38,6 +52,8 @@ class RoomProcessingBlocks implements RoomHistoryProtection {
                 ON DUPLICATE KEY UPDATE reason=incoming.reason, observed_offset=incoming.observed_offset,
                     reported_by=incoming.reported_by, updated_at=incoming.updated_at, revision=room_message_processing_blocks.revision+1
                 """, group, topic, partition, roomId, reason, offset, instanceId);
+        // 本机写入新阻断后立即失效本地快照，避免等待短缓存过期。
+        historyBlocks = null;
     }
 
     /** @param group 职责组
@@ -57,6 +73,42 @@ class RoomProcessingBlocks implements RoomHistoryProtection {
     @Override
     public Set<String> blockedRooms(List<String> roomIds) {
         if (roomIds.isEmpty()) return Set.of();
+        BlockSnapshot snapshot = loadHistoryBlocks();
+        if (snapshot.blockedRooms().isEmpty() && snapshot.blockedPartitions().isEmpty()) {
+            return Set.of();
+        }
+        Set<String> affected = new HashSet<>();
+        for (String room : roomIds) {
+            if (snapshot.blockedRooms().contains(room)
+                    || snapshot.blockedPartitions().contains(topology.partition(room))) {
+                affected.add(room);
+            }
+        }
+        return affected;
+    }
+
+    private BlockSnapshot loadHistoryBlocks() {
+        if (cacheTtlNanos == 0) {
+            return queryHistoryBlocks(0);
+        }
+        long now = System.nanoTime();
+        BlockSnapshot current = historyBlocks;
+        if (current != null && current.expiresAtNanos() > now) {
+            return current;
+        }
+        synchronized (this) {
+            now = System.nanoTime();
+            current = historyBlocks;
+            if (current != null && current.expiresAtNanos() > now) {
+                return current;
+            }
+            BlockSnapshot refreshed = queryHistoryBlocks(now + cacheTtlNanos);
+            historyBlocks = refreshed;
+            return refreshed;
+        }
+    }
+
+    private BlockSnapshot queryHistoryBlocks(long expiresAtNanos) {
         // 当前分区数固定且阻断只记录明确异常，批读后按房间匹配，避免逐连接查库。
         return jdbc.query("""
                 SELECT partition_no, room_id FROM room_message_processing_blocks
@@ -69,14 +121,9 @@ class RoomProcessingBlocks implements RoomHistoryProtection {
                 if (room.isEmpty()) blockedPartitions.add(rows.getInt("partition_no"));
                 else blocked.add(room);
             }
-            Set<String> affected = new HashSet<>();
-            for (String room : roomIds) {
-                if (blocked.contains(room) || blockedPartitions.contains(topology.partition(room))) {
-                    affected.add(room);
-                }
-            }
-            return affected;
+            return new BlockSnapshot(Set.copyOf(blocked), Set.copyOf(blockedPartitions), expiresAtNanos);
         }, topology.group("history"), topology.topic("accepted"));
     }
 
+    private record BlockSnapshot(Set<String> blockedRooms, Set<Integer> blockedPartitions, long expiresAtNanos) {}
 }

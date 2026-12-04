@@ -223,6 +223,14 @@ final class RoomExistenceRepository implements RoomExistenceStore {
         outcomes.get(outcome).increment();
     }
 
+    RoomCacheRedis sharedCache() {
+        return cache;
+    }
+
+    RoomSourceBudget sharedBudget() {
+        return budget;
+    }
+
     @PreDestroy
     void closeCache() {
         if (cache != null) cache.close();

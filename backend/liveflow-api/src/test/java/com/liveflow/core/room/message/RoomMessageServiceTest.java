@@ -79,7 +79,7 @@ class RoomMessageServiceTest {
     @Test
     void brokerAcknowledgementReturnsAssignedSequenceAndRetainsFirstSenderSnapshot() throws Exception {
         when(rooms.exists(scope.roomId())).thenReturn(true);
-        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "新名", "新名", "default", ""));
+        when(profiles.readDisplayName(42)).thenReturn("新名");
         var lease = new Reservation(reserved, UUID.randomUUID(), "首次显示名");
         when(admission.claim(scope, clientId, hash, "新名")).thenReturn(lease);
         var broker = new CompletableFuture<Void>();
@@ -102,19 +102,24 @@ class RoomMessageServiceTest {
     }
 
     @Test
-    void knownBrokerAcknowledgementBypassesDatabaseAndProducer() {
-        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.of(accepted));
+    void knownBrokerAcknowledgementBypassesSequencerAndProducer() {
+        when(rooms.exists(scope.roomId())).thenReturn(true);
+        when(profiles.readDisplayName(42)).thenReturn("显示名");
+        when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(new Reservation(accepted, null, null));
 
         assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(accepted);
+        verify(slot).release();
         verify(permit).release();
-        verifyNoInteractions(rooms, profiles, sequencer, producer);
+        verify(admission, never()).findQueued(any(), any(), any());
+        verifyNoInteractions(sequencer);
+        verify(producer, never()).publish(any(), any());
     }
 
     @Test
     void findsConcurrentAcknowledgementWhenProfileLookupFails() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
-        when(profiles.read(42)).thenThrow(new DataAccessResourceFailureException("test"));
-        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.empty(), Optional.of(accepted));
+        when(profiles.readDisplayName(42)).thenThrow(new DataAccessResourceFailureException("test"));
+        when(admission.findQueued(scope, clientId, hash)).thenReturn(Optional.of(accepted));
 
         assertThat(service.send(scope, clientId, "你好").confirmation().join()).isEqualTo(accepted);
         verify(permit).release();
@@ -124,7 +129,7 @@ class RoomMessageServiceTest {
     @Test
     void brokerConfirmedSubmissionCompletesDespiteRedisWritebackFailure() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
-        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "原名", "原名", "default", ""));
+        when(profiles.readDisplayName(42)).thenReturn("原名");
         var reservation = new Reservation(reserved, UUID.randomUUID(), "原名");
         when(admission.claim(scope, clientId, hash, "原名")).thenReturn(reservation);
         when(producer.publish(any(), eq(slot))).thenReturn(CompletableFuture.completedFuture(null));
@@ -140,7 +145,7 @@ class RoomMessageServiceTest {
     @Test
     void producerSlotRejectionHappensBeforeClaimingCooldown() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
-        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "显示名", "显示名", "default", ""));
+        when(profiles.readDisplayName(42)).thenReturn("显示名");
         when(producer.acquireSlot()).thenThrow(new RoomMessageFailure(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
 
         assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
@@ -155,7 +160,7 @@ class RoomMessageServiceTest {
     @Test
     void sequencerFailureRollsBackClaimAndReleasesSlot() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
-        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "显示名", "显示名", "default", ""));
+        when(profiles.readDisplayName(42)).thenReturn("显示名");
         var reservation = new Reservation(reserved, UUID.randomUUID(), "显示名");
         when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(reservation);
         when(sequencer.nextSequence(eq(scope.roomId()), any(LongSupplier.class)))
@@ -173,7 +178,7 @@ class RoomMessageServiceTest {
     @Test
     void syncPreSendFailureRollsBackClaim() {
         when(rooms.exists(scope.roomId())).thenReturn(true);
-        when(profiles.read(42)).thenReturn(new Profile(42, "Viewer_42", "显示名", "显示名", "default", ""));
+        when(profiles.readDisplayName(42)).thenReturn("显示名");
         var reservation = new Reservation(reserved, UUID.randomUUID(), "显示名");
         when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(reservation);
         when(producer.publish(any(), eq(slot)))
@@ -231,13 +236,16 @@ class RoomMessageServiceTest {
 
     @Test
     void pendingReservationReleasesPermitAndKeepsReadOnlyReceiptMetadata() {
-        when(admission.findQueued(scope, clientId, hash)).thenThrow(
+        when(rooms.exists(scope.roomId())).thenReturn(true);
+        when(profiles.readDisplayName(42)).thenReturn("显示名");
+        when(admission.claim(scope, clientId, hash, "显示名")).thenThrow(
                 new RoomMessageFailure(RoomMessageFailure.Code.MESSAGE_SUBMISSION_UNKNOWN).withReceipt(reserved));
 
         assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
                 .isInstanceOfSatisfying(RoomMessageFailure.class,
                         failure -> assertThat(failure.receipt()).isEqualTo(reserved));
+        verify(slot).release();
         verify(permit).release();
-        verifyNoInteractions(rooms, profiles, producer);
+        verify(producer, never()).publish(any(), any());
     }
 }

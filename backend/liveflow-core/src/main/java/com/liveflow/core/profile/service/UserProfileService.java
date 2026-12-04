@@ -2,10 +2,12 @@ package com.liveflow.core.profile.service;
 
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.profile.mapper.UserProfileMapper;
+import com.liveflow.core.room.service.RoomDetailsStore;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -22,14 +24,45 @@ public class UserProfileService {
 
     private final UserProfileMapper profiles;
     private final TransactionTemplate transaction;
+    private final UserDisplayNameCache displayNameCache;
+    private final RoomDetailsStore roomDetails;
 
     /**
      * @param profiles 按账号读取和写入资料的 Mapper
      * @param transactionManager 资料库事务管理器
      */
     public UserProfileService(UserProfileMapper profiles, PlatformTransactionManager transactionManager) {
+        this(profiles, transactionManager, UserDisplayNameCache.NOOP, null);
+    }
+
+    /**
+     * @param profiles 按账号读取和写入资料的 Mapper
+     * @param transactionManager 资料库事务管理器
+     * @param displayNameCache 显示名共享缓存
+     * @param roomDetails 房间详情缓存（房主改名后尽力失效）
+     */
+    @Autowired
+    public UserProfileService(UserProfileMapper profiles, PlatformTransactionManager transactionManager,
+            UserDisplayNameCache displayNameCache, RoomDetailsStore roomDetails) {
         this.profiles = profiles;
         this.transaction = new TransactionTemplate(transactionManager);
+        this.displayNameCache = displayNameCache;
+        this.roomDetails = roomDetails;
+    }
+
+    /**
+     * 读取账号当前对外显示名：优先命中共享缓存，未命中或异常时回查 MySQL 并尽力回填。
+     * @param userId 已认证的账号 ID
+     * @return 非空显示名（昵称或原拼写登录用户名）
+     */
+    public String readDisplayName(long userId) {
+        var cached = displayNameCache.find(userId);
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        String displayName = read(userId).displayName();
+        displayNameCache.put(userId, displayName);
+        return displayName;
     }
 
     /**
@@ -72,11 +105,16 @@ public class UserProfileService {
         String normalizedBio = EDGE_WHITESPACE.matcher(bio.replace("\r\n", "\n").replace('\r', '\n')).replaceAll("");
         validate(nickname, normalizedName, avatarKey, normalizedBio);
 
-        return transaction.execute(status -> {
+        Profile saved = transaction.execute(status -> {
             // 主键为同账号的更新排序。提交前回读，保证响应使用本次写入的完整资料。
             profiles.upsert(userId, normalizedName, avatarKey, normalizedBio);
             return read(userId);
         });
+        displayNameCache.put(userId, saved.displayName());
+        if (roomDetails != null) {
+            roomDetails.evictByOwner(userId);
+        }
+        return saved;
     }
 
     /**

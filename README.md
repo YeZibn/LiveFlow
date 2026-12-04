@@ -17,7 +17,7 @@ LiveFlow 是基于 Java 的直播弹幕系统。第一阶段用一个 Spring Boo
 
 Spring Boot 3.5 已结束开源支持，项目使用 Spring Boot 4.1 和对应的 MyBatis-Plus Boot 4 starter。 [Spring Boot 3.5 发布说明](https://spring.io/blog/2026/06/25/spring-boot-3-5-16-available-now/) · [MyBatis-Plus 安装说明](https://baomidou.com/en/getting-started/install/)
 
-当前弹幕使用 V2 链路。HTTP 提交在 Kafka 确认入队后返回 202，Kafka Streams 为各房间分配连续序号，Redis Pub/Sub 转发实时弹幕，MySQL 保存历史供浏览器按序补拉。V2 首轮拓扑为单个 LiveFlow 进程。HTTP 认证依赖 MySQL、Redis 和 Flyway。 [弹幕 V2 设计](docs/design/room-messages/v2/design.md)
+当前弹幕使用 V2 链路。HTTP 提交先在 Redis 入口原子定序并校验短期去重，再由幂等 Kafka 生产者直发 `accepted` 主题，Broker 确认后直接返回含正式序号的 202；广播与历史两个独立消费组分别消费 `accepted`，通过 Redis Pub/Sub 转发实时弹幕，写入 MySQL 供浏览器增量补拉与向上翻页。HTTP 认证依赖 MySQL、Redis 和 Flyway。 [弹幕 V2 设计](docs/design/room-messages/v2/design.md)
 
 ## 模块设计
 
@@ -26,7 +26,7 @@ Spring Boot 3.5 已结束开源支持，项目使用 Spring Boot 4.1 和对应�
 | 模块 | 职责 |
 | --- | --- |
 | `liveflow-core` | 业务服务、会话存储接口、MyBatis Mapper、Flyway 迁移脚本 |
-| `liveflow-infrastructure` | Redis 会话和弹幕预约、Kafka Streams 裁决与消费组、Redis 房间订阅，依赖 `core` |
+| `liveflow-infrastructure` | Redis 会话、验证码、弹幕入口定序与房间订阅，Kafka 幂等生产与广播/历史双消费组，依赖 `core` |
 | `liveflow-api` | MVC 控制器、HTTP 安全、WebSocket 接入和应用配置，依赖另外两个模块并打包可执行 JAR |
 
 - [账号注册与登录认证 V1](docs/design/auth/design.md) 涵盖账号注册、密码规则、区分大小写的账号索引、Redis 单会话和凭证校验。
@@ -93,7 +93,7 @@ curl --fail http://127.0.0.1:18080/actuator/health
 
 ## 认证联调
 
-启动前后端后，打开 Vue 登录页，点击「注册」，输入账号和两次一致的密码。注册成功后页面预填账号名，使用刚设置的密码登录。账号严格区分大小写。新密码为 10–25 个可见 ASCII 字符，并同时包含大写字母、小写字母、数字和符号。使用旧测试数据的环境可按重建流程切换。 [注册接口](docs/design/auth/api.md#注册) · [测试数据重建](docs/design/auth/database.md#开发与测试数据重建)
+启动前后端后，打开 Vue 登录页，点击「注册」，输入账号、两次一致的密码和当前算术图形验证码答案。注册成功后页面预填账号名，输入密码和新的算术图形验证码即可登录。账号严格区分大小写。新密码为 10–25 个可见 ASCII 字符，并同时包含大写字母、小写字母、数字和符号。使用旧测试数据的环境可按重建流程切换。 [注册接口](docs/design/auth/api.md#注册) · [测试数据重建](docs/design/auth/database.md#开发与测试数据重建)
 
 同一账号的新登录会替换原会话。可以用两个独立浏览器会话观察替换行为，用同一个浏览器的两个标签页观察会话恢复和退出协调。生产环境使用 HTTPS，并配置 `LIVEFLOW_CSRF_ALLOWED_ORIGINS`。回环 HTTP 覆盖只适用于 `local` profile。 [签发、配置和切换](docs/design/auth/security.md#生产配置与切换)
 
