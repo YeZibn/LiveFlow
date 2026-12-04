@@ -11,6 +11,7 @@ export interface RoomMessage {
 
 type RoomFrame =
   | (RoomMessage & { type: 'message' })
+  | { type: 'messages'; items: RoomMessage[] }
   | { type: 'ready' | 'resync_required'; roomId: string }
   | { type: 'history_progress'; latestStoredSeq: string }
   | { type: 'error'; code: string; message: string }
@@ -199,6 +200,10 @@ export function decodeRoomFrame(data: unknown): RoomFrame | undefined {
     return { type: 'error', code: frame.code, message: frame.message }
   }
   if (frame.type === 'message' && isMessage(frame)) return { ...frame, type: 'message' }
+  if (frame.type === 'messages' && Array.isArray(frame.items) && frame.items.length > 0
+    && frame.items.every(isMessage)) {
+    return { type: 'messages', items: frame.items }
+  }
   return undefined
 }
 

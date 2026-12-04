@@ -71,6 +71,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final long authTimeout;
     private final long recheckInterval;
     private final long writeTimeoutMillis;
+    private final long batchWindowNanos;
+    private final int batchMaxSize;
     private final Semaphore capacity;
     private final Semaphore unauthenticated;
     private final Counter slowConnections;
@@ -95,15 +97,27 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
      */
     public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
             RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
+            int connectionLimit, int pendingLimit, int queueCapacity,
+            long authSeconds, long recheckSeconds, long writeMillis) {
+        this(tickets, sessions, broadcast, history, metrics, json,
+                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis, 0, 20);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
+            RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
             @Value("${liveflow.room-messages.connection-limit:512}") int connectionLimit,
             @Value("${liveflow.room-messages.pending-limit:64}") int pendingLimit,
             @Value("${liveflow.room-messages.queue-capacity:64}") int queueCapacity,
             @Value("${liveflow.room-messages.auth-seconds:5}") long authSeconds,
             @Value("${liveflow.room-messages.recheck-seconds:15}") long recheckSeconds,
-            @Value("${liveflow.room-messages.write-millis:5000}") long writeMillis) {
+            @Value("${liveflow.room-messages.write-millis:5000}") long writeMillis,
+            @Value("${liveflow.room-messages.batch-window-millis:80}") long batchWindowMillis,
+            @Value("${liveflow.room-messages.batch-max-size:20}") int batchMaxSize) {
         if (connectionLimit < 1 || pendingLimit < 1 || queueCapacity < 1
-                || authSeconds < 1 || recheckSeconds < 1 || writeMillis < 1) {
-            throw new IllegalArgumentException("房间连接上限、队列容量和时间参数必须为正数");
+                || authSeconds < 1 || recheckSeconds < 1 || writeMillis < 1
+                || batchWindowMillis < 0 || batchMaxSize < 1) {
+            throw new IllegalArgumentException("房间连接上限、队列容量、微批参数和时间参数无效");
         }
         this.tickets = tickets;
         this.sessions = sessions;
@@ -120,6 +134,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         this.authTimeout = Duration.ofSeconds(authSeconds).toNanos();
         this.recheckInterval = Duration.ofSeconds(recheckSeconds).toNanos();
         this.writeTimeoutMillis = writeMillis;
+        this.batchWindowNanos = Duration.ofMillis(batchWindowMillis).toNanos();
+        this.batchMaxSize = batchMaxSize;
     }
 
     /**
@@ -244,7 +260,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
 
     private void disconnected(Room room) {
         synchronized (room) {
-            if (rooms.get(room.id) == room && !room.retiring) room.ready = false;
+            if (rooms.get(room.id) == room && !room.retiring) {
+                room.ready = false;
+                room.pending.clear();
+                room.batchOpenedAt = 0;
+            }
         }
     }
 
@@ -277,14 +297,62 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     }
 
     private void deliver(Room room, Message message) {
-        var frame = text(new MessageFrame("message", message.roomSeq(), message.messageId(),
-                message.senderName(), message.content(), message.sentAt()));
+        var item = new MessageItem(message.roomSeq(), message.messageId(),
+                message.senderName(), message.content(), message.sentAt());
+        long now = System.nanoTime();
         synchronized (room) {
             if (rooms.get(room.id) != room || room.retiring || !room.ready || stopped) return;
-            for (var member : room.members) {
-                synchronized (member) {
-                    if (member.state == State.READY) offer(member, frame);
+            if (batchWindowNanos == 0 || (room.pending.isEmpty() && now - room.lastFlushedAt >= batchWindowNanos)) {
+                // 关闭合包或冷房稀疏弹幕：零等待直接以单帧下发。
+                dispatchFrameLocked(room, text(new MessageFrame("message", item.roomSeq(), item.messageId(),
+                        item.senderName(), item.content(), item.sentAt())), now);
+                return;
+            }
+            if (room.pending.isEmpty()) {
+                room.batchOpenedAt = now;
+            }
+            room.pending.add(item);
+            if (room.pending.size() >= batchMaxSize) {
+                flushLocked(room, now);
+            }
+        }
+    }
+
+    /** 定时刷出达到微批窗口时长的房间弹幕缓冲，消除单帧写放大。 */
+    @Scheduled(fixedDelay = 25)
+    public void flushBatches() {
+        if (batchWindowNanos == 0 || stopped) return;
+        long now = System.nanoTime();
+        for (Room room : rooms.values()) {
+            synchronized (room) {
+                if (rooms.get(room.id) != room || room.retiring || !room.ready || room.pending.isEmpty()) continue;
+                if (now - room.batchOpenedAt >= batchWindowNanos) {
+                    flushLocked(room, now);
                 }
+            }
+        }
+    }
+
+    private void flushLocked(Room room, long now) {
+        if (room.pending.isEmpty()) return;
+        TextMessage frame;
+        if (room.pending.size() == 1) {
+            var item = room.pending.getFirst();
+            frame = text(new MessageFrame("message", item.roomSeq(), item.messageId(),
+                    item.senderName(), item.content(), item.sentAt()));
+        } else {
+            frame = text(new BatchMessageFrame("messages", List.copyOf(room.pending)));
+        }
+        room.pending.clear();
+        room.batchOpenedAt = 0;
+        dispatchFrameLocked(room, frame, now);
+    }
+
+    private void dispatchFrameLocked(Room room, TextMessage frame, long now) {
+        room.lastFlushedAt = now;
+        for (var member : room.members) {
+            synchronized (member) {
+                if (member.state == State.READY) offer(member, frame);
             }
         }
     }
@@ -366,6 +434,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
                 if (room.emptySince == 0) room.emptySince = now;
                 if (now - room.emptySince < SUBSCRIPTION_GRACE || room.subscribing && room.cancel == null) continue;
                 room.retiring = true;
+                room.pending.clear();
+                room.batchOpenedAt = 0;
                 cancel = room.cancel;
             }
             if (cancel != null) cancelSubscription(cancel);
@@ -434,6 +504,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             Runnable cancel;
             synchronized (room) {
                 rooms.remove(room.id, room);
+                room.pending.clear();
+                room.batchOpenedAt = 0;
                 room.retired.complete(null);
                 cancel = room.cancel;
             }
@@ -588,11 +660,14 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private static final class Room {
         final String id;
         final Set<Connection> members = new HashSet<>();
+        final List<MessageItem> pending = new ArrayList<>();
         final CompletableFuture<Void> retired = new CompletableFuture<>();
         boolean ready;
         boolean subscribing;
         boolean retiring;
         long emptySince;
+        long batchOpenedAt;
+        long lastFlushedAt;
         Runnable cancel;
 
         Room(String id) { this.id = id; }
@@ -620,7 +695,10 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private record Output(WebSocketMessage<?> frame, CloseStatus closeStatus, long queuedAt, int bytes) {}
     private record RoomFrame(String type, String roomId) {}
     private record HistoryFrame(String type, String latestStoredSeq) {}
+    private record MessageItem(String roomSeq, java.util.UUID messageId, String senderName,
+            String content, String sentAt) {}
     private record MessageFrame(String type, String roomSeq, java.util.UUID messageId, String senderName,
             String content, String sentAt) {}
+    private record BatchMessageFrame(String type, List<MessageItem> items) {}
     private record ErrorFrame(String type, String code, String message) {}
 }

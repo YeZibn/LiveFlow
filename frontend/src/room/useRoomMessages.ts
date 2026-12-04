@@ -164,6 +164,8 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
         } else if (state.value === 'ready') {
           if (frame.type === 'message') {
             receiveMessages([frame], false)
+          } else if (frame.type === 'messages') {
+            receiveMessages(frame.items, false)
           } else if (frame.type === 'resync_required') {
             refreshHistory(0)
           } else if (frame.type === 'history_progress' && BigInt(frame.latestStoredSeq) > latestSeen) {

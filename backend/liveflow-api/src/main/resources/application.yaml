@@ -75,6 +75,8 @@ liveflow:
       source-concurrency: ${LIVEFLOW_ROOM_CACHE_SOURCE_CONCURRENCY:4}
   room-messages:
     connection-limit: ${LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT:512}
+    batch-window-millis: ${LIVEFLOW_ROOM_MESSAGES_BATCH_WINDOW_MILLIS:80}
+    batch-max-size: ${LIVEFLOW_ROOM_MESSAGES_BATCH_MAX_SIZE:20}
     # 服务位于反向代理之后时，可显式配置浏览器地址。留空使用同源校验。
     allowed-origin: ${LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN:}
     v2:
