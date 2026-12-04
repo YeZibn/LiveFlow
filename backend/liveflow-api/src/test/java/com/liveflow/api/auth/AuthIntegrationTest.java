@@ -81,6 +81,7 @@ class AuthIntegrationTest {
 
     private static final String LOGIN_SOURCE = "liveflow:auth:{login}:source:127.0.0.1";
     private static final String ANONYMOUS_SOURCE = "liveflow:auth:csrf-pre:source:127.0.0.1";
+    private static final String CAPTCHA_ISSUE_SOURCE = "liveflow:auth:captcha-issue:source:127.0.0.1";
     private static final String REGISTRATION_SOURCE = "liveflow:auth:registration:source:127.0.0.1";
     private static final String REGISTRATION_PASSWORD = "Abcdefg1!_";
     private static final String PROFILE_PATH = "/api/v1/users/me/profile";
@@ -146,7 +147,7 @@ class AuthIntegrationTest {
         jdbc.update("INSERT INTO users (username, password_hash, created_at, updated_at)"
                 + " VALUES (?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))", username, hash);
         userId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, username);
-        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE, ANONYMOUS_SOURCE));
+        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE, ANONYMOUS_SOURCE, CAPTCHA_ISSUE_SOURCE));
     }
 
     @AfterEach
@@ -162,7 +163,7 @@ class AuthIntegrationTest {
                 jdbc.update("DELETE FROM users WHERE id = ?", id);
             }
         }
-        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE, ANONYMOUS_SOURCE));
+        redis.delete(List.of(REGISTRATION_SOURCE, LOGIN_SOURCE, ANONYMOUS_SOURCE, CAPTCHA_ISSUE_SOURCE));
     }
 
     @Test
@@ -173,14 +174,14 @@ class AuthIntegrationTest {
         String longestPassword = "Aa1!" + "x".repeat(21);
         var upper = new Browser();
         upper.csrf();
-        var first = registered(upper.send("POST", "register", credentials(mixed, REGISTRATION_PASSWORD), null, true));
+        var first = registered(upper.send("POST", "register", registerCredentials(mixed, REGISTRATION_PASSWORD), null, true));
         assertThat(first.get("username").asString()).isEqualTo(mixed);
         String hash = jdbc.queryForObject("SELECT password_hash FROM users WHERE username = ?", String.class, mixed);
         assertThat(hash).startsWith("$argon2id$");
 
         var lowerBrowser = new Browser();
         lowerBrowser.csrf();
-        var second = registered(lowerBrowser.send("POST", "register", credentials(lower, longestPassword), null, true));
+        var second = registered(lowerBrowser.send("POST", "register", registerCredentials(lower, longestPassword), null, true));
         assertThat(second.get("userId")).isNotEqualTo(first.get("userId"));
         failure(upper.send("POST", "login", credentials(lower, REGISTRATION_PASSWORD), null, true),
                 401, "AUTH_INVALID_CREDENTIALS");
@@ -200,12 +201,12 @@ class AuthIntegrationTest {
     void invalidRegistrationAndMissingCsrfCannotCreateAccount() throws Exception {
         var browser = new Browser();
         String name = registrationName("Invalid_");
-        String valid = credentials(name, REGISTRATION_PASSWORD);
+        String valid = registerCredentials(name, REGISTRATION_PASSWORD);
         failure(browser.send("POST", "register", valid, null, false), 403, "AUTH_CSRF_INVALID");
         browser.csrf();
         for (String invalid : List.of("Abcdef1!_", "Aa1!" + "x".repeat(22), "abcdefg1!_", "ABCDEFG1!_",
                 "Abcdefgh!_", "Abcdefg123", "Abcdefg1! ", "Abcdefg1!中")) {
-            failure(browser.send("POST", "register", credentials(name, invalid), null, true), 400, "INVALID_REQUEST");
+            failure(browser.send("POST", "register", registerCredentials(name, invalid), null, true), 400, "INVALID_REQUEST");
         }
         for (String body : List.of("{}", "null", "[]", "{",
                 json.writeValueAsString(Map.of("username", name, "password", 12345)),
@@ -213,7 +214,7 @@ class AuthIntegrationTest {
                         "confirmation", REGISTRATION_PASSWORD)))) {
             failure(browser.send("POST", "register", body, null, true), 400, "INVALID_REQUEST");
         }
-        failure(browser.send("POST", "register", credentials(" " + name, REGISTRATION_PASSWORD), null, true),
+        failure(browser.send("POST", "register", registerCredentials(" " + name, REGISTRATION_PASSWORD), null, true),
                 400, "INVALID_REQUEST");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM users WHERE username = ?", Integer.class, name)).isZero();
         assertThat(redis.hasKey(REGISTRATION_SOURCE)).isFalse();
@@ -222,7 +223,8 @@ class AuthIntegrationTest {
     @Test
     void concurrentDuplicateRegistrationCreatesOneAccount() throws Exception {
         String name = registrationName("Race_");
-        String body = credentials(name, REGISTRATION_PASSWORD);
+        String firstBody = registerCredentials(name, REGISTRATION_PASSWORD);
+        String secondBody = registerCredentials(name, REGISTRATION_PASSWORD);
         var first = new Browser();
         var second = new Browser();
         first.csrf();
@@ -232,11 +234,11 @@ class AuthIntegrationTest {
             var attempts = executor.<HttpResponse<String>>invokeAll(List.of(
                     () -> {
                         start.await(5, java.util.concurrent.TimeUnit.SECONDS);
-                        return first.send("POST", "register", body, null, true);
+                        return first.send("POST", "register", firstBody, null, true);
                     },
                     () -> {
                         start.await(5, java.util.concurrent.TimeUnit.SECONDS);
-                        return second.send("POST", "register", body, null, true);
+                        return second.send("POST", "register", secondBody, null, true);
                     }));
             var results = List.of(attempts.get(0).get(), attempts.get(1).get());
             assertThat(results.stream().map(HttpResponse::statusCode)).containsExactlyInAnyOrder(201, 409);
@@ -250,11 +252,11 @@ class AuthIntegrationTest {
     void registrationRateLimitReturnsRetryAfterAndDoesNotLimitLogin() throws Exception {
         var browser = new Browser();
         browser.csrf();
-        String body = credentials(username, REGISTRATION_PASSWORD);
         for (int attempt = 0; attempt < 10; attempt++) {
-            failure(browser.send("POST", "register", body, null, true), 409, "AUTH_USERNAME_ALREADY_EXISTS");
+            failure(browser.send("POST", "register", registerCredentials(username, REGISTRATION_PASSWORD), null, true),
+                    409, "AUTH_USERNAME_ALREADY_EXISTS");
         }
-        var denied = browser.send("POST", "register", body, null, true);
+        var denied = browser.send("POST", "register", registerCredentials(username, REGISTRATION_PASSWORD), null, true);
         failure(denied, 429, "AUTH_RATE_LIMITED");
         assertThat(Long.parseLong(denied.headers().firstValue("Retry-After").orElseThrow())).isBetween(1L, 600L);
         assertThat(sessionId(browser.login())).isNotEmpty();
@@ -267,9 +269,50 @@ class AuthIntegrationTest {
         String name = registrationName("Unavailable_");
         // 已存在但没有到期时间的计数无法可靠判断窗口。
         redis.opsForValue().set(REGISTRATION_SOURCE, "1");
-        failure(browser.send("POST", "register", credentials(name, REGISTRATION_PASSWORD), null, true),
+        failure(browser.send("POST", "register", registerCredentials(name, REGISTRATION_PASSWORD), null, true),
                 503, "AUTH_SERVICE_UNAVAILABLE");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM users WHERE username = ?", Integer.class, name)).isZero();
+    }
+
+    @Test
+    void arithmeticCaptchaEnforcesOnceUsePurposeLimitAndFailClosed() throws Exception {
+        var browser = new Browser();
+        browser.csrf();
+        failure(browser.send("GET", "captcha", null, null, false), 400, "INVALID_REQUEST");
+        failure(browser.send("GET", "captcha?purpose=unknown", null, null, false), 400, "INVALID_REQUEST");
+
+        var issued = browser.send("GET", "captcha?purpose=login", null, null, false);
+        assertThat(issued.statusCode()).isEqualTo(200);
+        assertThat(issued.headers().firstValue("Cache-Control")).contains("no-store");
+        var payload = json.readTree(issued.body());
+        String captchaId = payload.get("captchaId").asString();
+        assertThat(payload.get("image").asString()).startsWith("data:image/svg+xml;base64,");
+        String stored = redis.opsForValue().get("liveflow:auth:captcha:" + captchaId);
+        assertThat(stored).startsWith("login:");
+        String answer = stored.substring("login:".length());
+        String wrong = answer.equals("1") ? "2" : "1";
+
+        // 错答后立即作废，再交正确答案仍被拒且不扣登录限流额度。
+        failure(browser.send("POST", "login", rawCredentials(username, password, captchaId, wrong), null, true),
+                400, "AUTH_CAPTCHA_INVALID");
+        failure(browser.send("POST", "login", rawCredentials(username, password, captchaId, answer), null, true),
+                400, "AUTH_CAPTCHA_INVALID");
+        assertThat(redis.hasKey(LOGIN_SOURCE)).isFalse();
+
+        // 登录用途题目不得用于注册。
+        var loginCaptcha = solveCaptcha("login");
+        failure(browser.send("POST", "register",
+                rawCredentials(registrationName("Cap_"), REGISTRATION_PASSWORD, loginCaptcha.id(), loginCaptcha.answer()),
+                null, true), 400, "AUTH_CAPTCHA_INVALID");
+
+        // 取题固定窗口 60 秒 10 次。
+        redis.delete(CAPTCHA_ISSUE_SOURCE);
+        for (int i = 0; i < 10; i++) {
+            assertThat(browser.send("GET", "captcha?purpose=register", null, null, false).statusCode()).isEqualTo(200);
+        }
+        var limited = browser.send("GET", "captcha?purpose=register", null, null, false);
+        failure(limited, 429, "AUTH_RATE_LIMITED");
+        assertThat(Long.parseLong(limited.headers().firstValue("Retry-After").orElseThrow())).isBetween(1L, 60L);
     }
 
     private String registrationName(String prefix) {
@@ -555,12 +598,12 @@ class AuthIntegrationTest {
         assertThat(redis.getExpire(account, TimeUnit.MILLISECONDS)).isBetween(1L, 8000L);
         assertThat(redis.getExpire(LOGIN_SOURCE, TimeUnit.MILLISECONDS)).isBetween(1L, 37000L);
 
-        String otherCredentials = credentials(username.toUpperCase(Locale.ROOT), password);
         // 来源计数为 14 时仍允许密码校验，到 15 后的下一次才拒绝。
         redis.opsForValue().set(LOGIN_SOURCE, "14", Duration.ofSeconds(30));
-        failure(browser.send("POST", "login", otherCredentials, null, true), 401, "AUTH_INVALID_CREDENTIALS");
+        failure(browser.send("POST", "login", credentials(username.toUpperCase(Locale.ROOT), password), null, true),
+                401, "AUTH_INVALID_CREDENTIALS");
         assertThat(redis.opsForValue().get(LOGIN_SOURCE)).isEqualTo("15");
-        var sourceLimited = browser.send("POST", "login", otherCredentials, null, true);
+        var sourceLimited = browser.send("POST", "login", credentials(username.toUpperCase(Locale.ROOT), password), null, true);
         failure(sourceLimited, 429, "AUTH_RATE_LIMITED");
         assertThat(redis.opsForValue().get(otherCase)).isEqualTo("1");
         assertThat(redis.opsForValue().get(LOGIN_SOURCE)).isEqualTo("15");
@@ -568,7 +611,7 @@ class AuthIntegrationTest {
         var accountLimited = browser.send("POST", "login", credentials(password), null, true);
         failure(accountLimited, 429, "AUTH_RATE_LIMITED");
         assertThat(redis.opsForValue().get(LOGIN_SOURCE)).isEqualTo("1");
-        failure(browser.send("POST", "login", otherCredentials, null, true),
+        failure(browser.send("POST", "login", credentials(username.toUpperCase(Locale.ROOT), password), null, true),
                 401, "AUTH_INVALID_CREDENTIALS");
         assertThat(redis.opsForValue().get(otherCase)).isEqualTo("2");
         assertThat(redis.opsForValue().get(LOGIN_SOURCE)).isEqualTo("2");
@@ -1838,13 +1881,42 @@ class AuthIntegrationTest {
         return json.readTree(response.body());
     }
 
-    private String credentials(String supplied) {
+    private String credentials(String supplied) throws Exception {
         return credentials(username, supplied);
     }
 
-    private String credentials(String name, String supplied) {
-        return json.writeValueAsString(Map.of("username", name, "password", supplied));
+    private String credentials(String name, String supplied) throws Exception {
+        var captcha = solveCaptcha("login");
+        return rawCredentials(name, supplied, captcha.id(), captcha.answer());
     }
+
+    private String registerCredentials(String name, String supplied) throws Exception {
+        var captcha = solveCaptcha("register");
+        return rawCredentials(name, supplied, captcha.id(), captcha.answer());
+    }
+
+    private String rawCredentials(String name, String supplied, String captchaId, String captchaAnswer) {
+        return json.writeValueAsString(Map.of(
+                "username", name,
+                "password", supplied,
+                "captchaId", captchaId,
+                "captchaAnswer", captchaAnswer));
+    }
+
+    private SolvedCaptcha solveCaptcha(String purpose) throws Exception {
+        redis.delete(CAPTCHA_ISSUE_SOURCE);
+        var response = HTTP.send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/v1/auth/captcha?purpose=" + purpose))
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        String captchaId = json.readTree(response.body()).get("captchaId").asString();
+        String stored = redis.opsForValue().get("liveflow:auth:captcha:" + captchaId);
+        assertThat(stored).startsWith(purpose + ":");
+        return new SolvedCaptcha(captchaId, stored.substring(purpose.length() + 1));
+    }
+
+    private record SolvedCaptcha(String id, String answer) {}
 
     private String logoutBody(String sessionId) {
         return json.writeValueAsString(Map.of("sessionId", sessionId));

@@ -6,8 +6,9 @@
 
 | 方法和路径 | 请求 | 成功响应 | 超限 |
 | --- | --- | --- | --- |
-| `POST /api/v1/auth/login` | `username`、`password`，校验 CSRF | `200`，TokenResponse 和 Refresh Cookie | `429 AUTH_RATE_LIMITED`，新增 `Retry-After` |
-| `POST /api/v1/auth/register` | `username`、`password`，校验 CSRF | `201`，`userId`、`username` | `429 AUTH_RATE_LIMITED`，带 `Retry-After` |
+| `GET /api/v1/auth/captcha` | `purpose=login\|register`，校验来源 | `200`，`captchaId`、`image`、`expiresAt` | `429 AUTH_RATE_LIMITED`，带 `Retry-After` |
+| `POST /api/v1/auth/login` | `username`、`password`、`captchaId`、`captchaAnswer`，校验 CSRF | `200`，会话摘要和 Session Cookie | `429 AUTH_RATE_LIMITED`，带 `Retry-After` |
+| `POST /api/v1/auth/register` | `username`、`password`、`captchaId`、`captchaAnswer`，校验 CSRF | `201`，`userId`、`username` | `429 AUTH_RATE_LIMITED`，带 `Retry-After` |
 | `POST /api/v1/rooms/{roomId}/messages` | `clientMessageId`、`content`，校验 Session Cookie、页面会话标识和 CSRF | Broker 确认后返回 `202`，见[发送响应](../room-messages/v2/api.md#发送弹幕) | `429 MESSAGE_RATE_LIMITED`，带 `Retry-After` |
 
 ## 超限响应

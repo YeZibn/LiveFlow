@@ -10,7 +10,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class RateLimitMetrics {
 
-    public enum Policy { LOGIN, REGISTRATION, ANONYMOUS_SESSION, ROOM_MESSAGES }
+    public enum Policy { LOGIN, REGISTRATION, ANONYMOUS_SESSION, CAPTCHA_ISSUE, ROOM_MESSAGES }
     public enum Outcome { ALLOWED, LIMITED, UNAVAILABLE }
 
     private final MeterRegistry registry;

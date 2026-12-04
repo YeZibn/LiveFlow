@@ -20,4 +20,7 @@ public interface AuthRequestLimiter {
 
     /** 为新建预会话预留独立的来源额度。 */
     void checkAnonymousSessionLimit(String source);
+
+    /** 为算术验证码取题预留独立的来源额度。 */
+    void checkCaptchaIssueLimit(String source);
 }

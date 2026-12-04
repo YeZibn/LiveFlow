@@ -2,11 +2,15 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { ApiRequestError } from '../api/requestJson'
 import { authClient } from './authClient'
+import CaptchaField from './CaptchaField.vue'
 
 const emit = defineEmits<{ registered: [username: string]; back: [] }>()
 const username = ref('')
 const password = ref('')
 const confirmation = ref('')
+const captchaId = ref('')
+const captchaAnswer = ref('')
+const registerCaptcha = ref<InstanceType<typeof CaptchaField>>()
 const showPassword = ref(false)
 const showConfirmation = ref(false)
 const submitting = ref(false)
@@ -17,6 +21,7 @@ onBeforeUnmount(() => {
   active = false
   password.value = ''
   confirmation.value = ''
+  captchaAnswer.value = ''
 })
 
 /**
@@ -35,11 +40,14 @@ function validationMessage(): string {
   if (password.value !== confirmation.value) {
     return '两次输入的密码不一致。'
   }
+  if (!captchaId.value || !/^(?:0|[1-9][0-9]{0,2})$/.test(captchaAnswer.value)) {
+    return '请填写正确的计算验证结果。'
+  }
   return ''
 }
 
 /**
- * 提交一次注册。成功后清除密码，失败时保留用户的输入与错误反馈。
+ * 提交一次注册。成功后清除密码与验证码，失败时保留用户的输入与错误反馈并按需刷新题目。
  * @returns 完成当前提交及页面反馈
  */
 async function submit() {
@@ -49,11 +57,13 @@ async function submit() {
 
   submitting.value = true
   try {
-    const account = await authClient.register(username.value, password.value)
+    const account = await authClient.register(username.value, password.value, captchaId.value, captchaAnswer.value)
     if (active) {
       // 注册接口只创建账号，回到登录页后才建立会话。
       password.value = ''
       confirmation.value = ''
+      captchaId.value = ''
+      captchaAnswer.value = ''
       emit('registered', account.username)
     }
   } catch (cause) {
@@ -64,6 +74,9 @@ async function submit() {
       error.value = '无法确认注册结果。你可以先返回登录，或稍后再试。'
     } else {
       error.value = cause instanceof ApiRequestError ? cause.message : '注册暂不可用，请稍后再试。'
+    }
+    if (!(cause instanceof ApiRequestError) || (cause.code !== 'AUTH_CSRF_INVALID' && cause.code !== 'INVALID_REQUEST')) {
+      void registerCaptcha.value?.refresh()
     }
   } finally {
     submitting.value = false
@@ -106,6 +119,8 @@ async function submit() {
         </button>
       </div>
     </div>
+    <CaptchaField ref="registerCaptcha" v-model:captcha-id="captchaId" v-model:answer="captchaAnswer"
+      purpose="register" input-id="register-captcha" :disabled="submitting" />
     <p v-if="error" class="ui-feedback ui-feedback--error" role="alert">{{ error }}</p>
     <button class="ui-button ui-button--primary auth-submit" :disabled="submitting" type="submit">{{ submitting ? '正在注册…' : '注册' }}</button>
   </form>

@@ -13,9 +13,11 @@
 | `login.source-max-attempts` | 15 | 来源 IP 窗口上限 |
 | `registration.window-seconds` | 600 | 注册固定窗口时长，继续支持 `LIVEFLOW_REGISTRATION_WINDOW_SECONDS` |
 | `registration.max-attempts` | 10 | 注册来源上限，继续支持 `LIVEFLOW_REGISTRATION_MAX_ATTEMPTS` |
+| `captcha-issue.window-seconds` | 60 | 算术验证码取题固定窗口时长，支持 `LIVEFLOW_CAPTCHA_ISSUE_WINDOW_SECONDS` |
+| `captcha-issue.max-attempts` | 10 | 算术验证码取题来源上限，支持 `LIVEFLOW_CAPTCHA_ISSUE_MAX_ATTEMPTS` |
 | `room-messages.cooldown-millis` | 10000 | 同账号两次新预约的最短间隔 |
 
-原弹幕 `rate-window-millis` 与 `rate-limit` 配置在限流切换时撤下，冷却使用上表参数。预约、回执和 Kafka 运行参数见 [弹幕 V2 运行设计](../room-messages/v2/deployment-and-operations.md)。
+算术验证码有效期由 `liveflow.auth.captcha.ttl-seconds`（默认 `120`）控制。原弹幕 `rate-window-millis` 与 `rate-limit` 配置在限流切换时撤下，冷却使用上表参数。预约、回执和 Kafka 运行参数见 [弹幕 V2 运行设计](../room-messages/v2/deployment-and-operations.md)。
 
 ## 弹幕发送熔断配置
 
@@ -87,6 +89,6 @@
 
 ## 可观测与故障处置
 
-计时器 `liveflow.rate.limit` 记录 Redis 限流裁决耗时，计数可按标签汇总。标签 `policy` 为 `login`、`registration` 或 `room_messages`，`outcome` 为 `allowed`、`limited` 或 `unavailable`。弹幕放行计数针对新预约，既有预约查询不重复统计。Redis 不可用时返回对应的服务不可用错误，禁止在无法核对额度或预约时继续写入。
+计时器 `liveflow.rate.limit` 记录 Redis 限流裁决耗时，计数可按标签汇总。标签 `policy` 为 `login`、`registration`、`captcha_issue` 或 `room_messages`，`outcome` 为 `allowed`、`limited` 或 `unavailable`。弹幕放行计数针对新预约，既有预约查询不重复统计。Redis 不可用时返回对应的服务不可用错误，禁止在无法核对额度或预约时继续写入。
 
 压测若沿用目标新预约速率，在默认冷却下按每账号每 10 秒最多一次分配账号。持续 100 条/秒至少需要约 1,000 个活跃发送账号，持续 20 条/秒至少约 200 个，测试还需留出调度余量。既有弹幕 V2 压测记录对应发布时的旧规则。 [弹幕 V2 压测口径](../room-messages/v2/deployment-and-operations.md#容量与观测)

@@ -1,6 +1,8 @@
 package com.liveflow.core.auth.service;
 
 import com.liveflow.core.auth.AuthFailure;
+import com.liveflow.core.auth.captcha.AuthCaptchaService;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
 import com.liveflow.core.auth.mapper.UserMapper;
 import com.liveflow.core.auth.session.AuthSessionStore;
 import com.liveflow.core.auth.session.AuthSessionStore.AnonymousSession;
@@ -30,38 +32,47 @@ public class AuthService {
     private final UserMapper users;
     private final AuthSessionStore sessions;
     private final AuthRequestLimiter limits;
+    private final AuthCaptchaService captchas;
     private final Argon2PasswordEncoder passwords = new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
 
     // 缺少账号时也执行同样的密码哈希工作，保持凭证错误路径一致。
     private final String absentAccountHash = passwords.encode(UUID.randomUUID().toString());
 
     /**
-     * 创建认证编排服务并绑定账号存储与会话存储。
+     * 创建认证编排服务并绑定账号存储、会话存储与前置风控组件。
      * @param users 用于创建账号及读取账号和密码哈希的入口
      * @param sessions 当前登录会话的权威仓储
      * @param limits 登录和注册额度裁决
+     * @param captchas 注册与登录前置算术验证码服务
      */
-    public AuthService(UserMapper users, AuthSessionStore sessions, AuthRequestLimiter limits) {
+    public AuthService(UserMapper users, AuthSessionStore sessions, AuthRequestLimiter limits,
+            AuthCaptchaService captchas) {
         this.users = users;
         this.sessions = sessions;
         this.limits = limits;
+        this.captchas = captchas;
     }
 
     /**
      * 创建账号。写入成功后返回账号摘要，登录入口随后建立会话。
      * @param username 用户提供的原样账号名
      * @param password 用户新设置的原始密码
+     * @param captchaId 算术题目标识
+     * @param captchaAnswer 用户填写的算术答案
      * @param source 可信连接的来源地址
      * @return 已写入的账号 ID 和原样账号名
-     * @throws AuthFailure 输入无效、账号重复、限流或无法确认写入
+     * @throws AuthFailure 输入无效、验证码无效、账号重复、限流或无法确认写入
      * @throws DataAccessException 账号存储不可用
      */
-    public UserMapper.Account register(String username, String password, String source) {
+    public UserMapper.Account register(String username, String password, String captchaId, String captchaAnswer,
+            String source) {
         if (!validUsername(username) || password == null || password.length() < 10 || password.length() > 25
-                || !REGISTRATION_PASSWORD.matcher(password).matches()) {
+                || !REGISTRATION_PASSWORD.matcher(password).matches()
+                || !AuthCaptchaService.validInputs(captchaId, captchaAnswer)) {
             throw new AuthFailure(INVALID_REQUEST);
         }
-        // 先预留来源额度，超限请求无需计算 Argon2id。
+        // 先核验算术验证码再预留来源额度，避免无效提交消耗限流配额和 Argon2id。
+        captchas.verify(CaptchaPurpose.REGISTER, captchaId, captchaAnswer);
         limits.checkRegistrationLimit(source);
         var account = new UserMapper.NewAccount(username, passwords.encode(password));
         try {
@@ -84,18 +95,23 @@ public class AuthService {
      * 校验密码并将新会话登记为账号唯一的当前会话。
      * @param username 用户提交的 ASCII 用户名
      * @param password 用户提交的原始密码
+     * @param captchaId 算术题目标识
+     * @param captchaAnswer 用户填写的算术答案
      * @param source 可信连接的来源地址
      * @param anonymous 通过 CSRF 校验的匿名预会话
      * @return 已提交会话的客户端凭证和有效期
-     * @throws AuthFailure 输入无效、密码错误、限流或无法确认会话
+     * @throws AuthFailure 输入无效、验证码无效、密码错误、限流或无法确认会话
      * @throws DataAccessException 账号存储不可用
      */
-    public Credentials login(String username, String password, String source, AnonymousSession anonymous) {
+    public Credentials login(String username, String password, String captchaId, String captchaAnswer,
+            String source, AnonymousSession anonymous) {
         if (!validUsername(username) || password == null || password.isEmpty()
-                || password.getBytes(StandardCharsets.UTF_8).length > 256) {
+                || password.getBytes(StandardCharsets.UTF_8).length > 256
+                || !AuthCaptchaService.validInputs(captchaId, captchaAnswer)) {
             throw new AuthFailure(INVALID_REQUEST);
         }
-        // 限流键与数据库使用相同拼写，大小写不同的账号分别计数。
+        // 先一次性消费算术验证码，再按原样用户名和来源 IP 裁决登录额度。
+        captchas.verify(CaptchaPurpose.LOGIN, captchaId, captchaAnswer);
         limits.checkLoginLimit(username, source);
         var account = users.findForLogin(username);
         boolean matches = passwords.matches(password, account == null ? absentAccountHash : account.passwordHash());

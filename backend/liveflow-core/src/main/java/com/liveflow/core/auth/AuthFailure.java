@@ -10,6 +10,7 @@ public final class AuthFailure extends AuthenticationException {
 
     public enum Code {
         INVALID_REQUEST("请检查请求字段"),
+        AUTH_CAPTCHA_INVALID("验证码无效或已过期，请重新计算"),
         AUTH_INVALID_CREDENTIALS("账号或密码错误"),
         AUTH_REQUIRED("请先登录"),
         AUTH_SESSION_INACTIVE("登录会话已失效"),

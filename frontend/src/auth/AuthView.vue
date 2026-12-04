@@ -3,6 +3,7 @@ import { nextTick, ref } from 'vue'
 import ProfileView from '../profile/ProfileView.vue'
 import RoomDirectory from '../room/RoomDirectory.vue'
 import RoomView from '../room/RoomView.vue'
+import CaptchaField from './CaptchaField.vue'
 import RegisterForm from './RegisterForm.vue'
 import { useAuth } from './useAuth'
 
@@ -11,19 +12,32 @@ const emit = defineEmits<{ search: [keyword: string] }>()
 
 const username = ref('')
 const password = ref('')
+const captchaId = ref('')
+const captchaAnswer = ref('')
+const loginCaptcha = ref<InstanceType<typeof CaptchaField>>()
 const registering = ref(false)
 const notice = ref('')
 const { loggedIn, restoring, busy, error, restoreFailed, sessionId, restore, login, logout, withSession } = useAuth()
 
 /**
  * 交给认证状态发起登录，并立即清空表单中的明文密码。
+ * 后端消费旧验证码后若登录未成功，自动拉取新题。
  * @returns 登录请求完成且认证界面状态已更新
  */
 async function submit() {
   notice.value = ''
-  const result = login(username.value, password.value)
+  if (!captchaId.value || !/^(?:0|[1-9][0-9]{0,2})$/.test(captchaAnswer.value)) {
+    error.value = '请先完成计算验证。'
+    return
+  }
+  const currentCaptchaId = captchaId.value
+  const currentCaptchaAnswer = captchaAnswer.value
+  const result = login(username.value, password.value, currentCaptchaId, currentCaptchaAnswer)
   password.value = ''
-  await result
+  const failureCode = await result
+  if (failureCode && failureCode !== 'AUTH_CSRF_INVALID' && failureCode !== 'INVALID_REQUEST') {
+    void loginCaptcha.value?.refresh()
+  }
 }
 
 /**
@@ -32,6 +46,8 @@ async function submit() {
  */
 function showRegistration(next: boolean) {
   password.value = ''
+  captchaId.value = ''
+  captchaAnswer.value = ''
   error.value = ''
   notice.value = ''
   registering.value = next
@@ -94,6 +110,8 @@ function completeRegistration(registeredUsername: string) {
             <input id="password" v-model="password" class="ui-input" type="password" autocomplete="current-password"
               required :disabled="busy" />
           </div>
+          <CaptchaField ref="loginCaptcha" v-model:captcha-id="captchaId" v-model:answer="captchaAnswer"
+            purpose="login" input-id="login-captcha" :disabled="busy" />
           <p v-if="error" class="ui-feedback ui-feedback--error" role="alert">{{ error }}</p>
           <button class="ui-button ui-button--primary auth-submit" :disabled="busy" type="submit">
             {{ busy ? '正在登录…' : '登录' }}

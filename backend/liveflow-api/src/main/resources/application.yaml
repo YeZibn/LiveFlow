@@ -88,6 +88,8 @@ liveflow:
       state-directory: ${LIVEFLOW_ROOM_MESSAGES_STATE_DIRECTORY:/tmp/liveflow-room-streams-v2}
   auth:
     secure-cookie: true
+    captcha:
+      ttl-seconds: ${LIVEFLOW_AUTH_CAPTCHA_TTL_SECONDS:120}
     csrf:
       allowed-origins: ${LIVEFLOW_CSRF_ALLOWED_ORIGINS:}
   resilience:
@@ -116,5 +118,8 @@ liveflow:
       anonymous-session:
         window-seconds: ${LIVEFLOW_ANONYMOUS_SESSION_WINDOW_SECONDS:60}
         max-creates: ${LIVEFLOW_ANONYMOUS_SESSION_MAX_CREATES:30}
+      captcha-issue:
+        window-seconds: ${LIVEFLOW_CAPTCHA_ISSUE_WINDOW_SECONDS:60}
+        max-attempts: ${LIVEFLOW_CAPTCHA_ISSUE_MAX_ATTEMPTS:10}
       room-messages:
         cooldown-millis: 10000

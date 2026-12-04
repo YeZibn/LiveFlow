@@ -54,6 +54,12 @@ public class RedisAuthRequestLimiter implements AuthRequestLimiter {
                 Integer.toString(settings.anonymousWindowSeconds()), Integer.toString(settings.anonymousMax()));
     }
 
+    @Override
+    public void checkCaptchaIssueLimit(String source) {
+        check(CAPTCHA_ISSUE, List.of("liveflow:auth:captcha-issue:source:" + source),
+                Integer.toString(settings.captchaIssueWindowSeconds()), Integer.toString(settings.captchaIssueMax()));
+    }
+
     /**
      * @param policy 要记录的认证策略
      * @param keys 一起裁决的计数键

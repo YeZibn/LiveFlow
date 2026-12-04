@@ -26,6 +26,7 @@ public final class SessionSecurityFilter extends OncePerRequestFilter {
     private static final Pattern SESSION_ID = Pattern.compile("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}");
     private static final PathPatternRequestMatcher.Builder PATHS = PathPatternRequestMatcher.withDefaults();
     private static final PathPatternRequestMatcher ISSUANCE = PATHS.matcher(HttpMethod.GET, "/api/v1/auth/csrf");
+    private static final PathPatternRequestMatcher CAPTCHA = PATHS.matcher(HttpMethod.GET, "/api/v1/auth/captcha");
     private static final PathPatternRequestMatcher ME = PATHS.matcher(HttpMethod.GET, "/api/v1/auth/me");
     private static final PathPatternRequestMatcher API = PATHS.matcher("/api/v1/**");
     private static final OrRequestMatcher ANONYMOUS = new OrRequestMatcher(
@@ -57,8 +58,10 @@ public final class SessionSecurityFilter extends OncePerRequestFilter {
     private void authenticateRequest(HttpServletRequest request) {
         if (!API.matches(request)) return;
         boolean issuance = ISSUANCE.matches(request);
+        boolean captcha = CAPTCHA.matches(request);
         boolean write = CsrfFilter.DEFAULT_CSRF_MATCHER.matches(request);
-        if (issuance || write) csrf.requireOrigin(request);
+        if (issuance || captcha || write) csrf.requireOrigin(request);
+        if (captcha) return;
         if (ANONYMOUS.matches(request)) {
             var anonymous = auth.findAnonymous(csrf.anonymousCredential(request));
             csrf.requireToken(request, anonymous == null ? null : anonymous.csrfToken());

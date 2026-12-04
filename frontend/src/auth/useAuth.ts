@@ -94,16 +94,17 @@ export function useAuth() {
     return pendingRestore
   }
 
-  async function login(username: string, password: string) {
+  async function login(username: string, password: string, captchaId: string, captchaAnswer: string): Promise<string | undefined> {
     busy.value = true
     error.value = ''
     restoreFailed.value = false
     try {
       await withSessionLock(async () => {
-        const next = await authClient.login(username, password)
+        const next = await authClient.login(username, password, captchaId, captchaAnswer)
         localStorage.setItem(sessionMarker, next.sessionId)
         setSession(next)
       })
+      return undefined
     } catch (cause) {
       if (cause instanceof ApiRequestError && cause.code === 'AUTH_RATE_LIMITED'
         && cause.retryAfterSeconds !== undefined && cause.retryAfterSeconds > 0) {
@@ -112,6 +113,7 @@ export function useAuth() {
         error.value = messageFor(cause)
         restoreFailed.value = cause instanceof ApiRequestError && (cause.status === 0 || cause.status === 503)
       }
+      return cause instanceof ApiRequestError ? cause.code : 'UNKNOWN'
     } finally {
       busy.value = false
     }

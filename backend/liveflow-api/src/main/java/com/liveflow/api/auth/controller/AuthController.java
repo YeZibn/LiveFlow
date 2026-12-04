@@ -2,6 +2,8 @@ package com.liveflow.api.auth.controller;
 
 import com.liveflow.api.auth.security.CsrfProtection;
 import com.liveflow.core.auth.AuthFailure;
+import com.liveflow.core.auth.captcha.AuthCaptchaService;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
 import com.liveflow.core.auth.service.AuthService;
 import com.liveflow.core.auth.session.AuthSessionStore.AnonymousSession;
 import com.liveflow.core.auth.session.AuthSessionStore.Session;
@@ -35,16 +37,19 @@ import static com.liveflow.api.auth.security.SessionSecurityFilter.ANONYMOUS_SES
 public class AuthController {
 
     private final AuthService auth;
+    private final AuthCaptchaService captchas;
     private final CsrfProtection csrf;
     private final Counter csrfIssuanceFailed;
 
     /**
      * @param auth 认证业务入口
+     * @param captchas 算术验证码签发与校验服务
      * @param csrf 读取与交付会话 Cookie
      * @param meters 应用指标注册表
      */
-    public AuthController(AuthService auth, CsrfProtection csrf, MeterRegistry meters) {
+    public AuthController(AuthService auth, AuthCaptchaService captchas, CsrfProtection csrf, MeterRegistry meters) {
         this.auth = auth;
+        this.captchas = captchas;
         this.csrf = csrf;
         csrfIssuanceFailed = meters.counter("liveflow.auth.csrf.issuance.failed");
     }
@@ -89,21 +94,42 @@ public class AuthController {
     }
 
     /**
+     * 签发用于登录或注册的离线算术验证码。
+     * @param query 只允许出现一次的 purpose 枚举（login 或 register）
+     * @param request 用于读取可信来源地址
+     * @return 不可缓存的算术验证码摘要 JSON
+     */
+    @GetMapping("/captcha")
+    public ResponseEntity<CaptchaResponse> captcha(@RequestParam MultiValueMap<String, String> query,
+            HttpServletRequest request) {
+        var purposes = query.get("purpose");
+        if (query.size() != 1 || purposes == null || purposes.size() != 1) {
+            throw new AuthFailure(AuthFailure.Code.INVALID_REQUEST);
+        }
+        var purpose = CaptchaPurpose.parse(purposes.getFirst());
+        var challenge = captchas.issue(purpose, request.getRemoteAddr());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(new CaptchaResponse(challenge.captchaId(), challenge.image(), challenge.expiresAt()));
+    }
+
+    /**
      * 创建账号并返回公开摘要。
-     * @param body 含账号名和一份密码的 JSON 请求体
+     * @param body 含账号名、密码和算术验证码的 JSON 请求体
      * @param request 用于读取可信来源地址
      * @return 账号提交成功后的 201 响应
-     * @throws AuthFailure 请求非法、账号重复或注册限流
+     * @throws AuthFailure 请求非法、验证码无效、账号重复或注册限流
      * @throws DataAccessException 账号存储不可用
      */
     @PostMapping(path = "/register", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<CurrentUserResponse> register(@RequestBody JsonNode body, HttpServletRequest request) {
-        // 只接受两个明确的字符串字段，避免隐式类型转换或接收确认密码。
-        if (!body.isObject() || body.size() != 2 || !body.path("username").isString()
-                || !body.path("password").isString()) {
+        // 只接受四个明确的字符串字段，避免隐式类型转换或接收确认密码。
+        if (!body.isObject() || body.size() != 4 || !body.path("username").isString()
+                || !body.path("password").isString() || !body.path("captchaId").isString()
+                || !body.path("captchaAnswer").isString()) {
             throw new AuthFailure(AuthFailure.Code.INVALID_REQUEST);
         }
-        var account = auth.register(body.get("username").asString(), body.get("password").asString(), request.getRemoteAddr());
+        var account = auth.register(body.get("username").asString(), body.get("password").asString(),
+                body.get("captchaId").asString(), body.get("captchaAnswer").asString(), request.getRemoteAddr());
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
                 .body(new CurrentUserResponse(Long.toString(account.id()), account.username()));
     }
@@ -112,7 +138,8 @@ public class AuthController {
     @PostMapping("/login")
     public ResponseEntity<SessionResponse> login(@RequestBody LoginRequest input, HttpServletRequest request,
             @RequestAttribute(ANONYMOUS_SESSION_ATTRIBUTE) AnonymousSession anonymous) {
-        var credentials = auth.login(input.username(), input.password(), request.getRemoteAddr(), anonymous);
+        var credentials = auth.login(input.username(), input.password(), input.captchaId(), input.captchaAnswer(),
+                request.getRemoteAddr(), anonymous);
         var session = credentials.session();
         var response = ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .header(HttpHeaders.SET_COOKIE, csrf.credentialCookie(credentials.cookie(), session.expiresAt()),
@@ -143,13 +170,18 @@ public class AuthController {
      * 密码登录请求。
      * @param username 保留大小写的原始账号名
      * @param password 用户提交的密码，不显示在请求对象的字符串表示中
+     * @param captchaId 算术题目标识
+     * @param captchaAnswer 用户提交的算术答案
      */
-    public record LoginRequest(String username, String password) {
+    public record LoginRequest(String username, String password, String captchaId, String captchaAnswer) {
         @Override
         public String toString() {
             return "LoginRequest[redacted]";
         }
     }
+
+    /** 算术验证码签发响应。 */
+    public record CaptchaResponse(UUID captchaId, String image, Instant expiresAt) {}
 
     /**
      * 定向退出请求。

@@ -61,7 +61,7 @@ class SecurityConfiguration {
                         // 指标需在本地 profile 下另外显式暴露，供压测和开发排查读取。
                         authorize.requestMatchers(EndpointRequest.to("metrics")).permitAll();
                     }
-                    authorize.requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf").permitAll()
+                    authorize.requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf", "/api/v1/auth/captcha").permitAll()
                             .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
                             .requestMatchers(HttpMethod.POST, "/api/v1/auth/logout").authenticated()
                             .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").authenticated()
