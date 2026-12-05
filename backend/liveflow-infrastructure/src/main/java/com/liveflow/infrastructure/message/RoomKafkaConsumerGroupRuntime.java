@@ -10,12 +10,26 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.DescribeClusterOptions;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -23,6 +37,9 @@ import tools.jackson.databind.json.JsonMapper;
 @Component
 public final class RoomKafkaConsumerGroupRuntime {
     private static final Logger LOG = LoggerFactory.getLogger(RoomKafkaConsumerGroupRuntime.class);
+    private static final int MAX_BACKOFF_SECONDS = 8;
+    private static final long HEALTHY_PERIOD = Duration.ofSeconds(30).toNanos();
+
     private final RoomKafkaSettings settings;
     private final RoomMessageTopology topology;
     private final RoomProcessingBlocks blocks;
@@ -35,11 +52,24 @@ public final class RoomKafkaConsumerGroupRuntime {
     private final Timer storage;
     private final Counter broadcastPoison;
     private final Counter historyPoison;
-    private final List<RoomKafkaConsumer> consumers = new ArrayList<>();
+    private final Function<Map<String, Object>, Consumer<String, String>> consumerFactory;
+    private final List<Role> roles;
+    private final AtomicInteger brokerReachable = new AtomicInteger(-1);
+    private Admin brokerProbe;
+    private boolean supervising;
 
+    @Autowired
     RoomKafkaConsumerGroupRuntime(RoomKafkaSettings settings, RoomMessageTopology topology,
             RoomProcessingBlocks blocks, RoomHistoryService history, RedisMessageState state,
             StringRedisTemplate redis, JsonMapper json, MeterRegistry metrics) {
+        this(settings, topology, blocks, history, state, redis, json, metrics,
+                config -> new KafkaConsumer<>(config, new StringDeserializer(), new StringDeserializer()));
+    }
+
+    RoomKafkaConsumerGroupRuntime(RoomKafkaSettings settings, RoomMessageTopology topology,
+            RoomProcessingBlocks blocks, RoomHistoryService history, RedisMessageState state,
+            StringRedisTemplate redis, JsonMapper json, MeterRegistry metrics,
+            Function<Map<String, Object>, Consumer<String, String>> consumerFactory) {
         this.settings = settings;
         this.topology = topology;
         this.blocks = blocks;
@@ -47,40 +77,163 @@ public final class RoomKafkaConsumerGroupRuntime {
         this.state = state;
         this.redis = redis;
         this.metrics = metrics;
+        this.consumerFactory = consumerFactory;
         codec = new RoomEventCodec(json);
         broadcast = RoomKafkaMetrics.stage(metrics, "broadcast");
         storage = RoomKafkaMetrics.stage(metrics, "persisted");
         broadcastPoison = metrics.counter("liveflow.room.messages.poison", "group", "broadcast");
         historyPoison = metrics.counter("liveflow.room.messages.poison", "group", "history");
+        metrics.gauge("liveflow.room.messages.kafka.broker.reachable", brokerReachable);
+        roles = List.of(new Role("broadcast", this::broadcast), new Role("history", this::persistHistory));
     }
 
-    void start() {
-        startConsumer("broadcast", "accepted", this::broadcast);
-        startConsumer("history", "accepted", this::persistHistory);
+    synchronized void start() {
+        brokerProbe = Admin.create(settings.base);
+        roles.forEach(Role::start);
+        supervising = true;
+        checkBroker();
     }
 
-    private void startConsumer(String role, String sourceTopic, RoomKafkaConsumer.BatchHandler handler) {
-        consumers.add(new RoomKafkaConsumer(settings.consumerBase, topology.group(role), role,
-                topology.topic(sourceTopic), topology.partitions(), metrics, blocks, handler));
+    @Scheduled(fixedDelay = 250)
+    synchronized void supervise() {
+        if (!supervising) return;
+        long now = System.nanoTime();
+        roles.forEach(role -> role.supervise(now));
     }
 
-    /** @return 广播与历史消费组是否均已加入组并开始运行 */
+    @Scheduled(fixedDelay = 5000)
+    synchronized void checkBroker() {
+        if (brokerProbe == null) return;
+        Admin probe = brokerProbe;
+        probe.describeCluster(new DescribeClusterOptions().timeoutMs(2000)).nodes().whenComplete((nodes, failure) -> {
+            synchronized (this) {
+                if (brokerProbe == probe) brokerReachable.set(failure == null && !nodes.isEmpty() ? 1 : 0);
+            }
+        });
+    }
+
+    /** @return 两个职责已加入消费组；本实例可没有分区。 */
     public boolean consumersReady() {
-        return !consumers.isEmpty() && consumers.stream().allMatch(RoomKafkaConsumer::ready);
+        return roles.stream().allMatch(Role::ready);
+    }
+
+    @EventListener(ContextClosedEvent.class)
+    synchronized void stopSupervision() {
+        supervising = false;
     }
 
     void stop() {
+        Admin probe;
+        synchronized (this) {
+            supervising = false;
+            probe = brokerProbe;
+            brokerProbe = null;
+            brokerReachable.set(-1);
+        }
         RuntimeException failure = null;
-        for (var consumer : consumers) {
+        for (var role : roles) {
             try {
-                consumer.close();
+                role.stop();
             } catch (RuntimeException closeFailure) {
                 if (failure == null) failure = closeFailure;
                 else if (closeFailure != failure) failure.addSuppressed(closeFailure);
             }
         }
-        consumers.clear();
+        if (probe != null) probe.close(Duration.ofSeconds(1));
         if (failure != null) throw failure;
+    }
+
+    private final class Role {
+        private final String group;
+        private final RoomKafkaConsumer.BatchHandler handler;
+        private final RoomKafkaConsumerMetrics progress;
+        private final Counter restarts;
+        private final Map<TopicPartition, RoomKafkaConsumer.Fault> unsaved = new HashMap<>();
+        private volatile RoomKafkaConsumer worker;
+        private long startedAt;
+        private long retryAt;
+        private int backoffSeconds;
+        private boolean halted;
+
+        private Role(String name, RoomKafkaConsumer.BatchHandler handler) {
+            this.group = topology.group(name);
+            this.handler = handler;
+            this.progress = new RoomKafkaConsumerMetrics(metrics, name, topology.partitions());
+            this.restarts = metrics.counter("liveflow.room.messages.kafka.worker.restarts", "group", name);
+            metrics.gauge("liveflow.room.messages.kafka.worker.active",
+                    io.micrometer.core.instrument.Tags.of("group", name), this, role -> role.active() ? 1 : 0);
+        }
+
+        private boolean active() {
+            var current = worker;
+            return current != null && current.active();
+        }
+
+        private boolean ready() {
+            var current = worker;
+            return current != null && current.ready();
+        }
+
+        private void start() {
+            backoffSeconds = 0;
+            halted = false;
+            if (worker != null && !worker.terminated()) {
+                throw new IllegalStateException("旧弹幕消费者尚未退出 " + group);
+            }
+            try {
+                createWorker();
+            } catch (RuntimeException failure) {
+                worker = null;
+                handleExit(failure, System.nanoTime());
+            }
+        }
+
+        private void createWorker() {
+            var client = consumerFactory.apply(RoomKafkaConsumer.config(settings.consumerBase, group));
+            worker = new RoomKafkaConsumer(client, group, topology.topic("accepted"),
+                    blocks, handler, progress, unsaved);
+            startedAt = System.nanoTime();
+        }
+
+        private void supervise(long now) {
+            if (halted) return;
+            if (worker != null) {
+                if (!worker.terminated()) {
+                    if (worker.ready() && now - startedAt >= HEALTHY_PERIOD) backoffSeconds = 0;
+                    return;
+                }
+                RuntimeException failure = worker.exitFailure();
+                worker = null;
+                handleExit(failure, now);
+                return;
+            }
+            if (now - retryAt < 0) return;
+            try {
+                createWorker();
+                restarts.increment();
+            } catch (RuntimeException failure) {
+                handleExit(failure, now);
+            }
+        }
+
+        private void handleExit(RuntimeException failure, long now) {
+            if (failure != null && RoomKafkaConsumer.isTransient(failure)) {
+                backoffSeconds = backoffSeconds == 0 ? 1 : Math.min(backoffSeconds * 2, MAX_BACKOFF_SECONDS);
+                retryAt = now + Duration.ofSeconds(backoffSeconds).toNanos();
+                LOG.warn("弹幕消费者将重建 group={} delaySeconds={}", group, backoffSeconds, failure);
+            } else {
+                halted = true;
+                LOG.error("弹幕消费者退出，需人工处置 group={}", group, failure);
+            }
+        }
+
+        private void stop() {
+            var current = worker;
+            if (current != null) {
+                current.close();
+                worker = null;
+            }
+        }
     }
 
     /**

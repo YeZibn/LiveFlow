@@ -42,10 +42,10 @@ public class RoomMessageService {
      * @param rooms 房间存在性查询（接入房间存在性缓存与回源保护）
      * @param profiles 认证账号资料读取，用于捕获发送时的显示名快照
      * @param admission Redis 同槽预约、10 秒账号冷却、确认与回滚端口
-     * @param sequencer Redis 房间原子定序及丢键自愈端口
+     * @param sequencer Redis 房间原子定序端口
      * @param producer Kafka accepted 主题幂等生产者
      * @param receipts Redis 同槽回执索引读写端口
-     * @param history MySQL 历史读写服务，用于序号自愈水位读取与 PENDING 回执反查兜底
+     * @param history MySQL 历史读写服务，用于 PENDING 回执反查兜底
      * @param circuit 单实例弹幕发送熔断器
      */
     public RoomMessageService(RoomService rooms, UserProfileService profiles, RoomMessagePorts.Admission admission,
@@ -91,42 +91,33 @@ public class RoomMessageService {
      * @return 已确认的终态回执，未确认或无权查看时为空
      */
     public Optional<Receipt> findReceipt(Scope scope, UUID submissionId) {
-        Optional<Receipt> found;
+        return findReceipt(scope, submissionId, null);
+    }
+
+    private Optional<Receipt> findReceipt(Scope scope, UUID submissionId, UUID expectedMessageId) {
         try {
-            found = receipts.find(scope, submissionId);
-        } catch (DataAccessException failure) {
+            return receipts.find(scope, submissionId)
+                    .filter(receipt -> submissionId.equals(receipt.submissionId()))
+                    .filter(receipt -> expectedMessageId == null || expectedMessageId.equals(receipt.messageId()))
+                    .flatMap(receipt -> resolveReceipt(scope, receipt));
+        } catch (DataAccessException | TransactionException failure) {
             throw new RoomMessageFailure(ROOM_MESSAGES_UNAVAILABLE);
         }
-        if (found.isEmpty()) {
-            return Optional.empty();
-        }
-        Receipt current = found.get();
-        if ("accepted".equals(current.status())) {
-            return Optional.of(current);
-        }
-        // 仅在 Broker 确认后未成功写回 Redis（或发送超时）时回执才会停留在 pending；
-        // 此时利用预约阶段预生成的全局唯一 messageId 反查 MySQL，避免维护独立的回执消费组与重建任务。
-        if ("pending".equals(current.status()) && current.messageId() != null) {
-            Optional<RoomEvents.Message> persisted;
+    }
+
+    private Optional<Receipt> resolveReceipt(Scope scope, Receipt receipt) {
+        if ("accepted".equals(receipt.status())) return Optional.of(receipt);
+        if (!"pending".equals(receipt.status()) || receipt.messageId() == null) return Optional.empty();
+        return history.findByMessageId(scope.roomId(), receipt.messageId()).map(message -> {
+            var resolved = new Receipt(receipt.submissionId(), "accepted", message.messageId(),
+                    message.roomSeq(), message.sentAt(), receipt.expiresAt());
             try {
-                persisted = history.findByMessageId(scope.roomId(), current.messageId());
-            } catch (DataAccessException | TransactionException failure) {
-                throw new RoomMessageFailure(ROOM_MESSAGES_UNAVAILABLE);
+                receipts.cacheAccepted(scope, resolved);
+            } catch (RuntimeException ignored) {
+                // 回填失败不影响本次已确认的结果。
             }
-            if (persisted.isPresent()) {
-                var message = persisted.get();
-                var resolved = new Receipt(current.submissionId(), "accepted", message.messageId(),
-                        message.roomSeq(), message.sentAt(), current.expiresAt());
-                try {
-                    // 尽力回写 Redis，让同一 submissionId 的后续查询直接命中缓存而不再查库。
-                    receipts.cacheAccepted(scope, resolved);
-                } catch (RuntimeException ignored) {
-                    // 回写 Redis 失败不影响本次已从 MySQL 确认的回执返回。
-                }
-                return Optional.of(resolved);
-            }
-        }
-        return Optional.empty();
+            return resolved;
+        });
     }
 
     /**
@@ -145,7 +136,7 @@ public class RoomMessageService {
         } catch (RoomExistenceStore.Unavailable | DataAccessException | TransactionException unavailable) {
             // 查房或资料查询期间，另一个相同请求可能已经取得 Broker 确认，优先读回既有结果。
             var concurrent = admission.findQueued(scope, clientMessageId, hash);
-            if (concurrent.isPresent()) return existing(concurrent.get(), permit);
+            if (concurrent.isPresent()) return existing(scope, concurrent.get(), permit);
             // 房间缓存回源预算拒绝属于本机保护，归还熔断许可；真实 MySQL 异常才计入依赖失败率。
             if (unavailable instanceof RoomExistenceStore.Unavailable) {
                 throw new RoomMessageFailure(ROOM_MESSAGES_UNAVAILABLE);
@@ -164,22 +155,15 @@ public class RoomMessageService {
         }
         var queued = reservation.queued();
         if (reservation.leaseId() == null) {
-            // leaseId 为空表示并发请求刚刚已完成预约确认，直接归还本次名额并幂等返回。
+            // 复用原预约时归还生产名额，再确认原提交的结果。
             slot.release();
-            return existing(queued, permit);
+            return existing(scope, queued, permit);
         }
 
         long sequence;
         try {
-            // 房间序号键位于 {roomId} 槽，与 {userId} 槽分步执行以兼容 Redis Cluster；
-            // 仅在序号键丢失（MISS）时才会回调 latestStoredSeqLoader 读取 MySQL 水位自愈。
-            sequence = sequencer.nextSequence(scope.roomId(), () -> {
-                try {
-                    return history.latestStoredSeq(scope.roomId());
-                } catch (DataAccessException | TransactionException failure) {
-                    throw RoomMessageFailure.dependency(ROOM_MESSAGES_UNAVAILABLE, MYSQL, failure);
-                }
-            });
+            // 房间序号键与账号预约键分属不同的 Redis Cluster 槽。
+            sequence = sequencer.nextSequence(scope.roomId());
         } catch (RuntimeException failure) {
             // 定序失败时消息尚未发往 Kafka，安全释放名额并回滚冷却、预约与回执占位。
             slot.release();
@@ -234,9 +218,21 @@ public class RoomMessageService {
         }
     }
 
-    private static SendAttempt existing(Queued queued, Permit permit) {
+    private SendAttempt existing(Scope scope, Queued queued, Permit permit) {
+        Queued confirmed = queued;
+        if (queued.roomSeq() == null) {
+            var unknown = new RoomMessageFailure(MESSAGE_SUBMISSION_UNKNOWN).withReceipt(queued);
+            Optional<Receipt> receipt;
+            try {
+                receipt = findReceipt(scope, queued.submissionId(), queued.messageId());
+            } catch (RoomMessageFailure unavailable) {
+                throw unknown;
+            }
+            var accepted = receipt.orElseThrow(() -> unknown);
+            confirmed = queued.withAccepted(accepted.roomSeq(), accepted.sentAt());
+        }
         permit.release();
-        return new SendAttempt(queued, CompletableFuture.completedFuture(queued));
+        return new SendAttempt(confirmed, CompletableFuture.completedFuture(confirmed));
     }
 
     private static void settleFailure(Permit permit, Throwable failure) {

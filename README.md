@@ -17,7 +17,7 @@ LiveFlow 是基于 Java 的直播弹幕系统。第一阶段用一个 Spring Boo
 
 Spring Boot 3.5 已结束开源支持，项目使用 Spring Boot 4.1 和对应的 MyBatis-Plus Boot 4 starter。 [Spring Boot 3.5 发布说明](https://spring.io/blog/2026/06/25/spring-boot-3-5-16-available-now/) · [MyBatis-Plus 安装说明](https://baomidou.com/en/getting-started/install/)
 
-当前弹幕使用 V2 链路。HTTP 提交先在 Redis 入口原子定序并校验短期去重，再由幂等 Kafka 生产者直发 `accepted` 主题，Broker 确认后直接返回含正式序号的 202；广播与历史两个独立消费组分别消费 `accepted`，通过 Redis Pub/Sub 转发实时弹幕，写入 MySQL 供浏览器增量补拉与向上翻页。HTTP 认证依赖 MySQL、Redis 和 Flyway。 [弹幕 V2 设计](docs/design/room-messages/v2/design.md)
+当前弹幕使用 V2 链路。HTTP 提交在 Redis 入口完成预约和房间定序，由幂等 Kafka 生产者直发 `accepted` 主题。Broker 确认后返回含正式序号的 `202`。广播组经 Redis Pub/Sub 转发实时弹幕，历史组写入 MySQL，供观众主动查看并按游标向上翻页。HTTP 认证依赖 MySQL、Redis 和 Flyway。 [弹幕 V2 设计](docs/design/room-messages/v2/design.md)
 
 ## 模块设计
 
@@ -35,6 +35,7 @@ Spring Boot 3.5 已结束开源支持，项目使用 Spring Boot 4.1 和对应�
 - [房间存在性缓存方案](docs/design/room/design.md#房间存在性缓存) 定义三实例共享回填、创建后预热和 MySQL 回源保护。
 - [直播间弹幕 V1](docs/design/room-messages/design.md) 定义单实例分发、WebSocket Ticket、HTTP 提交、短期去重，以及显示发送者和秒级本地时间的弹幕列表。
 - [直播间弹幕 V2](docs/design/room-messages/v2/design.md) 定义 Kafka 异步受理、Redis 房间广播、MySQL 历史和发送回执，包含历史容错、向上分页和 Kafka 运行时拆分设计。
+- 历史由观众主动加载。Redis 序号丢失时停写核对，回执和重复提交统一确认，Kafka 消费者可在暂时性退出后重建。 [弹幕回看与故障恢复设计](docs/design/room-messages/v2/history-and-recovery.md)
 - [LiveFlow 三实例部署方案](docs/design/room-messages/v2/deployment-and-operations.md#三实例部署) 定义对等实例、分区接管、连接排空和滚动发布。本地启动仍使用下方现行流程。
 - [单实例限流与弹幕发送熔断设计](docs/design/resilience/design.md) 定义认证限流、弹幕账号 10 秒冷却，以及 Resilience4j 发送熔断和单次提交的目标行为。
 

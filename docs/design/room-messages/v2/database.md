@@ -5,7 +5,7 @@
 历史消费组将 Kafka 正式事件写入 MySQL。历史接口支持最近一页、按序号向前回看和按范围补拉，均按同一房间的 `room_seq` 定位与排序。房间历史状态保存已经成功落库的最大序号，序号之间允许有缺口与毫秒级乱序迟到补写。房间和发送者资料依照现有模块归属，历史保留消息受理时的显示名快照。
 
 此外，MySQL 复用既有主键与唯一索引为 Redis 入口定序提供两项只读兜底（**零 DDL 变更**）：
-1. **房间序号丢键自愈**：当 Redis 房间序号键缺失时，按主键读取 `room_message_history_state.latest_stored_seq`，叠加安全步长（默认 `1000`）重建序号起点。 [房间序号自愈](storage.md#房间序号与丢键自愈)
+1. **序号核对**。Redis 序号受控恢复时，`room_message_history_state.latest_stored_seq` 作为已落库的高水位，结合 Kafka 已受理记录和已核验历史区间确定恢复值。 [房间定序](storage.md#房间序号与受控恢复)
 2. **`PENDING` 回执反查兜底**：当回执查询在 Redis 命中 `pending` 时，按唯一索引 `uk_room_messages_message_id` 查询 `room_messages`（校验 `room_id` 匹配）确认是否已落库。 [回执索引与兜底](storage.md#回执索引与兜底)
 
 [事件契约](event-contract.md#正式弹幕事件) · [历史接口](api.md#查询历史) · [房间数据库](../../room/database.md)

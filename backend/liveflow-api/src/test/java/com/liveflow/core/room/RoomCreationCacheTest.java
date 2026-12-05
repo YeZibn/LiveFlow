@@ -1,6 +1,8 @@
 package com.liveflow.core.room;
 
 import com.liveflow.core.room.mapper.RoomMapper;
+import com.liveflow.core.room.message.RoomMessagePorts.Sequencer;
+import com.liveflow.core.room.service.RoomDetailsStore;
 import com.liveflow.core.room.service.RoomExistenceStore;
 import com.liveflow.core.room.service.RoomService;
 import java.time.LocalDateTime;
@@ -25,15 +27,18 @@ class RoomCreationCacheTest {
     private final RoomExistenceStore existence = mock(RoomExistenceStore.class);
     private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     private final SimpleTransactionStatus transaction = new SimpleTransactionStatus();
-    private final RoomService rooms = new RoomService(mapper, existence, transactions);
+    private final Sequencer sequencer = mock(Sequencer.class);
+    private final RoomService rooms = new RoomService(mapper, existence,
+            RoomDetailsStore.direct(mapper), sequencer, transactions);
 
     @Test
     void publishesTheFinalUuidAfterTheTransactionCommits() {
         prepareCreate();
         var created = rooms.create(42, "直播间");
         assertThat(RoomUuid.isCanonical(created.roomId())).isTrue();
-        var order = inOrder(transactions, existence);
+        var order = inOrder(transactions, sequencer, existence);
         order.verify(transactions).commit(transaction);
+        order.verify(sequencer).initializeCreatedRoom(created.roomId());
         order.verify(existence).warmCreated(created.roomId());
     }
 
@@ -43,7 +48,7 @@ class RoomCreationCacheTest {
         when(mapper.find(42)).thenReturn(new RoomMapper.Row(42, null, null, null));
         assertThatThrownBy(() -> rooms.create(42, "直播间")).isInstanceOf(org.springframework.dao.DataAccessException.class);
         inOrder(transactions).verify(transactions).rollback(transaction);
-        verifyNoInteractions(existence);
+        verifyNoInteractions(existence, sequencer);
     }
 
     @Test
@@ -51,7 +56,7 @@ class RoomCreationCacheTest {
         prepareCreate();
         doThrow(new TransactionSystemException("test")).when(transactions).commit(transaction);
         assertThatThrownBy(() -> rooms.create(42, "直播间")).isInstanceOf(TransactionSystemException.class);
-        verifyNoInteractions(existence);
+        verifyNoInteractions(existence, sequencer);
     }
 
     private void prepareCreate() {

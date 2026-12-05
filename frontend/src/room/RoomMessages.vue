@@ -9,13 +9,14 @@ const props = defineProps<{
 }>()
 
 const { state, connectionError, messages, content, submitting, canSend, feedback, failed, reconnect, send,
-  syncing, syncFeedback, cooldownSeconds, showSubmissionActions, pendingContent, canCheckReceipt,
+  cooldownSeconds, showSubmissionActions, pendingContent, canCheckReceipt,
   checkingReceipt, checkReceipt, dismissSubmission, isReading, olderStatus, hasNewMessages,
-  canFollowFromBottom, beginReading, endReading, loadOlder } =
+  canFollowFromBottom, beginReading, endReading, loadOlder: requestOlder } =
   useRoomMessages(props.roomId, props.withSession)
 const log = ref<HTMLElement>()
 const LOAD_EARLIER_DISTANCE = 48
 let lastScrollTop = 0
+let requestAnchors: ReturnType<typeof visibleAnchors> | undefined
 const formatter = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 })
@@ -25,7 +26,7 @@ const stateName = { connecting: '连接中', ready: '已连接', reconnecting: '
 watch(messages, async updated => {
   const node = log.value
   if (!node) return
-  const anchors = isReading.value ? visibleAnchors(node) : []
+  const anchors = isReading.value ? requestAnchors ?? visibleAnchors(node) : []
   await nextTick()
   if (log.value !== node || messages.value !== updated) return
   if (!isReading.value) {
@@ -34,10 +35,22 @@ watch(messages, async updated => {
   }
 
   const rendered = Array.from(node.querySelectorAll<HTMLElement>('li[data-message-id]'))
-  for (const anchor of anchors) {
-    // 持久记录纠正消息 ID 时，优先把同一序号留在原位，其次保留相邻可见项。
-    const row = rendered.find(item => item.dataset.messageId === anchor.id)
+  const anchor = anchors[0]
+  if (anchor) {
+    let row = rendered.find(item => item.dataset.messageId === anchor.id)
       ?? rendered.find(item => item.dataset.roomSeq === anchor.sequence)
+    if (!row && anchor.sequence) {
+      const target = BigInt(anchor.sequence)
+      let nearest: bigint | undefined
+      for (const candidate of rendered) {
+        const sequence = BigInt(candidate.dataset.roomSeq!)
+        const distance = sequence < target ? target - sequence : sequence - target
+        if (nearest === undefined || distance < nearest) {
+          nearest = distance
+          row = candidate
+        }
+      }
+    }
     if (row) {
       const offset = row.getBoundingClientRect().top - node.getBoundingClientRect().top
       scrollTo(node, node.scrollTop + offset - anchor.offset)
@@ -89,16 +102,30 @@ function onScroll() {
   if (!node || node.scrollTop === lastScrollTop) return
   const movingUp = node.scrollTop < lastScrollTop
   lastScrollTop = node.scrollTop
-  if (isNearBottom(node)) {
+  if (movingUp && node.scrollTop <= LOAD_EARLIER_DISTANCE && olderStatus.value === 'idle') {
+    void loadOlder()
+  } else if (isNearBottom(node)) {
     if (canFollowFromBottom.value) endReading()
-    return
+  } else {
+    beginReading()
   }
-  beginReading()
-  if (movingUp && node.scrollTop <= LOAD_EARLIER_DISTANCE && olderStatus.value === 'idle') void loadOlder()
+}
+
+async function loadOlder() {
+  const node = log.value
+  if (!node || olderStatus.value === 'loading') return
+  const anchors = visibleAnchors(node)
+  requestAnchors = anchors
+  try {
+    await requestOlder()
+  } finally {
+    if (requestAnchors === anchors) requestAnchors = undefined
+  }
 }
 
 /** 将列表恢复到跟随最新消息的位置。 */
 async function jumpToLatest() {
+  requestAnchors = undefined
   endReading()
   await nextTick()
   const node = log.value
@@ -128,9 +155,6 @@ function handleEnter(event: KeyboardEvent) {
         </p>
       </div>
       <p v-if="connectionError" class="feedback" role="status">{{ connectionError }}</p>
-      <p v-else-if="syncing || syncFeedback" class="feedback" role="status">
-        {{ syncing ? '正在同步弹幕…' : syncFeedback }}
-      </p>
       <button v-if="state === 'offline' || state === 'reconnecting'" class="ui-button reconnect"
         type="button" @click="reconnect">重连</button>
     </header>
@@ -138,25 +162,23 @@ function handleEnter(event: KeyboardEvent) {
     <div class="message-area">
       <div ref="log" class="message-log" role="log" aria-label="直播间弹幕"
         :aria-live="isReading ? 'off' : 'polite'" tabindex="0" @scroll="onScroll">
+        <div class="older">
+          <p v-if="olderStatus === 'end' && messages.length" class="feedback" role="status">没有更早的弹幕</p>
+          <button v-else-if="olderStatus !== 'end'" type="button" class="ui-button reconnect"
+            :disabled="olderStatus === 'loading'" @click="loadOlder">
+            {{ olderStatus === 'loading' ? '正在加载…' : olderStatus === 'error' ? '重试加载历史' : '查看历史' }}
+          </button>
+        </div>
         <p v-if="messages.length === 0" class="empty">
-          {{ state === 'ready' ? '还没有弹幕' : '连接后即可接收弹幕' }}
+          {{ olderStatus === 'end' ? '暂无可查看的历史弹幕' : state === 'ready' ? '还没有弹幕' : '连接后即可接收弹幕' }}
         </p>
-        <template v-else>
-          <div class="older">
-            <p v-if="olderStatus === 'end'" class="feedback" role="status">没有更早的弹幕</p>
-            <button v-else type="button" class="ui-button reconnect" :disabled="olderStatus === 'loading'"
-              @click="loadOlder">
-              {{ olderStatus === 'loading' ? '正在加载…' : olderStatus === 'error' ? '重试加载更早弹幕' : '加载更早' }}
-            </button>
-          </div>
-          <ol>
-            <li v-for="item in messages" :key="item.messageId" :data-message-id="item.messageId"
-              :data-room-seq="item.roomSeq">
-              <time :datetime="item.sentAt">{{ formatter.format(new Date(item.sentAt)) }}</time>
-              <span class="line"><strong>{{ item.senderName }}</strong>：{{ item.content }}</span>
-            </li>
-          </ol>
-        </template>
+        <ol v-else>
+          <li v-for="item in messages" :key="item.messageId" :data-message-id="item.messageId"
+            :data-room-seq="item.roomSeq">
+            <time :datetime="item.sentAt">{{ formatter.format(new Date(item.sentAt)) }}</time>
+            <span class="line"><strong>{{ item.senderName }}</strong>：{{ item.content }}</span>
+          </li>
+        </ol>
       </div>
       <button v-if="isReading" class="ui-button latest" type="button" @click="jumpToLatest">
         {{ hasNewMessages ? '查看新消息' : '回到最新' }}

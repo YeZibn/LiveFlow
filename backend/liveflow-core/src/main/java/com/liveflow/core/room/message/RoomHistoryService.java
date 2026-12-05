@@ -157,16 +157,6 @@ public class RoomHistoryService {
     }
 
     /**
-     * 读取指定房间已落库的最大序号，供 Redis 序号键丢失自愈使用。
-     * @param roomId 规范房间 UUID
-     * @return 最大落库序号，房间从未写入时返回 0
-     */
-    public long latestStoredSeq(String roomId) {
-        State state = mapper.state(roomId);
-        return state == null ? 0L : state.latestStoredSeq();
-    }
-
-    /**
      * 按唯一消息 ID 反查已落库历史，供不确定态回执兜底使用。
      * @param roomId 规范房间 UUID
      * @param messageId 预约时生成的正式消息 UUID

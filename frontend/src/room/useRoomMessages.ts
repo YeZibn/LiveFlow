@@ -2,26 +2,18 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef,
 import { ApiRequestError } from '../api/requestJson'
 import type { WithSession } from '../auth/useAuth'
 import { decodeRoomFrame, openRoomSocket, requestMessageReceipt, requestRoomHistory, requestRoomTicket, sendRoomMessage,
-  unknownSubmissionReceipt, type MessageSubmission, type RoomMessage, type SubmissionReceiptReference } from './roomMessagesClient'
+  MAX_ROOM_SEQUENCE, unknownSubmissionReceipt, type MessageSubmission, type RoomMessage, type SubmissionReceiptReference } from './roomMessagesClient'
 
 const RECONNECT_DELAYS = [500, 1200, 3000]
 const RECENT_WINDOW_LIMIT = 50
-const HISTORY_RETRY_DELAYS = [250, 500, 1000, 2000]
-
-interface HistoryRefresh {
-  inFlight: boolean
-  queued: boolean
-  failures: number
-  timer?: number
-}
 
 interface ReadingHistory {
   messages: RoomMessage[]
   /** 回看开始时最晚的一条。更晚的消息只进入最近窗口。 */
   head: bigint
-  before: string | null
+  before?: string
   status: 'idle' | 'loading' | 'error' | 'end'
-  loadedOlder: boolean
+  loaded: boolean
 }
 
 interface PendingSubmission {
@@ -48,20 +40,17 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     const latest = recent.value.at(-1)
     return !!reading.value && !!latest && BigInt(latest.roomSeq) > reading.value.head
   })
-  const canFollowFromBottom = computed(() => !!reading.value && !reading.value.loadedOlder && !hasNewMessages.value)
+  const canFollowFromBottom = computed(() => !!reading.value && !reading.value.loaded && reading.value.status !== 'loading' && !hasNewMessages.value)
   const content = ref('')
   const submitting = ref(false)
   const feedback = ref('')
   const cooldownSeconds = ref(0)
   const failed = ref(false)
-  const syncFeedback = ref('')
-  const syncing = ref(false)
   const showSubmissionActions = ref(false)
   const pending = ref<PendingSubmission>()
   const pendingContent = computed(() => pending.value?.unknown ? pending.value.body.content : '')
   const canCheckReceipt = computed(() => pending.value?.receipt !== undefined)
   const checkingReceipt = ref(false)
-  let historyRefresh: HistoryRefresh | undefined
   let receiptExpiry: number | undefined
   let cooldownTimer: number | undefined
   let socket: WebSocket | undefined
@@ -83,7 +72,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     generation++
     window.clearTimeout(readyTimer)
     window.clearTimeout(reconnectTimer)
-    cancelHistory()
     endReading()
     window.clearTimeout(cooldownTimer)
     clearPending()
@@ -117,7 +105,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   /** @returns 申请票据，注册当前连接的生命周期及消息回调 */
   async function connect() {
     const attempt = ++generation
-    cancelHistory()
     window.clearTimeout(readyTimer)
     window.clearTimeout(reconnectTimer)
     socket?.close()
@@ -152,11 +139,7 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
         if (frame.type === 'ready') {
           window.clearTimeout(readyTimer)
           retries = 0
-          if (state.value !== 'ready') {
-            state.value = 'ready'
-            historyRefresh = { inFlight: false, queued: false, failures: 0 }
-            refreshHistory()
-          }
+          state.value = 'ready'
         } else if (frame.type === 'error') {
           connectionError.value = frame.message
           connection.close()
@@ -165,15 +148,12 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
             receiveLiveMessages([frame])
           } else if (frame.type === 'messages') {
             receiveLiveMessages(frame.items)
-          } else if (frame.type === 'resync_required') {
-            refreshHistory()
           }
         }
       }
       connection.onclose = () => {
         if (!current(attempt, connection)) return
         socket = undefined
-        cancelHistory()
         window.clearTimeout(readyTimer)
         scheduleReconnect(attempt)
       }
@@ -200,32 +180,23 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   }
 
   function receiveLiveMessages(incoming: RoomMessage[]) {
-    mergeIntoReading(incoming, false)
-    recent.value = mergeMessages(recent.value, incoming, false, RECENT_WINDOW_LIMIT)
+    const current = recent.value
+    const merged = mergeMessages(current, incoming)
+    const window = merged.length > RECENT_WINDOW_LIMIT ? merged.slice(-RECENT_WINDOW_LIMIT) : merged
+    if (window.length !== current.length || window.some((item, index) => item !== current[index])) recent.value = window
   }
 
-  /** 将实时或快照中的记录合入当前回看范围。 */
-  function mergeIntoReading(incoming: RoomMessage[], persisted: boolean) {
-    const view = reading.value
-    if (!view || incoming.length === 0) return
-    const first = BigInt(view.messages[0].roomSeq)
-    const visibleRange = incoming.filter(item => {
-      const sequence = BigInt(item.roomSeq)
-      return sequence >= first && sequence <= view.head
-    })
-    view.messages = mergeMessages(view.messages, visibleRange, persisted)
-  }
-
-  /** 冻结当前列表的阅读范围，首次向上查询用实际显示的最小序号。 */
+  /** 离开底部时冻结可见列表，直到观众主动打开持久历史。 */
   function beginReading() {
-    if (reading.value || recent.value.length === 0) return
+    if (reading.value) return
     const displayed = recent.value
+    const latest = displayed.at(-1)
+    const head = latest ? BigInt(latest.roomSeq) : 0n
     reading.value = shallowReactive<ReadingHistory>({
       messages: displayed,
-      head: BigInt(displayed.at(-1)!.roomSeq),
-      before: displayed[0].roomSeq,
+      head,
       status: 'idle',
-      loadedOlder: false,
+      loaded: false,
     })
   }
 
@@ -241,129 +212,40 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   async function loadOlder() {
     beginReading()
     const view = reading.value
-    if (!view || view.before === null || view.status === 'loading') return
+    if (!view || view.status === 'end' || view.status === 'loading') return
+    const firstPage = !view.loaded
+    if (firstPage && view.status === 'idle') {
+      const latest = recent.value.at(-1)
+      const head = latest ? BigInt(latest.roomSeq) : 0n
+      if (head > 0n && head < MAX_ROOM_SEQUENCE) view.before = String(head + 1n)
+    }
     const beforeSeq = view.before
     view.status = 'loading'
     try {
       const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId, { beforeSeq }))
       // 连接重建不影响历史 GET，只有退出回看或更换房间会作废本次结果。
       if (view !== reading.value) return
-      view.messages = mergeMessages(view.messages, page.items, true)
-      view.before = page.nextBeforeSeq
-      if (page.items.length > 0) view.loadedOlder = true
-      view.status = view.before === null ? 'end' : 'idle'
+      view.messages = firstPage ? page.items : mergeMessages(view.messages, page.items)
+      view.before = page.nextBeforeSeq ?? undefined
+      view.loaded = true
+      view.status = page.nextBeforeSeq === null ? 'end' : 'idle'
     } catch {
       if (view === reading.value) view.status = 'error'
     }
   }
 
-  /**
-   * 以消息 ID 和房间序号合并，保持两种唯一标识与房间顺序。
-   * @param existing 当前窗口或回看的消息
-   * @param incoming 当前实时帧或历史返回的消息
-   * @param persisted 历史记录具有权威性，可以替换冲突的实时记录
-   * @param limit 最近窗口的条数上限，回看累积用户主动加载的页
-   * @returns 合并后的升序列表，无可见变化时复用原列表
-   */
-  function mergeMessages(existing: RoomMessage[], incoming: RoomMessage[], persisted: boolean, limit?: number) {
-    if (incoming.length === 0) return existing
-    const bySequence = new Map(existing.map(message => [message.roomSeq, message]))
-    const byId = new Map(existing.map(message => [message.messageId, message]))
-    let changed = false
+  /** 两种唯一键均去重，保留房间序号顺序。 */
+  function mergeMessages(existing: RoomMessage[], incoming: RoomMessage[]) {
+    const sequences = new Set(existing.map(message => message.roomSeq))
+    const ids = new Set(existing.map(message => message.messageId))
+    const merged = [...existing]
     for (const item of incoming) {
-      const sameSequence = bySequence.get(item.roomSeq)
-      const sameId = byId.get(item.messageId)
-      if (sameSequence || sameId) {
-        if (!persisted) continue
-        if (sameSequence === sameId && sameId?.senderName === item.senderName
-          && sameId.content === item.content && sameId.sentAt === item.sentAt) continue
-        // 一条历史消息可能同时与两个不同的实时项撞键，移除各自的两个索引。
-        for (const match of new Set([sameSequence, sameId])) {
-          if (match) {
-            bySequence.delete(match.roomSeq)
-            byId.delete(match.messageId)
-          }
-        }
-      }
-      bySequence.set(item.roomSeq, item)
-      byId.set(item.messageId, item)
-      changed = true
+      if (sequences.has(item.roomSeq) || ids.has(item.messageId)) continue
+      sequences.add(item.roomSeq)
+      ids.add(item.messageId)
+      merged.push(item)
     }
-    if (!changed) return existing
-    const merged = Array.from(bySequence.values()).sort((a, b) => BigInt(a.roomSeq) < BigInt(b.roomSeq) ? -1 : 1)
-    const visible = limit === undefined ? merged : merged.slice(-limit)
-    // 窗口外的迟到项被裁剪时无需重新渲染，避免打断正在上翻的读者。
-    return visible.length !== existing.length || visible.some((item, index) => item !== existing[index])
-      ? visible
-      : existing
-  }
-
-  /** 连接换代或退出时作废计时器和在途响应，历史回调不能写入新连接。 */
-  function cancelHistory() {
-    window.clearTimeout(historyRefresh?.timer)
-    historyRefresh = undefined
-    syncing.value = false
-    syncFeedback.value = ''
-  }
-
-  /** 将多次同步提示合并成一个请求，已在途时最多保留一次后续刷新。 */
-  function refreshHistory() {
-    const refresh = historyRefresh
-    if (!refresh) return
-    if (!refresh.inFlight && refresh.timer === undefined) refresh.failures = 0
-    refresh.queued = true
-    scheduleHistory(refresh, 0)
-  }
-
-  /**
-   * @param refresh 当前连接的历史查询状态
-   * @param delay 开始下次 GET 前等待的毫秒数
-   */
-  function scheduleHistory(refresh: HistoryRefresh, delay: number) {
-    if (refresh !== historyRefresh || refresh.inFlight || refresh.timer !== undefined || !refresh.queued) return
-    refresh.timer = window.setTimeout(() => {
-      refresh.timer = undefined
-      if (refresh === historyRefresh) void synchronize(refresh)
-    }, delay)
-  }
-
-  /**
-   * 同步房间历史（首次进房、重连就绪与订阅恢复复用同一套逻辑）：
-   * 仅发起单次 limit=50 的最近历史快照查询，期间继续接收实时帧；
-   * 返回后以 MySQL 持久快照为权威基准，合并晚于快照上界的新到实时弹幕，再裁至最新 50 条。
-   * @param refresh 发起本轮查询的连接状态，用对象身份隔离迟到响应
-   */
-  async function synchronize(refresh: HistoryRefresh) {
-    refresh.queued = false
-    refresh.inFlight = true
-    syncing.value = true
-    let delay = 0
-    try {
-      const page = await withSession(sessionId =>
-        requestRoomHistory(sessionId, roomId, { limit: RECENT_WINDOW_LIMIT }))
-      if (refresh !== historyRefresh) return
-      const snapshotUpper = BigInt(page.throughSeq)
-      const newerLive = recent.value.filter(item => BigInt(item.roomSeq) > snapshotUpper)
-      mergeIntoReading(page.items, true)
-      recent.value = mergeMessages(newerLive, page.items, true, RECENT_WINDOW_LIMIT)
-      refresh.failures = 0
-      syncFeedback.value = ''
-    } catch (failure) {
-      if (refresh !== historyRefresh) return
-      syncFeedback.value = '暂时无法读取历史弹幕，仍可接收实时消息。'
-      const transient = failure instanceof ApiRequestError && (failure.status === 0 || failure.status >= 500)
-      const retryDelay = transient ? HISTORY_RETRY_DELAYS[refresh.failures++] : undefined
-      if (retryDelay !== undefined) {
-        refresh.queued = true
-        delay = retryDelay
-      }
-    } finally {
-      if (refresh === historyRefresh) {
-        refresh.inFlight = false
-        syncing.value = false
-        scheduleHistory(refresh, delay)
-      }
-    }
+    return merged.sort((a, b) => BigInt(a.roomSeq) < BigInt(b.roomSeq) ? -1 : 1)
   }
 
   /** @returns 校验草稿、创建本次标识并至多发出一个发送 POST */
@@ -514,7 +396,7 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   }
 
   return { state, connectionError, messages, content, submitting, canSend, feedback, failed, reconnect, send,
-    syncing, syncFeedback, cooldownSeconds, showSubmissionActions, pendingContent, canCheckReceipt,
+    cooldownSeconds, showSubmissionActions, pendingContent, canCheckReceipt,
     checkingReceipt, checkReceipt, dismissSubmission, isReading, olderStatus, hasNewMessages,
     canFollowFromBottom, beginReading, endReading, loadOlder }
 }

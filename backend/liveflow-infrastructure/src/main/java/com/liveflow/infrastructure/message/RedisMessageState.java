@@ -15,10 +15,8 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.LongSupplier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
@@ -31,19 +29,19 @@ import static com.liveflow.core.room.message.RoomMessageFailure.Code.*;
 import static com.liveflow.infrastructure.resilience.RateLimitMetrics.Outcome.*;
 import static com.liveflow.infrastructure.resilience.RateLimitMetrics.Policy.ROOM_MESSAGES;
 
-/** Redis 预约、回执索引与房间序号自愈存储。 */
+/** Redis 预约、回执索引与房间序号存储。 */
 @Repository
 public class RedisMessageState implements Admission, Sequencer, Receipts {
     private static final DefaultRedisScript<List> CLAIM = script("claim-message", List.class);
     private static final DefaultRedisScript<Long> CONFIRM = script("confirm-message", Long.class);
     private static final DefaultRedisScript<Long> ROLLBACK = script("rollback-claim", Long.class);
-    private static final DefaultRedisScript<Long> NEXT_SEQ = script("next-room-seq", Long.class);
-    private static final DefaultRedisScript<Long> INIT_AND_NEXT_SEQ = script("init-and-next-room-seq", Long.class);
+    private static final DefaultRedisScript<String> NEXT_SEQ = script("next-room-seq", String.class);
+    private static final DefaultRedisScript<Long> CACHE_RECEIPT = script("cache-accepted-receipt", Long.class);
+    private static final String MAX_SEQUENCE = Long.toString(RoomEvents.MAX_SEQUENCE);
 
     private final StringRedisTemplate redis;
     private final String prefix;
     private final String cooldownMillis;
-    private final long sequenceRecoveryGap;
     private final RateLimitMetrics metrics;
     private final Counter writebackFailures;
 
@@ -53,22 +51,16 @@ public class RedisMessageState implements Admission, Sequencer, Receipts {
      * @param metrics 限流裁决延迟与结果指标
      * @param registry 预约状态写回失败计数器注册表
      * @param environment 部署环境前缀，用于在共享 Redis 中隔离多套环境
-     * @param sequenceRecoveryGap 房间序号键丢失时基于 MySQL 水位叠加的安全步长（默认 1000）
      */
     public RedisMessageState(StringRedisTemplate redis, RateLimitSettings settings, RateLimitMetrics metrics,
             MeterRegistry registry,
-            @Value("${liveflow.room-messages.v2.environment:local}") String environment,
-            @Value("${liveflow.room-messages.v2.sequence-recovery-gap:1000}") long sequenceRecoveryGap) {
+            @Value("${liveflow.room-messages.v2.environment:local}") String environment) {
         if (!environment.matches("[A-Za-z0-9_-]{1,32}")) {
             throw new IllegalArgumentException("弹幕 Redis 命名无效");
-        }
-        if (sequenceRecoveryGap < 1) {
-            throw new IllegalArgumentException("房间序号自愈步长必须为正数");
         }
         this.redis = redis;
         this.prefix = environment + ":liveflow:rooms:";
         this.cooldownMillis = Integer.toString(settings.roomCooldownMillis());
-        this.sequenceRecoveryGap = sequenceRecoveryGap;
         this.metrics = metrics;
         this.writebackFailures = registry.counter("liveflow.room.messages.reservation.writeback.failures");
     }
@@ -95,7 +87,7 @@ public class RedisMessageState implements Admission, Sequencer, Receipts {
             return Optional.of(base.withAccepted(entries.get(5).toString(), entries.get(6).toString()));
         }
         if ("PENDING".equals(entries.get(2))) {
-            throw new RoomMessageFailure(MESSAGE_SUBMISSION_UNKNOWN).withReceipt(base);
+            return Optional.of(base);
         }
         throw unavailable(null);
     }
@@ -133,8 +125,7 @@ public class RedisMessageState implements Admission, Sequencer, Receipts {
                 metrics.record(ROOM_MESSAGES, LIMITED, started);
                 throw new RoomMessageFailure(MESSAGE_RATE_LIMITED, retryAfter(result.get(1)));
             }
-            case "PENDING" -> throw new RoomMessageFailure(MESSAGE_SUBMISSION_UNKNOWN)
-                    .withReceipt(queued(result.get(1), result.get(2), result.get(3)));
+            case "PENDING" -> new Reservation(queued(result.get(1), result.get(2), result.get(3)), null, null);
             default -> {
                 metrics.record(ROOM_MESSAGES, UNAVAILABLE, started);
                 throw unavailable(null);
@@ -164,44 +155,22 @@ public class RedisMessageState implements Admission, Sequencer, Receipts {
                 reservation.queued().submissionId().toString(), reservation.leaseId().toString());
     }
 
-    /**
-     * 为房间分配下一个严格递增的正整数序号，分两阶段兼顾性能与 Redis 丢键自愈：
-     * 1. 热路径（next-room-seq.lua）：序号键存在时直接 INCR 返回，仅需 1 次 Redis RTT。
-     * 2. 自愈路径（返回 -1 即 MISS）：回调加载 MySQL 历史最大落库序号。
-     *    新房（水位为 0）以 0 为基准；已有历史则叠加 sequenceRecoveryGap（默认 1000），
-     *    跳过可能仍在 Kafka 队列中尚未落库的在途消息，再通过 SET NX + INCR 无锁初始化，
-     *    保证多实例并发自愈时不会覆盖已被其他实例递增的值。
-     */
     @Override
-    public long nextSequence(String roomId, LongSupplier latestStoredSeqLoader) {
-        String key = sequenceKey(roomId);
-        Long next;
-        try {
-            next = redis.execute(NEXT_SEQ, List.of(key));
-        } catch (DataAccessException failure) {
-            throw unavailable(failure);
-        }
-        if (next != null && next > 0) {
-            if (next > RoomEvents.MAX_SEQUENCE) throw unavailable(null);
-            return next;
-        }
-        if (next == null || next != -1L) {
-            throw unavailable(null);
-        }
+    public void initializeCreatedRoom(String roomId) {
+        if (redis.opsForValue().setIfAbsent(sequenceKey(roomId), "0") == null) throw unavailable(null);
+    }
 
-        // 序号键缺失时从 MySQL 最大落库序号无锁自愈，叠加安全步长避开在途未落库消息。
-        long latestStored = latestStoredSeqLoader.getAsLong();
-        long base = latestStored == 0L ? 0L : Math.addExact(latestStored, sequenceRecoveryGap);
-        Long initialized;
+    @Override
+    public long nextSequence(String roomId) {
+        String next;
         try {
-            initialized = redis.execute(INIT_AND_NEXT_SEQ, List.of(key), Long.toString(base));
+            next = redis.execute(NEXT_SEQ, List.of(sequenceKey(roomId)), MAX_SEQUENCE);
         } catch (DataAccessException failure) {
             throw unavailable(failure);
         }
-        if (initialized == null || initialized < 1 || initialized > RoomEvents.MAX_SEQUENCE) {
-            throw unavailable(null);
-        }
-        return initialized;
+        // 单房间缺键、非法值或序号耗尽不计为整套 Redis 的调用故障。
+        if (next == null) throw new RoomMessageFailure(ROOM_MESSAGES_UNAVAILABLE);
+        return Long.parseLong(next);
     }
 
     @Override
@@ -226,13 +195,8 @@ public class RedisMessageState implements Admission, Sequencer, Receipts {
 
     @Override
     public void cacheAccepted(Scope scope, Receipt receipt) {
-        String key = receiptKey(scope, receipt.submissionId());
-        if (Boolean.TRUE.equals(redis.hasKey(key))) {
-            redis.opsForHash().putAll(key, Map.of(
-                    "status", "accepted",
-                    "roomSeq", receipt.roomSeq(),
-                    "sentAt", receipt.sentAt()));
-        }
+        redis.execute(CACHE_RECEIPT, List.of(receiptKey(scope, receipt.submissionId())),
+                receipt.submissionId().toString(), receipt.messageId().toString(), receipt.roomSeq(), receipt.sentAt());
     }
 
     /** @return 房间实时广播使用的 Redis Pub/Sub 频道 */

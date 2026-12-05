@@ -87,7 +87,6 @@ liveflow:
     v2:
       accepting: ${LIVEFLOW_ROOM_MESSAGES_ACCEPTING:true}
       partitions: ${LIVEFLOW_ROOM_MESSAGES_PARTITIONS:6}
-      sequence-recovery-gap: ${LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP:1000}
       block-cache-millis: ${LIVEFLOW_ROOM_MESSAGES_BLOCK_CACHE_MILLIS:1500}
       group-session-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS:10000}
       group-heartbeat-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_HEARTBEAT_MILLIS:2000}

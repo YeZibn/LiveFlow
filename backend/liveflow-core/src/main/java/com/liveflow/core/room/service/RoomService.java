@@ -2,13 +2,15 @@ package com.liveflow.core.room.service;
 
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.room.mapper.RoomMapper;
+import com.liveflow.core.room.message.RoomMessagePorts.Sequencer;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.dao.DuplicateKeyException;
@@ -22,6 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class RoomService {
 
+    private static final Logger LOG = LoggerFactory.getLogger(RoomService.class);
     private static final Pattern EDGE_WHITESPACE = Pattern.compile("(?U)\\A\\s+|\\s+\\z");
     private static final Pattern OWNER_KEY = Pattern.compile("'(?:[^']+\\.)?uk_rooms_owner_user_id'$");
 
@@ -30,29 +33,22 @@ public class RoomService {
     private final RoomMapper rooms;
     private final RoomExistenceStore existence;
     private final RoomDetailsStore details;
+    private final Sequencer sequencer;
     private final TransactionTemplate transaction;
 
     /**
      * @param rooms 房间数据访问 Mapper
      * @param existence 房间存在性读取及提交后预热
-     * @param transactionManager MySQL 事务管理器
-     */
-    public RoomService(RoomMapper rooms, RoomExistenceStore existence, PlatformTransactionManager transactionManager) {
-        this(rooms, existence, RoomDetailsStore.direct(rooms), transactionManager);
-    }
-
-    /**
-     * @param rooms 房间数据访问 Mapper
-     * @param existence 房间存在性读取及提交后预热
      * @param details 房间详情共享缓存存储
+     * @param sequencer 新房间的弹幕计数器
      * @param transactionManager MySQL 事务管理器
      */
-    @Autowired
     public RoomService(RoomMapper rooms, RoomExistenceStore existence, RoomDetailsStore details,
-            PlatformTransactionManager transactionManager) {
+            Sequencer sequencer, PlatformTransactionManager transactionManager) {
         this.rooms = rooms;
         this.existence = existence;
         this.details = details;
+        this.sequencer = sequencer;
         this.transaction = new TransactionTemplate(transactionManager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
@@ -153,7 +149,12 @@ public class RoomService {
             // UUID 冲突的事务已经回滚。重试生成新 UUID，并开启一笔独立事务。
             created = insertRoom(ownerUserId, normalized);
         }
-        // TransactionTemplate 已确认提交，只有最终获胜的 UUID 可以发布正缓存。
+        // 只在确认本次创建事务已提交后尝试初始化。
+        try {
+            sequencer.initializeCreatedRoom(created.roomId());
+        } catch (RuntimeException failure) {
+            LOG.warn("新房间弹幕计数器初始化结果不明，缺键时需核对后恢复，roomId={}", created.roomId(), failure);
+        }
         existence.warmCreated(created.roomId());
         try {
             RoomMapper.DetailsRow row = rooms.findDetails(created.roomId());

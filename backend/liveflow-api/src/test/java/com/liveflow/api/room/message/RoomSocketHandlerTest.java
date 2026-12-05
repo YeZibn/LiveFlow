@@ -301,10 +301,12 @@ class RoomSocketHandlerTest {
         var metrics = new SimpleMeterRegistry();
         var callback = new AtomicReference<Consumer<RoomEvents.Message>>();
         var subscribed = new AtomicReference<Runnable>();
+        var disconnected = new AtomicReference<Runnable>();
         var registered = new CountDownLatch(1);
-        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
+        RoomMessageBroadcast broadcast = (id, events, ready, connectionLost) -> {
             callback.set(events);
             subscribed.set(ready);
+            disconnected.set(connectionLost);
             registered.countDown();
             return () -> {};
         };
@@ -327,7 +329,7 @@ class RoomSocketHandlerTest {
             if (type.equals("ready")) {
                 slowReady.countDown();
             } else if (type.equals("resync_required")) {
-                slowEvents.add("resync_required");
+                slowEvents.add(type);
             } else {
                 String content = frame.get("content").asString();
                 if (content.equals("m1")) {
@@ -352,7 +354,8 @@ class RoomSocketHandlerTest {
 
             callback.get().accept(msg(1, "m1"));
             assertThat(slowFirstWrite.await(2, TimeUnit.SECONDS)).isTrue();
-            // 队头先排入不可丢弃控制帧 resync_required，随后涌入 10 条弹幕触发高水位淘汰
+            disconnected.get().run();
+            callback.get().accept(msg(2, "missed while disconnected"));
             subscribed.get().run();
             for (int i = 2; i <= 11; i++) {
                 callback.get().accept(msg(i, "m" + i));
@@ -367,7 +370,7 @@ class RoomSocketHandlerTest {
                 if (item.equals("m11")) break;
             }
             assertThat(closed.poll(150, TimeUnit.MILLISECONDS)).isNull();
-            assertThat(received).containsExactly("m1", "resync_required", "m7", "m8", "m9", "m10", "m11");
+            assertThat(received).containsExactly("m1", "m7", "m8", "m9", "m10", "m11");
             assertThat(metrics.counter("liveflow.room.ws.dropped.messages", "reason", "overflow").count()).isEqualTo(5.0);
         } finally {
             releaseSlow.countDown();
@@ -439,71 +442,6 @@ class RoomSocketHandlerTest {
             handler.handleMessage(next, new TextMessage("{\"type\":\"auth\",\"ticket\":\"next\"}"));
             assertThat(nextReady.await(2, TimeUnit.SECONDS)).isTrue();
         } finally {
-            handler.stop();
-        }
-    }
-
-    @Test
-    void closesConnectionWithServiceOverloadWhenControlFramesFillQueue() throws Exception {
-        var ticketService = mock(RoomTicketService.class);
-        var roomId = UUID.randomUUID().toString();
-        when(ticketService.redeem("slow")).thenReturn(new Binding(1, UUID.randomUUID(), roomId));
-        var metrics = new SimpleMeterRegistry();
-        var callback = new AtomicReference<Consumer<RoomEvents.Message>>();
-        var subscribed = new AtomicReference<Runnable>();
-        var registered = new CountDownLatch(1);
-        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
-            callback.set(events);
-            subscribed.set(ready);
-            registered.countDown();
-            return () -> {};
-        };
-        var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                metrics, json,
-                8, 4, 2, 5, 15, 5000, 0, 20, 16384, 1, 2, 10);
-
-        var slow = mock(WebSocketSession.class);
-        when(slow.getId()).thenReturn("slow");
-        when(slow.isOpen()).thenReturn(true);
-        var slowReady = new CountDownLatch(1);
-        var slowFirstWrite = new CountDownLatch(1);
-        var releaseSlow = new CountDownLatch(1);
-        var closed = new LinkedBlockingQueue<CloseStatus>();
-
-        doAnswer(call -> {
-            var frame = json.readTree(((TextMessage) call.getArgument(0)).getPayload());
-            if (frame.get("type").asString().equals("ready")) {
-                slowReady.countDown();
-            } else {
-                slowFirstWrite.countDown();
-                assertThat(releaseSlow.await(5, TimeUnit.SECONDS)).isTrue();
-            }
-            return null;
-        }).when(slow).sendMessage(any());
-        doAnswer(call -> {
-            closed.add(call.getArgument(0));
-            return null;
-        }).when(slow).close(any(CloseStatus.class));
-
-        try {
-            handler.afterConnectionEstablished(slow);
-            handler.handleMessage(slow, new TextMessage("{\"type\":\"auth\",\"ticket\":\"slow\"}"));
-            assertThat(registered.await(2, TimeUnit.SECONDS)).isTrue();
-            subscribed.get().run();
-            assertThat(slowReady.await(2, TimeUnit.SECONDS)).isTrue();
-
-            callback.get().accept(msg(1, "m1"));
-            assertThat(slowFirstWrite.await(2, TimeUnit.SECONDS)).isTrue();
-            // 连续入队 3 个不可丢弃控制帧（> queueCapacity=2），队列内无可淘汰弹幕帧，应触发 1013 硬断开
-            subscribed.get().run();
-            subscribed.get().run();
-            subscribed.get().run();
-            releaseSlow.countDown();
-
-            assertThat(closed.poll(2, TimeUnit.SECONDS)).isEqualTo(CloseStatus.SERVICE_OVERLOAD);
-            assertThat(metrics.counter("liveflow.room.messages.websocket.slow").count()).isEqualTo(1.0);
-        } finally {
-            releaseSlow.countDown();
             handler.stop();
         }
     }

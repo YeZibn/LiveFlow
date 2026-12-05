@@ -24,7 +24,6 @@
 | `LIVEFLOW_PORT` | 同机多进程使用不同端口，示例端口 `18081`、`18082`、`18083`（不再需要 Streams 状态目录）。 |
 | MySQL、Redis、Kafka、CSRF | 各实例指向同一套服务并使用相同的可信来源配置、Redis 环境名、Kafka 命名空间与 Group ID。 |
 | `LIVEFLOW_ROOM_MESSAGES_PARTITIONS` | `accepted` 主题分区数，默认 `6`（新环境可配 `12`/`24`），各实例须一致。 |
-| `LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP` | Redis 房间序号键丢失时基于 MySQL `latest_stored_seq` 的自愈安全步长，默认 `1000`。 |
 | `LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN` | 代理对外域名和协议对应的浏览器 Origin。生产使用 HTTPS 与安全 Cookie。 |
 | `LIVEFLOW_FORWARD_HEADERS_STRATEGY`、`LIVEFLOW_TRUSTED_PROXY_REGEX` | 启用受信转发头时，前者设为 `native`，后者匹配能直连后端的代理来源。缺省只信任回环地址，后端应仅在受控网络接受代理流量。 |
 | `LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS`、`LIVEFLOW_ROOM_MESSAGES_GROUP_HEARTBEAT_MILLIS` | 分别为 10,000 和 2,000 毫秒。用于广播组与历史组的经典消费协议。正常退出主动离组，异常退出由 Kafka 超时检测。 |
@@ -59,7 +58,6 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | 范围 | 初始值 | 调整依据 |
 | --- | --- | --- |
 | Kafka 分区 | `accepted` Topic 默认 6 分区（通过 `liveflow.room-messages.v2.partitions` 可配置） | 按房间并发规模扩展，新环境可直接设 12/24 |
-| 房间序号自愈步长 | 默认 `1000`（`liveflow.room-messages.v2.sequence-recovery-gap`） | 覆盖 Redis 丢键时 Kafka 在途未落库消息的上限 |
 | Kafka 保留 | 应用 Topic 72 小时；业务和回执状态窗口见事件文档 | 最长停机、原始提交积压、历史追平和磁盘容量 |
 | Producer 预算 | 应用生产阶段预算约 3 秒，`max.block.ms=500`、`delivery.timeout.ms=2500`、`request.timeout.ms=1500` | 生产超时标记结果未知，保留已登记的预约和回执查询期限 |
 | 广播新鲜窗口 | 已移除（不再按跨机墙钟过滤） | 统一由下游 WS 出站队列（`100 / 50 / 2s` 本机单调时钟）单点收口丢旧保新 |
@@ -67,7 +65,6 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | 历史批写 | 每分区一次最多 200 条，低流量刷新间隔不超过 100 毫秒 | MySQL 提交开销和水位延迟 |
 | 历史保留与清理 | 正式受理后 24 小时，按受理时间及主键顺序每批最多 500 条 | 持续平均消息量、磁盘余量与历史保障周期 |
 | WebSocket 资源 | 先沿用每实例 512 条连接和 64 条待鉴权连接；每连接队列见 Redis 与本机状态设计 | 单机内存、出站带宽、握手峰值与复查成本 |
-| 历史水位通知 | 每 3 秒批读活跃房间，单次查询最多 100 个 UUID，每实例按房间分摊读取 | DB 读取量与静默漏收恢复延迟 |
 
 现有 [应用配置](../../../../backend/liveflow-api/src/main/resources/application.yaml) 提供 Kafka 地址。弹幕基础运行参数集中于 `liveflow.room-messages.v2`，启动时检查正数、时限关系、Topic 分区配置与启用的依赖。单次发布许可启用时撤下旧 `liveflow.room-messages.v2.lease-millis`。 [限流与熔断参数](../../resilience/deployment-and-operations.md) · [Redis 设计](storage.md) · [事件设计](event-contract.md) · [Kafka 生产等待参数](https://kafka.apache.org/43/configuration/producer-configs/)
 
@@ -83,7 +80,7 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
      --config retention.ms=259200000 --config cleanup.policy=delete
    ```
 
-2. 按现行单实例流程启动后端。Flyway 应用 V9，应用创建缺少的业务 Topic 并检查已有配置。当前实现由同一个进程取得全部分区后开放相关接口。按 [现有本地启动说明](../../../../README.md#本地启动) 启动 Vue。
+2. 按现行单实例流程启动后端。Flyway 应用当前迁移，应用创建缺少的业务 Topic 并检查已有配置。启动后分别检查 HTTP 就绪和各消费职责状态。按 [现有本地启动说明](../../../../README.md#本地启动) 启动 Vue。
 3. 查看 `/actuator/health` 和前端开发检查。排查历史积压时使用以下命令查看每分区进度，并结合 MySQL 房间最大落库序号与受理到落库延迟判断。
 
    ```bash
@@ -94,7 +91,6 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | 环境变量 | 用法 |
 | --- | --- |
 | `LIVEFLOW_ROOM_MESSAGES_PARTITIONS` | `accepted` 主题分区数，默认 `6` |
-| `LIVEFLOW_ROOM_MESSAGES_SEQUENCE_RECOVERY_GAP` | Redis 序号键丢失时基于 MySQL 水位的自愈跳跃步长，默认 `1000` |
 | `LIVEFLOW_ROOM_MESSAGES_KAFKA_REPLICAS`、`LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR` | 本地默认 1 和 1，生产三 Broker 使用 3 和 2 |
 | `LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT` | 默认每实例 512，待鉴权连接上限为每实例 64 |
 | `LIVEFLOW_ROOM_MESSAGES_ACCEPTING` | 默认 `true`。`false` 暂停向 Kafka 写入新弹幕，后台广播/历史消费者继续排空 |
@@ -102,16 +98,24 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 
 ## 发布与回退
 
-### Redis 定序直写切换
+### 主动回看与 Redis 定序切换
 
-本轮重构无需 MySQL DDL 迁移，仅需一次短暂停写窗口（数分钟）完成前后端成对切换：
+1. 先发布新版前端。检查首次进房、刷新、重连、收到旧版 `resync_required` 时历史 GET 均为零。确认旧页面更新后，后端停止发旧帧。回退到旧前端前先恢复兼容网关。
+2. 按下节暂停所有弹幕发送入口。在停写状态下替换各发送实例，核对存量房间计数器，并处置缺键或可疑回退。新版本的房间创建流程会初始化新建房间。释放停写前检查旧版估算续号实例均已退出。
+3. 核对跨实例发送、历史查询和回执，验证重复 POST 返回原 `202`。回退到含旧续号逻辑的版本时先停写，按同样程序核对存量计数器和在途消息，再允许收流量。
 
-1. 将旧版所有实例设为 `LIVEFLOW_ROOM_MESSAGES_ACCEPTING=false` 暂停新弹幕写入，等待旧版 Streams 与 `history` 消费组排空 `submissions`、`accepted` 和 `receipts` 主题，确认消费位点全部追平。
-2. 停止旧版进程，成对部署新版后端与 Vue 前端，并恢复 `LIVEFLOW_ROOM_MESSAGES_ACCEPTING=true`。无需手工预热 Redis 序号键：各房间收到首条新版弹幕时，`next-room-seq.lua` 触发无锁自愈，自动从 MySQL `latest_stored_seq + 1000` 起续号。
-3. 验证跨实例发送直接返回含 `messageId`/`roomSeq` 的 `202`、实时广播、历史落库、增量补拉及 `PENDING` 回执兜底均正常后，按运维窗口下线删除旧的 `submissions`、`receipts` 主题及 Streams 内部 Changelog 主题。
-4. 如需回退：暂停写入并停止新版进程，恢复旧版制品（切换前请保留旧版 Streams 状态目录备份以便回退）。
+### Redis 续号操作
 
-### Kafka 运行时拆分切换
+1. **先停写。** 将 [Nginx 模板](../../../../deploy/nginx/liveflow-three.conf) 中 `$liveflow_room_messages_paused` 的弹幕 POST 分支从 `0` 改为 `1`，用 `nginx -t` 验证并重载每个入口。请求只应收到 `503 ROOM_MESSAGES_UNAVAILABLE`。确认所有直连接入已从网络上隔离，或用 `LIVEFLOW_ROOM_MESSAGES_ACCEPTING=false` 启动所用的每个发送实例。恢复 Redis 前先完成隔离，自动切主部署也应在入口建立等效保护。
+2. **确认旧写入停止。** 等待已进入的 HTTP 和 Kafka 生产请求完成，或停止并隔离旧 Producer。确认旧实例无法继续发布后，记录 Kafka 的集群、Topic、相关分区及日志起点和排他终点。核对 Topic 身份和房间分区规则；如分区映射变过，应覆盖全部曾接收该房间记录的分区。确认 Broker 未截断核对区间。
+3. **核对上界。** 查询 MySQL 对应房间的 `room_message_history_state.latest_stored_seq`。使用独立的只读 Kafka 消费者，按分区从可验证的起点读取到第 2 步的排他终点。核对记录的房间键、事件字段和 `roomSeq`，包括客户端结果未知但在 Kafka 上已有的受理记录。恢复值取 MySQL 水位、这些记录和已核验旧区间上界的最大值。若 Redis 仍保留可信且更高的值，保留该值。核对区间已被保留策略截断时，须有可验证的旧区间上界覆盖截断范围。缺证据、日志终点不稳定或旧写入无法隔离时维持停写。
+4. **安装并读回。** 仍在停写状态下，把安全值写入 `<env>:liveflow:rooms:seq:{<roomId>}`，使用业务 Redis 主节点和无 TTL 的字符串值。用 `GET` 核对值，`PTTL` 应为 `-1`。记录房间、源集群、检查分区与区间、受理高水位、恢复值和验证结果。序号耗尽的房间保持停写。验收完成后恢复入口和实例发送，下一条序号应高于已核验的值。执行中断时保持停写并重新核对上界。
+
+已有房间查不到历史水位时，只能证明 MySQL 尚无已落库记录。若 Kafka 已受理序号 `1`，恢复值至少为 `1`，下一条从 `2` 或更大序号开始。
+
+### Kafka 运行时拆分的历史版本迁移
+
+以下记录旧版 Streams 迁移过程。当前发布执行上文的主动回看和 Redis 定序切换。
 
 本轮采用整套新版切换与检查。三个应用实例统一使用同一新版构建，沿用当前 Kafka、Redis、MySQL 和分区分配所需的实例配置。 [组件设计](design.md#kafka-运行时拆分)
 
@@ -123,7 +127,7 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | 新版检查场景 | 预期行为 |
 | --- | --- |
 | 三台均运行新版 | 经不同实例签发 Ticket、建立连接和发送，观众收到同一正式弹幕。回执和历史均可在任意健康实例查询。 |
-| 停止一台新版实例并重新启动 | 剩余实例继续接入，后台组从已提交位置接管。受影响的观众重连后通过最近历史窗口补读，同一消息只展示一次。 |
+| 停止一台新版实例并重新启动 | 剩余实例继续接入，后台组从已提交位置接管。受影响的观众重连后继续接收实时帧，同一消息只展示一次。 |
 | 写入结果未知或数据库事务失败 | 发送名额随生产结果完成而归还。历史组维持原 Kafka 位点，恢复后可重放并保持已有记录。 |
 | 回执重建与历史清理 | 每项任务按各自租约执行。回执重建恢复有效回执，正式消费位点由正式消费组推进。 |
 | 组件启动中途失败 | 已创建的客户端被关闭，失败进程保持退出状态。问题修复后可用原配置重新启动。 |
@@ -162,9 +166,10 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | --- | --- |
 | Kafka 无法确认写入 | 返回 `503 MESSAGE_SUBMISSION_UNKNOWN`（附 `submissionId`），回执查询在 `pending` 时按 `messageId` 反查 MySQL 唯一索引兜底。发送依赖故障计入熔断。 [发送熔断](../../resilience/design.md#发送熔断) |
 | 定序阶段依赖失败或 Producer 未发送即同步失败 | 执行 `rollback-claim.lua` 原子回滚本次冷却、预约和回执占位，用户可立即重试。 |
-| Redis 房间序号键丢失（故障切换或重启） | `next-room-seq.lua` 返回 `MISS`，自动查 MySQL `latest_stored_seq + 1000` 并以 `SET NX` + `INCR` 无锁自愈，永不发生序号回退。 |
-| 单实例异常退出或动态扩缩容 | 入口移出故障实例。健康实例继续接收 HTTP 和 WebSocket，Kafka 自动重新平衡广播与历史分区。受影响观众重连并按 `afterSeq` 增量补拉。 |
+| Redis 房间序号键丢失（故障切换或重启） | 发送入口拒绝发号，按 [Redis 续号操作](#redis-续号操作) 核对和开放。 |
+| 单实例异常退出或动态扩缩容 | 入口移出故障实例。健康实例继续接收 HTTP 和 WebSocket，Kafka 自动重新平衡广播与历史分区。受影响观众重连后继续接收，历史由观众主动查询。 |
 | `accepted` 主题出现单条无法解码的毒丸消息 | 广播组与历史组均记录错误日志与 `liveflow.room.messages.poison` 指标后单条跳过，同分区其余房间继续推进。 |
+| 消费者因暂时性故障退出 | 对应职责待旧 worker 退出后，以 1 秒起步、最长 8 秒退避重建，从原已提交位点恢复。授权或配置故障告警并等待人工处置。 |
 | Redis 发布暂时失败 | 广播组暂停受影响分区并退避，维持消费者心跳。恢复后按顺序重放，由下游 WS 队列按高水位丢旧保新兜底。 |
 | Redis 整体不可用 | 认证、Ticket、预约定序和实时广播受影响；已入队 Kafka 的事件仍由历史组独立持久化到 MySQL。 |
 | MySQL 无法写入或提交结果不明 | 历史组保留消费位置并退避重放，浏览器继续展示已收到的实时弹幕。 |
@@ -175,20 +180,29 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 
 ## 容量与观测
 
-分别观察 HTTP → Kafka 确认、Kafka 确认 → 正式接收、正式接收 → 广播、正式接收 → MySQL 提交。按 P50、P95、P99 记录延迟；同时记录按分区的积压数量和年龄、回执未确认率、Redis 发布失败、慢连接关闭、出站字节和补拉次数。指标标签使用环境、阶段、消费组和分区等有界维度。房间和提交标识用于故障日志中的定位，上下文不含登录凭证或原始正文。
+分别观察 HTTP → Kafka 确认、Kafka 确认 → 正式接收、正式接收 → 广播、正式接收 → MySQL 提交。按 P50、P95、P99 记录延迟；同时记录按分区的积压数量和年龄、回执未确认率、Redis 发布失败、慢连接关闭、出站字节和主动历史请求次数。指标标签使用环境、阶段、消费组和分区等有界维度。房间和提交标识用于故障日志中的定位，上下文不含登录凭证或原始正文。
+
+Kafka 指标可通过项目已有的本地 profile 和 `--management.endpoints.web.exposure.include=health,metrics` 在后端回环地址检查。公开代理继续拦截 Actuator 路由。
+
+| 指标 | 读法 |
+| --- | --- |
+| `liveflow.room.messages.kafka.broker.reachable` | Admin 探测结果，`1` 可达、`0` 探测失败、`-1` 尚未确认 |
+| `liveflow.room.messages.kafka.worker.active` | 按 `group=broadcast/history` 观测。本机 worker 活动为 `1`，退出或待重建为 `0`；无分区分配仍可处于活动状态 |
+| `liveflow.room.messages.kafka.worker.restarts` | 对应职责创建替代 worker 的次数 |
+| `liveflow.room.messages.kafka.lag` / `liveflow.room.messages.kafka.lag.age` | 各分区积压量和积压批次年龄。积压量 `-1` 表示本机未获取当前进度 |
 
 历史单条冲突按冲突类型计数，使用有界指标标签。结构化日志记录实际冲突事件的 Topic、分区、Kafka offset、房间、序号、来件消息 ID 和每条命中记录的已有消息 ID。重放可能再次产生诊断记录。单条冲突直接按写入规则收敛，持续异常可结合历史积压和落库延迟告警。 [单条写入处理](database.md#历史写入和水位)
 
 单实例压测从 512 条连接逐步升至 1,000 条。普通房间以总发送 100 条/秒为起点，按默认 10 秒冷却至少分散到约 1,000 个有效发送账号，配置额外账号余量。热点场景以一间房 1,000 条连接、20 条弹幕/秒为起点，至少约 200 个有效发送账号。弹幕 V2 已归档的压测按当时每账号 10 秒 5 条的规则执行。记录请求数、Kafka 已确认提交数、正式接收数与 WebSocket 交付次数。历史容量使用持续平均流量估算，每秒持续 100 条约为每天 864 万条，生产保留值由可用磁盘、业务需求和滞后恢复预算共同确定。
 
-三实例测试分别覆盖单房间、多房间、三台全量运行、掉一台后只剩两台，以及滚动发布。发压分开记录 Kafka 已确认、正式接收、Redis 广播、客户端唯一交付及 MySQL 入库。容量以剩余两台在目标负载下仍可维持的连接、发送延迟、交付缺失与积压收敛能力为准。记录重新分配期间最长停止推进时长、掉线人数、重新就绪耗时和补拉收敛时间。故障期间已获 `202` 的提交应按正常回执规则最终可查询。历史重放按房间序号返回当前可读记录，每个序号最多一条。
+三实例测试分别覆盖单房间、多房间、三台全量运行、掉一台后只剩两台，以及滚动发布。发压分开记录 Kafka 已确认、正式接收、Redis 广播、客户端唯一交付及 MySQL 入库。容量以剩余两台在目标负载下仍可维持的连接、发送延迟、交付缺失与积压收敛能力为准。记录重新分配期间最长停止推进时长、掉线人数、重新就绪耗时和回看查询延迟。故障期间已获 `202` 的提交应按正常回执规则最终可查询。历史重放按房间序号返回当前可读记录，每个序号最多一条。
 
 | 演练场景 | 观察到的目标行为 |
 | --- | --- |
 | A 发 Ticket、B 兑票、C 发送 | B 就绪，同房间三个上游的观众收到同一消息标识和序号，同一 Ticket 只能兑换一次。 |
 | 同账号同时请求不同实例 | Redis 只允许一个新预约，额外请求按既有冷却规则返回 `429`。 |
-| 停止当前持有目标分区的进程 | 其他实例接管该分区，受影响连接重连并刷新最近历史，回执和历史在任意健康实例可读。 |
-| 历史先收到 103，后收到 101 | 103 先展示及落库。接口可先返回只有 103 的范围页。101 到达后写入且最大落库序号保持 103，下一次最近窗口刷新按序合并。 |
+| 停止当前持有目标分区的进程 | 其他实例接管该分区，受影响连接重连后继续接收实时弹幕，回执和历史在任意健康实例可读。 |
+| 历史先收到 103，后收到 101 | 103 先展示及落库。接口可先返回只有 103 的范围页。101 到达后写入且最大落库序号保持 103，观众下次主动回看时在相应页读到 101。 |
 | 同分区房间 A 出现单条数据冲突，后续还有 A 和 B 的合法事件 | 保留原记录，日志定位到冲突记录的实际 offset。A、B 后续历史都继续推进。 |
 | MySQL 提交失败或提交成功后 Kafka 位点未提交 | 从原位置重读。已经持久化的记录保持原值，有效新记录最终可读。 |
 | 保留期边界跨过序号缺口 | 仅清理已到期记录。已到期的 Kafka 重放不重新入库，房间最大落库序号保持原值。 |

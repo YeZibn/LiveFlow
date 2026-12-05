@@ -301,13 +301,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         synchronized (room) {
             if (rooms.get(room.id) != room || room.retiring || stopped) return;
             room.ready = true;
-            // 已就绪连接收到恢复提示；首次确认时，ready 一定排在同房间的消息帧前。
-            TextMessage resync = text(new RoomFrame("resync_required", room.id));
+            // 首次订阅确认后，ready 排在同房间的消息帧前；恢复仅继续分发。
             for (var member : room.members) {
                 member.lock.lock();
                 try {
-                    if (member.state == State.READY) offerLocked(member, resync, 0, false);
-                    else readyLocked(member, room.id);
+                    readyLocked(member, room.id);
                 } finally {
                     member.lock.unlock();
                 }

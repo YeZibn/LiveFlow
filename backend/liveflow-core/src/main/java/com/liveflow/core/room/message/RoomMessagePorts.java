@@ -7,7 +7,6 @@ import com.liveflow.core.room.message.RoomEvents.Scope;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.LongSupplier;
 
 /** 弹幕接入依赖的基础设施边界。 */
 public interface RoomMessagePorts {
@@ -18,8 +17,8 @@ public interface RoomMessagePorts {
          * @param scope 已认证作用域
          * @param clientMessageId 客户端提交标识
          * @param contentHash 已规范化正文的摘要
-         * @return 已确认的原预约，无绑定时为空
-         * @throws RoomMessageFailure 已有预约待确认、正文冲突或 Redis 不可用
+         * @return 原预约（待确认时没有序号），无绑定时为空
+         * @throws RoomMessageFailure 正文冲突或 Redis 不可用
          */
         Optional<Queued> findQueued(Scope scope, String clientMessageId, String contentHash);
 
@@ -28,8 +27,8 @@ public interface RoomMessagePorts {
          * @param clientMessageId 客户端提交标识
          * @param contentHash 规范化的正文摘要
          * @param senderName 当前认证用户的显示名
-         * @return 原确认结果或首次预约的单次发布许可
-         * @throws RoomMessageFailure 冲突、限流、已有待确认预约或 Redis 不可用
+         * @return 原预约或首次预约的单次发布许可
+         * @throws RoomMessageFailure 冲突、限流或 Redis 不可用
          */
         Reservation claim(Scope scope, String clientMessageId, String contentHash, String senderName);
 
@@ -52,22 +51,19 @@ public interface RoomMessagePorts {
         void rollback(Scope scope, String clientMessageId, Reservation reservation);
     }
 
-    /** 房间内递增序号分配与丢键自愈端口。 */
+    /** 房间内递增序号。 */
     interface Sequencer {
-        /**
-         * 为目标房间分配下一个严格递增的正整数序号；序号键缺失时使用水位加载器无锁自愈。
-         * @param roomId 规范房间 UUID
-         * @param latestStoredSeqLoader 仅在序号键缺失时回调，读取 MySQL 历史最大落库序号
-         * @return 严格大于历史水位的新序号
-         * @throws RoomMessageFailure Redis 或 MySQL 依赖不可用
-         */
-        long nextSequence(String roomId, LongSupplier latestStoredSeqLoader);
+        /** 为已提交的新房间初始化计数器，保留已有值。 */
+        void initializeCreatedRoom(String roomId);
+
+        /** 为已有且可用的房间计数器分配下一个序号。 */
+        long nextSequence(String roomId);
     }
 
     /**
      * @param queued 预约标识、预生成消息 ID 及首次许可时间
-     * @param leaseId 首次发布许可的标识，读取已确认预约时为空
-     * @param senderName 首次预约保存的显示名，读取已确认预约时可为空
+     * @param leaseId 首次发布许可的标识，复用原预约时为空
+     * @param senderName 首次预约保存的显示名，复用原预约时可为空
      */
     record Reservation(Queued queued, UUID leaseId, String senderName) {}
 

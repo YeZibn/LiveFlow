@@ -3,29 +3,30 @@ package com.liveflow.infrastructure.message;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Set;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import io.micrometer.core.instrument.MeterRegistry;
-import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.errors.AuthenticationException;
+import org.apache.kafka.common.errors.AuthorizationException;
+import org.apache.kafka.common.errors.RetriableException;
 import org.apache.kafka.common.errors.WakeupException;
-import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** 每个职责独立轮询。单个分区故障期间继续维持其他分区及消费心跳。 */
 final class RoomKafkaConsumer implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(RoomKafkaConsumer.class);
-    private final KafkaConsumer<String, String> consumer;
+    private final Consumer<String, String> consumer;
     private final String group;
     private final String topic;
     private final BatchHandler handler;
@@ -34,40 +35,22 @@ final class RoomKafkaConsumer implements AutoCloseable {
     private final Map<TopicPartition, Long> resumeAt = new HashMap<>();
     private final Map<TopicPartition, Long> lastCommitted = new HashMap<>();
     private final Set<TopicPartition> fenced = new HashSet<>();
-    private final Map<TopicPartition, Fault> unsaved = new HashMap<>();
+    private final Map<TopicPartition, Fault> unsaved;
+    private final RoomKafkaConsumerMetrics progress;
     private long nextBlockCheck;
-    private final Map<Integer, AtomicLong> lag = new HashMap<>();
-    private final Map<Integer, AtomicLong> lagAge = new HashMap<>();
-    private volatile boolean assigned;
+    private volatile boolean joined;
+    private volatile RuntimeException exitFailure;
     private final Thread worker;
 
-    /**
-     * @param base Kafka 连接配置
-     * @param group 固定职责消费组
-     * @param role 监控使用的消费职责
-     * @param topic 对应的事件主题
-     * @param partitions 主题分区数
-     * @param metrics 消费进度指标
-     * @param blocks 共享处理阻断
-     * @param handler 结束时已确认外部副作用的批处理
-     */
-    RoomKafkaConsumer(Map<String, Object> base, String group, String role, String topic, int partitions,
-            MeterRegistry metrics, RoomProcessingBlocks blocks, BatchHandler handler) {
+    RoomKafkaConsumer(Consumer<String, String> consumer, String group, String topic, RoomProcessingBlocks blocks,
+            BatchHandler handler, RoomKafkaConsumerMetrics progress, Map<TopicPartition, Fault> unsaved) {
+        this.consumer = consumer;
         this.group = group;
         this.topic = topic;
         this.handler = handler;
         this.blocks = blocks;
-        for (int index = 0; index < partitions; index++) {
-            String partition = Integer.toString(index);
-            lag.put(index, metrics.gauge("liveflow.room.messages.kafka.lag",
-                    io.micrometer.core.instrument.Tags.of("group", role, "partition", partition), new AtomicLong(-1)));
-            var pendingSince = new AtomicLong();
-            lagAge.put(index, pendingSince);
-            metrics.gauge("liveflow.room.messages.kafka.lag.age",
-                    io.micrometer.core.instrument.Tags.of("group", role, "partition", partition), pendingSince,
-                    value -> value.get() == 0 ? 0 : Math.max(0, System.currentTimeMillis() - value.get()));
-        }
-        consumer = new KafkaConsumer<>(config(base, group), new StringDeserializer(), new StringDeserializer());
+        this.progress = progress;
+        this.unsaved = unsaved;
         worker = Thread.ofPlatform().daemon().name(group).start(this::consume);
     }
 
@@ -81,7 +64,35 @@ final class RoomKafkaConsumer implements AutoCloseable {
     }
 
     boolean ready() {
-        return assigned && running.get();
+        return joined && active();
+    }
+
+    boolean active() {
+        return running.get() && worker.isAlive();
+    }
+
+    boolean terminated() {
+        return !worker.isAlive();
+    }
+
+    RuntimeException exitFailure() {
+        return exitFailure;
+    }
+
+    static boolean isTransient(RuntimeException failure) {
+        if (requiresIntervention(failure)) return false;
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof RetriableException || cause instanceof WakeupException) return true;
+        }
+        return false;
+    }
+
+    private static boolean requiresIntervention(RuntimeException failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof AuthenticationException || cause instanceof AuthorizationException
+                    || cause instanceof ConfigException) return true;
+        }
+        return false;
     }
 
     private void consume() {
@@ -89,13 +100,12 @@ final class RoomKafkaConsumer implements AutoCloseable {
             consumer.subscribe(List.of(topic), new ConsumerRebalanceListener() {
                 @Override
                 public void onPartitionsRevoked(java.util.Collection<TopicPartition> partitions) {
-                    assigned = false;
+                    joined = false;
                     partitions.forEach(partition -> {
                         resumeAt.remove(partition);
                         lastCommitted.remove(partition);
                         fenced.remove(partition);
-                        lag.get(partition.partition()).set(-1);
-                        lagAge.get(partition.partition()).set(0);
+                        progress.clear(partition.partition());
                     });
                 }
 
@@ -105,11 +115,13 @@ final class RoomKafkaConsumer implements AutoCloseable {
                     consumer.pause(partitions);
                     fenced.addAll(partitions);
                     // Kafka 在 poll 内就会初始化位置。未提交的新分区需要明确的起点。
-                    consumer.committed(Set.copyOf(partitions), Duration.ofSeconds(2)).forEach((partition, offset) -> {
-                        if (offset == null) consumer.seekToBeginning(List.of(partition));
-                        else consumer.seek(partition, offset.offset());
-                    });
-                    assigned = !partitions.isEmpty() || !consumer.assignment().isEmpty();
+                    if (!partitions.isEmpty()) {
+                        consumer.committed(Set.copyOf(partitions), Duration.ofSeconds(2)).forEach((partition, offset) -> {
+                            if (offset == null) consumer.seekToBeginning(List.of(partition));
+                            else consumer.seek(partition, offset.offset());
+                        });
+                    }
+                    joined = true;
                     nextBlockCheck = 0;
                 }
             });
@@ -134,19 +146,18 @@ final class RoomKafkaConsumer implements AutoCloseable {
                 for (var partition : consumer.assignment()) {
                     if (paused.contains(partition)) continue;
                     int fetched = records.records(partition).size();
-                    consumer.currentLag(partition).ifPresent(offset -> lag.get(partition.partition()).set(offset + fetched));
+                    consumer.currentLag(partition).ifPresent(offset -> progress.lag(partition.partition(), offset + fetched));
                 }
                 records.nextOffsets().forEach((partition, next) -> {
                     if (!paused.contains(partition)) consumePartition(partition, records.records(partition), next);
                 });
             }
-        } catch (WakeupException shutdown) {
-            if (running.get()) LOG.error("弹幕消费意外中断 group={}", group);
         } catch (RuntimeException failure) {
-            LOG.error("弹幕消费退出 group={} failure={}", group, failure.getClass().getSimpleName());
+            if (running.get()) exitFailure = failure;
         } finally {
-            assigned = false;
+            joined = false;
             running.set(false);
+            progress.clear();
             try {
                 consumer.close(Duration.ofSeconds(3));
             } catch (RuntimeException failure) {
@@ -159,16 +170,17 @@ final class RoomKafkaConsumer implements AutoCloseable {
             OffsetAndMetadata next) {
         if (next.offset() <= lastCommitted.getOrDefault(partition, -1L)) return;
         boolean hasEvents = !batch.isEmpty();
-        if (hasEvents) lagAge.get(partition.partition()).set(batch.getFirst().timestamp());
+        if (hasEvents) progress.pendingSince(partition.partition(), batch.getFirst().timestamp());
         try {
             if (hasEvents) handler.handle(batch);
             // next 也跨过同一批已读取的 Kafka 事务标记。外部副作用确认之后才持久化消费位置。
             consumer.commitSync(Map.of(partition, next), Duration.ofSeconds(2));
             lastCommitted.put(partition, next.offset());
-            lagAge.get(partition.partition()).set(0);
+            progress.pendingSince(partition.partition(), 0);
         } catch (WakeupException shutdown) {
             throw shutdown;
         } catch (RuntimeException failure) {
+            if (requiresIntervention(failure)) throw failure;
             long first = hasEvents ? batch.getFirst().offset() : lastCommitted.getOrDefault(partition, next.offset());
             LOG.warn("弹幕消费暂停 group={} partition={} offset={} failure={}",
                     group, partition, first, failure.getClass().getSimpleName());
@@ -220,6 +232,7 @@ final class RoomKafkaConsumer implements AutoCloseable {
         } catch (WakeupException shutdown) {
             throw shutdown;
         } catch (RuntimeException failure) {
+            if (requiresIntervention(failure)) throw failure;
             LOG.warn("弹幕分区阻断检查失败 group={} failure={}", group, failure.getClass().getSimpleName());
         }
     }
@@ -228,7 +241,7 @@ final class RoomKafkaConsumer implements AutoCloseable {
         consumer.pause(List.of(partition));
         fenced.add(partition);
         resumeAt.remove(partition);
-        lag.get(partition.partition()).set(-1);
+        progress.lag(partition.partition(), -1);
     }
 
     private void recordBlock(TopicPartition partition, Fault fault) {
@@ -247,15 +260,18 @@ final class RoomKafkaConsumer implements AutoCloseable {
         blocks.record(group, topic, partition.partition(), "", fault.reason, fault.offset);
     }
 
-    private record Fault(String reason, long offset) {}
+    record Fault(String reason, long offset) {}
 
     @Override
     public void close() {
         if (running.getAndSet(false)) consumer.wakeup();
         try {
-            worker.join(Duration.ofSeconds(5));
+            if (!worker.join(Duration.ofSeconds(5))) {
+                throw new IllegalStateException("弹幕消费者关闭超时 " + group);
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            throw new IllegalStateException("等待弹幕消费者关闭时被中断 " + group, interrupted);
         }
     }
 

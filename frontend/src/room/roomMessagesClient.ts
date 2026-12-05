@@ -1,5 +1,7 @@
 import { ApiRequestError, requestJson } from '../api/requestJson'
 
+export const MAX_ROOM_SEQUENCE = 9223372036854775806n
+
 /** 历史和 WebSocket 共用的公开消息。序号在线上传输时始终为字符串。 */
 export interface RoomMessage {
   roomSeq: string
@@ -212,7 +214,7 @@ function isMessage(value: unknown): value is RoomMessage {
  * @returns 格式正确且可精确比较
  */
 function isSequence(value: unknown): value is string {
-  return typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775806n
+  return typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= MAX_ROOM_SEQUENCE
 }
 
 function isUuid(value: unknown): value is string {

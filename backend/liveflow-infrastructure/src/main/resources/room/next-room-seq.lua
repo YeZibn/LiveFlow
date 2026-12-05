@@ -1,5 +1,11 @@
--- KEYS[1] 为房间序号键。键存在时直接递增，缺失时返回 -1 交由应用层从 MySQL 水位自愈。
-if redis.call('EXISTS', KEYS[1]) == 0 then
-    return -1
+-- 键缺失或不可用时不发号。全程使用十进制字符串比较，避免 Lua 浮点数舍入长整数。
+local current = redis.pcall('GET', KEYS[1])
+local maximum = ARGV[1]
+if type(current) ~= 'string' or (current ~= '0' and not current:match('^[1-9]%d*$')) then
+    return false
 end
-return redis.call('INCR', KEYS[1])
+if #current > #maximum or (#current == #maximum and current >= maximum) then
+    return false
+end
+redis.call('INCR', KEYS[1])
+return redis.call('GET', KEYS[1])

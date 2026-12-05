@@ -20,7 +20,6 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongSupplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -62,7 +61,7 @@ class RoomMessageServiceTest {
     void allowSend() {
         when(circuit.tryAcquire()).thenReturn(Optional.of(permit));
         when(producer.acquireSlot()).thenReturn(slot);
-        when(sequencer.nextSequence(eq(scope.roomId()), any(LongSupplier.class))).thenReturn(41L);
+        when(sequencer.nextSequence(scope.roomId())).thenReturn(41L);
     }
 
     @Test
@@ -97,6 +96,7 @@ class RoomMessageServiceTest {
         broker.complete(null);
         assertThat(result.confirmation().get(2, TimeUnit.SECONDS)).isEqualTo(accepted);
         verify(permit).succeeded();
+        verifyNoInteractions(receipts, history);
         verify(admission, timeout(1000)).markAccepted(scope, clientId, lease, "41", "2026-11-24T00:00:00.123Z");
     }
 
@@ -153,7 +153,7 @@ class RoomMessageServiceTest {
         verify(permit).release();
         verify(permit, never()).failed(any(), any());
         verify(admission, never()).claim(any(), any(), any(), any());
-        verify(sequencer, never()).nextSequence(any(), any());
+        verify(sequencer, never()).nextSequence(any());
     }
 
     @Test
@@ -162,7 +162,7 @@ class RoomMessageServiceTest {
         when(profiles.readDisplayName(42)).thenReturn("显示名");
         var reservation = new Reservation(reserved, UUID.randomUUID(), "显示名");
         when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(reservation);
-        when(sequencer.nextSequence(eq(scope.roomId()), any(LongSupplier.class)))
+        when(sequencer.nextSequence(scope.roomId()))
                 .thenThrow(RoomMessageFailure.dependency(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE,
                         RoomMessageCircuitBreaker.Dependency.REDIS, null));
 
@@ -202,6 +202,48 @@ class RoomMessageServiceTest {
         assertThat(resolved.roomSeq()).isEqualTo("41");
         assertThat(resolved.messageId()).isEqualTo(messageId);
         verify(receipts).cacheAccepted(scope, resolved);
+    }
+
+    @Test
+    void pendingDuplicateUsesTheSamePersistedResultAsGet() {
+        allowPendingDuplicate();
+        var pending = new Receipt(reserved.submissionId(), "pending", messageId, null, null,
+                "2026-11-24T00:30:00.123Z");
+        when(receipts.find(scope, reserved.submissionId())).thenReturn(Optional.of(pending));
+        when(history.findByMessageId(scope.roomId(), messageId)).thenReturn(Optional.of(
+                new Message("41", messageId, "显示名", "你好", accepted.sentAt())));
+
+        var duplicate = service.send(scope, clientId, "你好").confirmation().join();
+        assertThat(duplicate).isEqualTo(accepted);
+        assertThat(service.findReceipt(scope, reserved.submissionId())).hasValueSatisfying(receipt -> {
+            assertThat(receipt.messageId()).isEqualTo(duplicate.messageId());
+            assertThat(receipt.roomSeq()).isEqualTo(duplicate.roomSeq());
+        });
+        verify(slot).release();
+        verify(producer, never()).publish(any(), any());
+    }
+
+    @Test
+    void pendingDuplicatePreservesOriginalUnknownWhenReceiptDependencyFails() {
+        allowPendingDuplicate();
+        when(receipts.find(scope, reserved.submissionId())).thenThrow(new DataAccessResourceFailureException("test"));
+
+        assertThatThrownBy(() -> service.send(scope, clientId, "你好"))
+                .isInstanceOfSatisfying(RoomMessageFailure.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(RoomMessageFailure.Code.MESSAGE_SUBMISSION_UNKNOWN);
+                    assertThat(failure.receipt()).isEqualTo(reserved);
+                });
+        assertThatThrownBy(() -> service.findReceipt(scope, reserved.submissionId()))
+                .isInstanceOfSatisfying(RoomMessageFailure.class,
+                        failure -> assertThat(failure.code()).isEqualTo(RoomMessageFailure.Code.ROOM_MESSAGES_UNAVAILABLE));
+        verify(slot).release();
+        verify(producer, never()).publish(any(), any());
+    }
+
+    private void allowPendingDuplicate() {
+        when(rooms.exists(scope.roomId())).thenReturn(true);
+        when(profiles.readDisplayName(42)).thenReturn("显示名");
+        when(admission.claim(scope, clientId, hash, "显示名")).thenReturn(new Reservation(reserved, null, null));
     }
 
     @Test
