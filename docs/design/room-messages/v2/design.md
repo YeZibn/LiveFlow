@@ -80,7 +80,7 @@ Ticket 签发、WebSocket 兑票、发送和历史共用房间模块的存在性
 
 ### 广播与历史
 
-1. 广播组跳过超过 10 秒新鲜窗口的积压事件，使用 Redis Pipeline 将本批事件批量发布到各房间频道。各实例的 Redis 订阅监听将消息交给独立执行器（不占用 Netty EventLoop），经房间串行调度排入各连接有界队列。 [频道与订阅](storage.md#房间频道与订阅) · [连接资源](storage.md#jvm-连接资源)
+1. 广播组对有效事件使用 Redis Pipeline 批量发布到各房间频道（已移除原 `10s` 跨机墙钟新鲜度过滤，由下游 WS 出站队列基于本机单调时钟与 `100 / 50 / 2s` 双水位单点收口丢旧保新，见 [第四阶段 3.3 节](../../performance/phase4-ws-recovery-simplification-and-heartbeat-fix.md)）。各实例的 Redis 订阅监听将消息交给独立执行器（不占用 Netty EventLoop），经房间串行调度排入各连接有界队列。 [频道与订阅](storage.md#房间频道与订阅) · [连接资源](storage.md#jvm-连接资源)
 2. 历史组独立读取 `accepted` 主题，按分区批量提交 MySQL。允许序号缺口和迟到补写，重复事件幂等跳过，单条键冲突或反序列化毒丸仅记录日志与指标后跳过，不阻断同分区其他消息。历史记录和最大落库序号同事务提交后再确认 Kafka offset。 [历史写入与进度](database.md#历史写入和水位)
 3. 历史与实时复用 `messageId`、`roomSeq`、`senderName`、`content` 和 `sentAt`。同一房间按 `roomSeq` 排序，`sentAt` 用于本地秒级展示。 [弹幕字段](api.md#弹幕数据)
 

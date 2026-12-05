@@ -1,19 +1,26 @@
 package com.liveflow.infrastructure.message;
 
 import com.liveflow.core.room.message.RoomEvents;
+import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomMessageFailure;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.KafkaException;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.connection.RedisConnection;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.core.KafkaAdmin;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -109,6 +116,37 @@ class RoomKafkaRuntimeTest {
             sender.stop();
             verify(construction.constructed().getFirst()).close(Duration.ofSeconds(3));
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void broadcastPublishesDelayedValidEventOlderThanTenSeconds() {
+        var json = JsonMapper.builder().build();
+        var state = mock(RedisMessageState.class);
+        var redis = mock(StringRedisTemplate.class);
+        var connection = mock(RedisConnection.class);
+        String roomId = UUID.randomUUID().toString();
+        String channel = "test:liveflow:rooms:" + roomId + ":messages:v1";
+        when(state.channel(roomId)).thenReturn(channel);
+        when(redis.executePipelined(any(RedisCallback.class))).thenAnswer(inv -> {
+            RedisCallback<Object> cb = inv.getArgument(0);
+            cb.doInRedis(connection);
+            return List.of(1L);
+        });
+
+        var groupRuntime = new RoomKafkaConsumerGroupRuntime(
+                settings, topology, mock(RoomProcessingBlocks.class), mock(RoomHistoryService.class),
+                state, redis, json, new SimpleMeterRegistry());
+        var oldEvent = new RoomEvents.Accepted(1, roomId, "1", UUID.randomUUID(),
+                "1", "观众", "延迟15秒的唯一弹幕",
+                RoomEvents.UTC_MILLIS.format(Instant.now().minusSeconds(15)));
+        String raw = json.writeValueAsString(oldEvent);
+
+        groupRuntime.broadcast(List.of(new ConsumerRecord<>(topology.topic("accepted"), 0, 0L, roomId, raw)));
+
+        verify(connection, times(1)).publish(
+                eq(channel.getBytes(StandardCharsets.UTF_8)),
+                any(byte[].class));
     }
 
     private RoomKafkaRuntime runtime() throws Exception {

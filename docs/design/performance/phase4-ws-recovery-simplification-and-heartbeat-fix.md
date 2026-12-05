@@ -24,7 +24,7 @@
 > **WebSocket 推实时，MySQL 查历史，连接就绪时用一页历史建立窗口。**
 
 **明确的业务取舍（已确认）**：
-- **接受的权衡**：在线期间若因背压丢旧、广播组 10 秒新鲜度过滤或毫秒级乱序迟到而偶尔漏收某一条弹幕，客户端不自动发起后台追查——观众可继续流畅看直播；若主动上翻历史或断线重连（且该条仍在最近 50 条与保留期内），则可从 MySQL 查回。
+- **接受的权衡**：在线期间若因背压丢旧或毫秒级乱序迟到而偶尔漏收某一条弹幕，客户端不自动发起后台追查——观众可继续流畅看直播；若主动上翻历史或断线重连（且该条仍在最近 50 条与保留期内），则可从 MySQL 查回。广播组移除原 `10 秒` 新鲜度硬过滤（见 3.3 节），确保冷清房轻微 Rebalance 延迟时唯一弹幕不被误杀。
 - **不妥协的底线**：写入可靠性与 MySQL 历史完整性仍由发送入口、Kafka 确认与独立持久化消费组严格保证；慢连接丢弃下行帧只记指标、不删历史，也不改变已确认消息的落库承诺。
 
 ### 1.3 目标与非目标
@@ -166,6 +166,27 @@ boolean awaitingPong;          // Ping 已写出完成，正在等待匹配的 P
     - 保留 `recent.value` 中序号**严格大于快照上界**（`BigInt(item.roomSeq) > BigInt(page.throughSeq)`）的新到实时帧，与权威持久快照 `page.items` 通过 `mergeMessages(..., true, RECENT_WINDOW_LIMIT)` 合并并裁至最新 `50` 条；
     - 这样既能用最新 MySQL 50 条完整校准窗口（清除重连/订阅恢复前残留的过旧记录或潜在断层），又绝不会丢掉请求在途期间刚到达的最新实时弹幕！
   - 回看模式（`reading.value`）保持现有行为：若用户正在向上翻历史，`receiveMessages` 不打断当前阅读位置，`loadOlder` 继续使用 `beforeSeq` 向上分页，失败重试同一个 `beforeSeq`。
+
+---
+
+### 3.3 广播组移除 `10s` 墙钟过滤与实时时钟口径统一（已实现并验证）
+
+#### 1. 问题与动机
+在移除 `history_progress` 周期补拉后，[RoomKafkaConsumerGroupRuntime.broadcast](../../../backend/liveflow-infrastructure/src/main/java/com/liveflow/infrastructure/message/RoomKafkaConsumerGroupRuntime.java#L101-L102) 中遗留的 `if (sent.plusSeconds(10).isBefore(now)) continue;` 会产生两个问题：
+1. **冷清房误杀**：若房间仅发送了 1 条弹幕且恰逢 Kafka 广播组 Rebalance 耗时 `> 10s`（期间 Redis 与 WS 均未断开，不会下发 `resync_required`），该唯一弹幕会被广播组静默丢弃，在线观众无从得知。
+2. **多实例跨机墙钟风险**：`sentAt` 由受理请求的实例以墙钟（`Instant.now()`）生成，在广播组所在实例再与本机 `Instant.now()` 相减，受三实例间 NTP 时钟漂移与校时回拨影响。
+
+#### 2. 已确认设计决策
+1. **彻底移除广播组 `10s` 新鲜度过滤（方案 B）**：
+   - `RoomKafkaConsumerGroupRuntime.broadcast()` 仅负责解码、单条跳过毒丸消息与 Redis Pipeline 批量 `PUBLISH`，不再按 `sentAt` 丢弃消息；
+   - 即使上游短暂恢复涌入大批积压消息，下游 `RoomSocketHandler` 的房间微批合包（`80ms / 20 条 / 16 KiB`）与单连接双水位丢旧保新（高水位 `100` 条 / 保底 `50` 条）会在入队侧立即兜底截断，单连接内存与扇出开销依然严格有界。
+2. **明确并固化全链路时钟口径**：
+   - **WS 出站队列 `2s` 滞留阈值**：继续严格使用**本机入队单调时钟（`System.nanoTime()`）**，严禁改为跨机 `sentAt`，彻底免疫多实例 NTP 时钟漂移与墙钟回拨；
+   - **`sentAt` 墙钟字段**：仅用于前端展示本地时间与 MySQL 24 小时历史过期清理（天级粒度对秒级时钟偏差完全免疫）；
+   - **单一背压收口**：整条实时广播链路（Kafka → Redis → WS）不再存在跨机墙钟相减逻辑，所有丢旧保新策略统一收口在 `RoomSocketHandler` 单一层次。
+
+#### 3. 验收补充
+- 单元测试验证：广播组消费到 `sentAt` 早于当前时间超过 `10s`（如 `15s` 前）的合法弹幕时，仍正常通过 Redis Pipeline 发布，不再被跳过。
 
 ---
 

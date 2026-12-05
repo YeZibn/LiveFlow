@@ -86,18 +86,16 @@ public final class RoomKafkaConsumerGroupRuntime {
     /**
      * 广播消费组批处理逻辑：
      * 1. 单条解码失败的毒丸消息直接记录日志与指标后跳过，不阻断同分区其他房间。
-     * 2. 跳过超过 10 秒实时新鲜窗口的积压旧消息（由前端增量历史补拉兜底，避免断网恢复后突发刷屏）。
+     * 2. 不按跨机墙钟跳过延迟消息（由下游 WebSocket 连接层基于本机单调时钟与双水位队列统一承担丢旧保新）。
      * 3. 通过 Redis Pipeline 一次网络往返批量 PUBLISH，避免单消费线程逐条同步等待 RTT。
      */
-    private void broadcast(List<ConsumerRecord<String, String>> records) {
+    void broadcast(List<ConsumerRecord<String, String>> records) {
         record PendingPublish(byte[] channel, byte[] payload, Instant sent) {}
         List<PendingPublish> batch = new ArrayList<>(records.size());
-        Instant now = Instant.now();
         for (var record : records) {
             Accepted event = decodeOrSkip(record, "broadcast", broadcastPoison);
             if (event == null) continue;
             Instant sent = Instant.parse(event.sentAt());
-            if (sent.plusSeconds(10).isBefore(now)) continue;
             batch.add(new PendingPublish(
                     state.channel(event.roomId()).getBytes(StandardCharsets.UTF_8),
                     codec.encodeLive(event).getBytes(StandardCharsets.UTF_8),
