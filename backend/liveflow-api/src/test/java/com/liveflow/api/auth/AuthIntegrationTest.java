@@ -1528,38 +1528,36 @@ class AuthIntegrationTest {
     }
 
     @Test
-    void historyProgressOnlyNotifiesIncreasesAndRespectsPartitionBlocks() throws Exception {
+    void historyProgressTracksMaxSeqAndRespectsPartitionBlocks() throws Exception {
         var browser = new Browser();
         String targetSessionId = sessionId(browser.login());
         String room = createRoomFor(browser, targetSessionId);
         String path = messagePath(room, "messages");
         String topic = MESSAGE_TEST_NAMESPACE + ".liveflow.room-message.accepted.v1";
-        try (var socket = readyRoom(browser, targetSessionId, room)) {
-            var high = historyEvent(room, 103, UUID.randomUUID(), "先到", Instant.now());
-            var late = historyEvent(room, 101, UUID.randomUUID(), "晚到", Instant.now());
-            history.append(List.of(new HistoryRecord(high, 0)));
-            sockets.notifyHistoryProgress();
-            var frame = socket.next();
-            assertThat(frame.get("type").asString()).isEqualTo("history_progress");
-            assertThat(frame.get("latestStoredSeq").asString()).isEqualTo("103");
-            history.append(List.of(new HistoryRecord(late, 1)));
-            sockets.notifyHistoryProgress();
-            assertThat(socket.frames.poll(200, TimeUnit.MILLISECONDS)).isNull();
+        var high = historyEvent(room, 103, UUID.randomUUID(), "先到", Instant.now());
+        var late = historyEvent(room, 101, UUID.randomUUID(), "晚到", Instant.now());
+        history.append(List.of(new HistoryRecord(high, 0)));
+        assertThat(history.progress(List.of(room))).singleElement()
+                .extracting(p -> p.latestStoredSeq())
+                .isEqualTo(103L);
+        history.append(List.of(new HistoryRecord(late, 1)));
+        assertThat(history.progress(List.of(room))).singleElement()
+                .extracting(p -> p.latestStoredSeq())
+                .isEqualTo(103L);
 
-            jdbc.update("""
-                    INSERT INTO room_message_processing_blocks
-                        (consumer_group, topic_name, partition_no, reason, observed_offset, reported_by, updated_at)
-                    VALUES (?, ?, ?, 'OFFSET_OUT_OF_RANGE', 0, 'fixture', UTC_TIMESTAMP(3))
-                    """, historyGroup(), topic, partition(room));
-            try {
-                failure(browser.sendPath("GET", path, null, targetSessionId, false), 503, "ROOM_MESSAGES_UNAVAILABLE");
-                failure(browser.sendPath("GET", path + "?beforeSeq=103", null, targetSessionId, false), 503,
-                        "ROOM_MESSAGES_UNAVAILABLE");
-                assertThat(history.progress(List.of(room))).isEmpty();
-            } finally {
-                jdbc.update("DELETE FROM room_message_processing_blocks WHERE consumer_group = ? AND topic_name = ?"
-                        + " AND partition_no = ? AND room_id = ''", historyGroup(), topic, partition(room));
-            }
+        jdbc.update("""
+                INSERT INTO room_message_processing_blocks
+                    (consumer_group, topic_name, partition_no, reason, observed_offset, reported_by, updated_at)
+                VALUES (?, ?, ?, 'OFFSET_OUT_OF_RANGE', 0, 'fixture', UTC_TIMESTAMP(3))
+                """, historyGroup(), topic, partition(room));
+        try {
+            failure(browser.sendPath("GET", path, null, targetSessionId, false), 503, "ROOM_MESSAGES_UNAVAILABLE");
+            failure(browser.sendPath("GET", path + "?beforeSeq=103", null, targetSessionId, false), 503,
+                    "ROOM_MESSAGES_UNAVAILABLE");
+            assertThat(history.progress(List.of(room))).isEmpty();
+        } finally {
+            jdbc.update("DELETE FROM room_message_processing_blocks WHERE consumer_group = ? AND topic_name = ?"
+                    + " AND partition_no = ? AND room_id = ''", historyGroup(), topic, partition(room));
         }
     }
 

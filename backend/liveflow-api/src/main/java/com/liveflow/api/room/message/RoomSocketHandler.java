@@ -3,7 +3,6 @@ package com.liveflow.api.room.message;
 import com.liveflow.core.auth.AuthFailure;
 import com.liveflow.core.auth.session.AuthSessionStore;
 import com.liveflow.core.room.message.RoomEvents.Message;
-import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomMessageBroadcast;
 import com.liveflow.core.room.message.RoomMessageFailure;
 import com.liveflow.core.room.service.RoomExistenceStore;
@@ -58,14 +57,11 @@ import tools.jackson.databind.json.JsonMapper;
 @Component
 public class RoomSocketHandler extends AbstractWebSocketHandler implements SmartLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(RoomSocketHandler.class);
-    private static final long HEARTBEAT_INTERVAL = Duration.ofSeconds(20).toNanos();
-    private static final long HEARTBEAT_TIMEOUT = Duration.ofSeconds(10).toNanos();
     private static final long SUBSCRIPTION_GRACE = Duration.ofSeconds(5).toNanos();
     private static final int AUTH_FRAME_LIMIT = 1024;
     private final RoomTicketService tickets;
     private final AuthSessionStore sessions;
     private final RoomMessageBroadcast broadcast;
-    private final RoomHistoryService history;
     private final JsonMapper json;
     private final ObjectReader reader;
     private final int queueCapacity;
@@ -78,6 +74,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final long batchWindowNanos;
     private final int batchMaxSize;
     private final int batchMaxBytes;
+    private final long heartbeatIntervalNanos;
+    private final long heartbeatTimeoutNanos;
     private final Semaphore capacity;
     private final Semaphore unauthenticated;
     private final Counter slowConnections;
@@ -94,7 +92,6 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
      * @param tickets 一次性票据兑换
      * @param sessions WS 绑定的登录会话复查
      * @param broadcast Redis 房间订阅
-     * @param history 房间历史水位查询
      * @param metrics 出站资源观测
      * @param json 协议 JSON 编解码器
      * @param connectionLimit 实例总连接上限
@@ -105,27 +102,39 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
      * @param writeMillis 容器阻塞发送的毫秒上限
      */
     public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
-            RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
+            MeterRegistry metrics, JsonMapper json,
             int connectionLimit, int pendingLimit, int queueCapacity,
             long authSeconds, long recheckSeconds, long writeMillis) {
-        this(tickets, sessions, broadcast, history, metrics, json,
+        this(tickets, sessions, broadcast, metrics, json,
                 connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis,
-                0, 20, 16384, 50, 100, 2);
+                0, 20, 16384, 50, 100, 2, 20_000, 10_000);
     }
 
     public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
-            RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
+            MeterRegistry metrics, JsonMapper json,
             int connectionLimit, int pendingLimit, int queueCapacity,
             long authSeconds, long recheckSeconds, long writeMillis,
             long batchWindowMillis, int batchMaxSize, int batchMaxBytes) {
-        this(tickets, sessions, broadcast, history, metrics, json,
+        this(tickets, sessions, broadcast, metrics, json,
                 connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis,
-                batchWindowMillis, batchMaxSize, batchMaxBytes, 50, 100, 2);
+                batchWindowMillis, batchMaxSize, batchMaxBytes, 50, 100, 2, 20_000, 10_000);
+    }
+
+    public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
+            MeterRegistry metrics, JsonMapper json,
+            int connectionLimit, int pendingLimit, int queueCapacity,
+            long authSeconds, long recheckSeconds, long writeMillis,
+            long batchWindowMillis, int batchMaxSize, int batchMaxBytes,
+            int retainMessages, int maxQueuedMessages, long queueStaleSeconds) {
+        this(tickets, sessions, broadcast, metrics, json,
+                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis,
+                batchWindowMillis, batchMaxSize, batchMaxBytes, retainMessages, maxQueuedMessages, queueStaleSeconds,
+                20_000, 10_000);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
     public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
-            RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
+            MeterRegistry metrics, JsonMapper json,
             @Value("${liveflow.room-messages.connection-limit:512}") int connectionLimit,
             @Value("${liveflow.room-messages.pending-limit:64}") int pendingLimit,
             @Value("${liveflow.room-messages.queue-capacity:128}") int queueCapacity,
@@ -137,17 +146,19 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             @Value("${liveflow.room-messages.batch-max-bytes:16384}") int batchMaxBytes,
             @Value("${liveflow.room-messages.queue-retain-messages:50}") int retainMessages,
             @Value("${liveflow.room-messages.queue-max-messages:100}") int maxQueuedMessages,
-            @Value("${liveflow.room-messages.queue-stale-seconds:2}") long queueStaleSeconds) {
+            @Value("${liveflow.room-messages.queue-stale-seconds:2}") long queueStaleSeconds,
+            @Value("${liveflow.room-messages.heartbeat-interval-millis:20000}") long heartbeatIntervalMillis,
+            @Value("${liveflow.room-messages.heartbeat-timeout-millis:10000}") long heartbeatTimeoutMillis) {
         if (connectionLimit < 1 || pendingLimit < 1 || queueCapacity < 1
                 || authSeconds < 1 || recheckSeconds < 1 || writeMillis < 1
                 || batchWindowMillis < 0 || batchMaxSize < 1 || batchMaxBytes < 1
-                || retainMessages < 1 || maxQueuedMessages < retainMessages || queueStaleSeconds < 1) {
-            throw new IllegalArgumentException("房间连接上限、队列容量、丢旧保新水位、微批参数和时间参数无效");
+                || retainMessages < 1 || maxQueuedMessages < retainMessages || queueStaleSeconds < 1
+                || heartbeatIntervalMillis < 1 || heartbeatTimeoutMillis < 1) {
+            throw new IllegalArgumentException("房间连接上限、队列容量、丢旧保新水位、微批参数和心跳时间参数无效");
         }
         this.tickets = tickets;
         this.sessions = sessions;
         this.broadcast = broadcast;
-        this.history = history;
         this.json = json;
         this.reader = json.readerFor(JsonNode.class).with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -169,6 +180,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         this.batchWindowNanos = Duration.ofMillis(batchWindowMillis).toNanos();
         this.batchMaxSize = batchMaxSize;
         this.batchMaxBytes = batchMaxBytes;
+        this.heartbeatIntervalNanos = Duration.ofMillis(heartbeatIntervalMillis).toNanos();
+        this.heartbeatTimeoutNanos = Duration.ofMillis(heartbeatTimeoutMillis).toNanos();
     }
 
     /**
@@ -331,8 +344,14 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             return;
         }
         if (offerLocked(connection, text(new RoomFrame("ready", roomId)), 0, false)) {
+            long now = System.nanoTime();
             connection.state = State.READY;
-            connection.lastPing = connection.lastCheck = System.nanoTime();
+            connection.lastActivityAt = now;
+            connection.lastCheck = now;
+            connection.pingDue = false;
+            connection.pingInFlight = false;
+            connection.pongReceivedInFlight = false;
+            connection.awaitingPong = false;
             unauthenticated.release();
         }
     }
@@ -422,9 +441,14 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     protected void handlePongMessage(WebSocketSession socket, PongMessage frame) {
         var connection = connections.get(socket.getId());
         if (connection == null) return;
+        long now = System.nanoTime();
         connection.lock.lock();
         try {
+            if (connection.pingInFlight) {
+                connection.pongReceivedInFlight = true;
+            }
             connection.awaitingPong = false;
+            connection.lastActivityAt = now;
         } finally {
             connection.lock.unlock();
         }
@@ -503,42 +527,6 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         }
     }
 
-    /** 批读活跃房间的最大落库序号，帮助连接发现漏收的新消息。 */
-    @Scheduled(fixedDelay = 3000)
-    public void notifyHistoryProgress() {
-        var active = new ArrayList<Room>();
-        for (Room room : rooms.values()) {
-            synchronized (room) {
-                if (room.ready && !room.members.isEmpty()) active.add(room);
-            }
-        }
-        for (int start = 0; start < active.size(); start += 100) {
-            List<String> ids = active.subList(start, Math.min(start + 100, active.size())).stream().map(r -> r.id).toList();
-            try {
-                for (var progress : history.progress(ids)) {
-                    var room = rooms.get(progress.roomId());
-                    if (room == null) continue;
-                    synchronized (room) {
-                        long latest = progress.latestStoredSeq();
-                        var frame = text(new HistoryFrame("history_progress", Long.toString(latest)));
-                        for (var member : room.members) {
-                            member.lock.lock();
-                            try {
-                                // 仅在成功入队后更新该连接的通知进度，迟到补写不会重复通知。
-                                if (member.state == State.READY && latest > member.lastHistoryProgress
-                                        && offerLocked(member, frame, 0, false)) member.lastHistoryProgress = latest;
-                            } finally {
-                                member.lock.unlock();
-                            }
-                        }
-                    }
-                }
-            } catch (RuntimeException failure) {
-                LOG.debug("弹幕历史进度将在下一轮重查 failure={}", failure.getClass().getSimpleName());
-            }
-        }
-    }
-
     /** @return 先等待容器排空 HTTP，再关闭连接，最后停止 Kafka。 */
     @Override
     public int getPhase() {
@@ -575,12 +563,13 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     }
 
     private void maintainReadyLocked(Connection connection, long now, List<Connection> dueRechecks) {
-        if (connection.awaitingPong && now - connection.lastPing >= HEARTBEAT_TIMEOUT) {
+        if (connection.awaitingPong && now - connection.pingSentAt >= heartbeatTimeoutNanos) {
             closeLocked(connection, CloseStatus.SESSION_NOT_RELIABLE, null);
-        } else if (!connection.awaitingPong && now - connection.lastPing >= HEARTBEAT_INTERVAL) {
-            connection.lastPing = now;
-            connection.awaitingPong = true;
-            if (!offerLocked(connection, new PingMessage(), 0, false)) return;
+            return;
+        } else if (!connection.awaitingPong && !connection.pingDue && !connection.pingInFlight
+                && now - connection.lastActivityAt >= heartbeatIntervalNanos) {
+            connection.pingDue = true;
+            connection.notEmpty.signal();
         }
         if (connection.state == State.READY && !connection.checking && now - connection.lastCheck >= recheckInterval) {
             connection.checking = true;
@@ -689,6 +678,8 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         if (connection.state == State.CLOSED) return;
         if (connection.state != State.READY) unauthenticated.release();
         connection.state = State.CLOSED;
+        connection.pingDue = false;
+        connection.awaitingPong = false;
         connection.outgoing.clear();
         connection.droppableMessages = 0;
         connection.outgoing.addLast(new Output(frame, status, System.nanoTime(), 0, false));
@@ -700,32 +691,63 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         try {
             while (true) {
                 Output output = null;
+                boolean sendPing = false;
                 connection.lock.lock();
                 try {
-                    while (connection.outgoing.isEmpty()) {
+                    while (connection.outgoing.isEmpty() && !(connection.state != State.CLOSED && connection.pingDue)) {
                         connection.notEmpty.await();
                     }
-                    long now = System.nanoTime();
-                    while (!connection.outgoing.isEmpty()) {
-                        Output head = connection.outgoing.pollFirst();
-                        if (head.droppable()) {
-                            connection.droppableMessages -= head.messageCount();
+                    if (connection.state != State.CLOSED && connection.pingDue) {
+                        connection.pingDue = false;
+                        connection.pingInFlight = true;
+                        connection.pongReceivedInFlight = false;
+                        sendPing = true;
+                    } else {
+                        long now = System.nanoTime();
+                        while (!connection.outgoing.isEmpty()) {
+                            Output head = connection.outgoing.pollFirst();
+                            if (head.droppable()) {
+                                connection.droppableMessages -= head.messageCount();
+                            }
+                            if (connection.state == State.CLOSED && head.closeStatus() == null) {
+                                continue;
+                            }
+                            if (head.droppable()
+                                    && now - head.queuedAt() > queueStaleNanos
+                                    && connection.droppableMessages >= retainMessages) {
+                                droppedStaleFrames.increment();
+                                droppedStaleMessages.increment(head.messageCount());
+                                continue;
+                            }
+                            output = head;
+                            break;
                         }
-                        if (connection.state == State.CLOSED && head.closeStatus() == null) {
-                            continue;
-                        }
-                        if (head.droppable()
-                                && now - head.queuedAt() > queueStaleNanos
-                                && connection.droppableMessages >= retainMessages) {
-                            droppedStaleFrames.increment();
-                            droppedStaleMessages.increment(head.messageCount());
-                            continue;
-                        }
-                        output = head;
-                        break;
                     }
                 } finally {
                     connection.lock.unlock();
+                }
+                if (sendPing) {
+                    if (connection.socket.isOpen()) {
+                        connection.socket.sendMessage(new PingMessage());
+                    }
+                    long sentAt = System.nanoTime();
+                    connection.lock.lock();
+                    try {
+                        connection.pingInFlight = false;
+                        if (connection.state != State.CLOSED) {
+                            if (connection.pongReceivedInFlight) {
+                                connection.pongReceivedInFlight = false;
+                                connection.awaitingPong = false;
+                                connection.lastActivityAt = sentAt;
+                            } else {
+                                connection.pingSentAt = sentAt;
+                                connection.awaitingPong = true;
+                            }
+                        }
+                    } finally {
+                        connection.lock.unlock();
+                    }
+                    continue;
                 }
                 if (output == null) continue;
                 if (output.frame() != null && connection.socket.isOpen()) {
@@ -799,8 +821,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         volatile State state = State.PENDING;
         Binding binding;
         long lastCheck;
-        long lastPing;
-        long lastHistoryProgress;
+        long lastActivityAt;
+        long pingSentAt;
+        boolean pingDue;
+        boolean pingInFlight;
+        boolean pongReceivedInFlight;
         boolean awaitingPong;
         boolean checking;
         int droppableMessages;
@@ -814,7 +839,6 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private record Output(WebSocketMessage<?> frame, CloseStatus closeStatus, long queuedAt,
             int messageCount, boolean droppable) {}
     private record RoomFrame(String type, String roomId) {}
-    private record HistoryFrame(String type, String latestStoredSeq) {}
     private record MessageItem(String roomSeq, java.util.UUID messageId, String senderName,
             String content, String sentAt) {}
     private record MessageFrame(String type, String roomSeq, java.util.UUID messageId, String senderName,

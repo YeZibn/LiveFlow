@@ -35,9 +35,9 @@ flowchart LR
 
 | 参与方 | 职责 |
 | --- | --- |
-| Vue 房间页 | 管理发送草稿和不确定态回执查询，按 `afterSeq` 增量补拉并合并实时与历史弹幕，按房间序号展示。 |
+| Vue 房间页 | 管理发送草稿和不确定态回执查询，就绪时拉取单页最近 50 条历史建窗，实时接收弹幕并按 `beforeSeq` 上翻历史。 |
 | 同源反向代理 | 对外提供 Vue、`/api` 和 `/ws`，在可用实例间分配新请求和 WebSocket 握手。 |
-| `liveflow-api` | 提供 Spring MVC 接口和 WebSocket，使用可信会话身份，按房间管理连接和入队顺序，回传历史进度。 |
+| `liveflow-api` | 提供 Spring MVC 接口和 WebSocket，使用可信会话身份，按房间管理连接、微批合包、分级背压与优先心跳。 |
 | `liveflow-core` | 维护输入校验、发送者显示名、发送编排与同步回滚、回执兜底查询、历史查询及写入事务。业务依赖通过接口承接。 |
 | `liveflow-infrastructure` | 适配 Kafka 幂等 Producer、广播与历史两个消费组、Redis Lua（预约/确认/回滚/定序）、房间频道分发和历史清理任务。 |
 | Kafka | 仅维护正式弹幕 Topic（`accepted`，分区数可配置）。同一房间的消息按 `roomId` 路由到同一分区。 |
@@ -84,11 +84,10 @@ Ticket 签发、WebSocket 兑票、发送和历史共用房间模块的存在性
 2. 历史组独立读取 `accepted` 主题，按分区批量提交 MySQL。允许序号缺口和迟到补写，重复事件幂等跳过，单条键冲突或反序列化毒丸仅记录日志与指标后跳过，不阻断同分区其他消息。历史记录和最大落库序号同事务提交后再确认 Kafka offset。 [历史写入与进度](database.md#历史写入和水位)
 3. 历史与实时复用 `messageId`、`roomSeq`、`senderName`、`content` 和 `sentAt`。同一房间按 `roomSeq` 排序，`sentAt` 用于本地秒级展示。 [弹幕字段](api.md#弹幕数据)
 
-### 进房、增量补拉与回看
+### 进房、单页建窗与回看
 
-1. 申请一次性 Ticket 建立 WebSocket。收到 `ready` 后，实时帧立即进入列表，首次并行读取最近 100 条历史。登录会话切换、换房和页面卸载时清理旧房间的请求和连接。 [WebSocket 协议](api.md#websocket-接收协议)
-2. 断线重连、`resync_required` 或收到高于本地已见最大序号的 `history_progress` 时，改用 `afterSeq` / `throughSeq` 增量范围接口补拉，起点回退 20 条（`afterSeq = max(0, latestSeen - 20)`）以覆盖毫秒级并发乱序到达的迟到弹幕，按 `messageId` / `roomSeq` 幂等去重。收到 `history_progress` 时叠加 `0–1500ms` 随机抖动延迟，消除大房间周期性 DB 惊群。 [合并与恢复](api.md#前端合并与恢复)
-3. 向上滚动进入回看与「查看新消息」交互沿用既有分页规则，可逐页访问 MySQL 保留的 24 小时历史。 [回看操作](api.md#向上加载更早的弹幕)
+1. 申请一次性 Ticket 建立 WebSocket。首次进房 `ready`、断线重连就绪与订阅恢复 `resync_required` 复用同一套逻辑：实时帧立即进入列表，并行发起单次 `limit=50` 最近历史快照请求，返回后合并晚于快照上界的新到实时弹幕并裁至最新 50 条。登录会话切换、换房和页面卸载时清理旧房间的请求和连接。 [WebSocket 协议](api.md#websocket-接收协议) · [合并与恢复](api.md#前端合并与恢复)
+2. 向上滚动进入回看与「查看新消息」交互沿用 `beforeSeq` 分页规则，可逐页访问 MySQL 保留的 24 小时历史。 [回看操作](api.md#向上加载更早的弹幕)
 
 ## 异常、并发与恢复
 
@@ -98,9 +97,9 @@ Ticket 签发、WebSocket 兑票、发送和历史共用房间模块的存在性
 | 定序阶段依赖失败或 Producer 未发送即同步失败 | 执行 `rollback-claim.lua` 原子撤销本次冷却、预约和回执占位，用户可立即重试。 |
 | 发送超时或 Broker 确认结果不明 | 保留 `PENDING` 并返回 `503 MESSAGE_SUBMISSION_UNKNOWN`（附 `submissionId`）；回执接口查到 `pending` 时按 `messageId` 反查 MySQL 唯一索引兜底。 |
 | Redis 房间序号键因故障重启丢失 | `next-room-seq.lua` 返回 `MISS`，自动查 MySQL `latest_stored_seq + 1000` 并通过 `SET NX` + `INCR` 无锁自愈，永不回退。 |
-| 并发发送出现毫秒级乱序或发送失败产生空洞 | 实时列表按 `roomSeq` 升序插入，MySQL 历史允许缺号与迟到补写，前端增量补拉回退 20 条窗口捞回迟到消息。 |
+| 并发发送出现毫秒级乱序或发送失败产生空洞 | 实时列表按 `roomSeq` 升序插入，MySQL 历史允许缺号与迟到补写；在线偶发漏收不自动追查，上翻回看或重连即可从 MySQL 读回。 |
 | `accepted` 主题出现无法解码的单条毒丸消息 | 广播组与历史组均记录错误日志与指标后单条跳过，不阻断同分区其余房间推进。 |
-| 单个应用实例下线或动态扩缩容 | 无需修改静态成员配置，Kafka 自动重新平衡广播与历史分区，受影响观众重连并按 `afterSeq` 增量补拉。 |
+| 单个应用实例下线或动态扩缩容 | 无需修改静态成员配置，Kafka 自动重新平衡广播与历史分区，受影响观众重连并通过单次 `limit=50` 快照校准窗口。 |
 
 ## 专业文档
 

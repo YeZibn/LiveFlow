@@ -61,7 +61,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   const pendingContent = computed(() => pending.value?.unknown ? pending.value.body.content : '')
   const canCheckReceipt = computed(() => pending.value?.receipt !== undefined)
   const checkingReceipt = ref(false)
-  let latestSeen = 0n
   let historyRefresh: HistoryRefresh | undefined
   let receiptExpiry: number | undefined
   let cooldownTimer: number | undefined
@@ -167,10 +166,7 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
           } else if (frame.type === 'messages') {
             receiveMessages(frame.items, false)
           } else if (frame.type === 'resync_required') {
-            refreshHistory(0)
-          } else if (frame.type === 'history_progress' && BigInt(frame.latestStoredSeq) > latestSeen) {
-            // 为全房间同步收到的进度通知叠加 0-1500ms 随机抖动，消除 DB 惊群。
-            refreshHistory(Math.floor(Math.random() * 1500))
+            refreshHistory()
           }
         }
       }
@@ -218,8 +214,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
       })
       view.messages = mergeMessages(view.messages, visibleRange, persisted)
     }
-    const last = incoming.at(-1)
-    if (last && BigInt(last.roomSeq) > latestSeen) latestSeen = BigInt(last.roomSeq)
     recent.value = mergeMessages(recent.value, incoming, persisted, RECENT_WINDOW_LIMIT)
   }
 
@@ -314,12 +308,12 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   }
 
   /** 将多次同步提示合并成一个请求，已在途时最多保留一次后续刷新。 */
-  function refreshHistory(initialDelay = 0) {
+  function refreshHistory() {
     const refresh = historyRefresh
     if (!refresh) return
     if (!refresh.inFlight && refresh.timer === undefined) refresh.failures = 0
     refresh.queued = true
-    scheduleHistory(refresh, initialDelay)
+    scheduleHistory(refresh, 0)
   }
 
   /**
@@ -335,11 +329,9 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
   }
 
   /**
-   * 同步房间历史：
-   * - 首次进房（latestSeen === 0n）：无游标读取最近 100 条建立初始窗口。
-   * - 后续重连 / resync_required / history_progress：使用 afterSeq 增量范围分页补拉。
-   *   将下界回退 20 条（max(0, latestSeen - 20)），用于捞回 Redis 并发定序下毫秒级乱序迟到的弹幕；
-   *   最多连续补拉 5 页（约 500 条），若仍有未读页（超长断线）则直接回退拉取最近 100 条重置窗口。
+   * 同步房间历史（首次进房、重连就绪与订阅恢复复用同一套逻辑）：
+   * 仅发起单次 limit=50 的最近历史快照查询，期间继续接收实时帧；
+   * 返回后以 MySQL 持久快照为权威基准，合并晚于快照上界的新到实时弹幕，再裁至最新 50 条。
    * @param refresh 发起本轮查询的连接状态，用对象身份隔离迟到响应
    */
   async function synchronize(refresh: HistoryRefresh) {
@@ -348,34 +340,21 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     syncing.value = true
     let delay = 0
     try {
-      if (latestSeen === 0n) {
-        const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId))
-        if (refresh !== historyRefresh) return
-        receiveMessages(page.items, true)
-        if (BigInt(page.latestStoredSeq) > latestSeen) latestSeen = BigInt(page.latestStoredSeq)
-      } else {
-        // 回退 20 条乱序缓冲窗口进行增量补拉，最多连续 5 页，超长断线回退最近 100 条。
-        let afterSeq: string | null = (latestSeen > 20n ? latestSeen - 20n : 0n).toString()
-        let throughSeq: string | undefined
-        let pages = 0
-        while (afterSeq !== null && pages < 5) {
-          const cursor: { afterSeq: string; throughSeq?: string } = throughSeq === undefined
-            ? { afterSeq } : { afterSeq, throughSeq }
-          const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId, cursor))
-          if (refresh !== historyRefresh) return
-          receiveMessages(page.items, true)
-          if (BigInt(page.latestStoredSeq) > latestSeen) latestSeen = BigInt(page.latestStoredSeq)
-          throughSeq = page.throughSeq
-          afterSeq = page.nextAfterSeq
-          pages++
-        }
-        if (afterSeq !== null) {
-          const page = await withSession(sessionId => requestRoomHistory(sessionId, roomId))
-          if (refresh !== historyRefresh) return
-          receiveMessages(page.items, true)
-          if (BigInt(page.latestStoredSeq) > latestSeen) latestSeen = BigInt(page.latestStoredSeq)
-        }
+      const page = await withSession(sessionId =>
+        requestRoomHistory(sessionId, roomId, { limit: RECENT_WINDOW_LIMIT }))
+      if (refresh !== historyRefresh) return
+      const snapshotUpper = BigInt(page.throughSeq)
+      const newerLive = recent.value.filter(item => BigInt(item.roomSeq) > snapshotUpper)
+      const view = reading.value
+      if (view && page.items.length > 0) {
+        const first = BigInt(view.messages[0].roomSeq)
+        const visibleRange = page.items.filter(item => {
+          const sequence = BigInt(item.roomSeq)
+          return sequence >= first && sequence <= view.head
+        })
+        view.messages = mergeMessages(view.messages, visibleRange, true)
       }
+      recent.value = mergeMessages(newerLive, page.items, true, RECENT_WINDOW_LIMIT)
       refresh.failures = 0
       syncFeedback.value = ''
     } catch (failure) {

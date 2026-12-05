@@ -54,7 +54,7 @@ Redis 保存账号当前会话、一次性 Ticket、发送冷却、提交绑定�
 1. 房间首条本机连接通过 Ticket 鉴权后注册订阅。收到 Redis 订阅确认后，同一房间调度器先为连接排入 `ready`，随后才允许该连接使用实时入队。
 2. `RedisRoomMessageBroadcast` 的监听容器使用**独立执行器**（虚拟线程或有界线程池）派发 `RoomSocketHandler.deliver()`，不再使用 `Runnable::run` 占用 Lettuce Netty EventLoop 线程，防止大房间序列化与锁竞争拖慢同一连接上的其他房间。
 3. 同房间的连接复用订阅。最后一条连接离开后给予 5 秒取消订阅宽限。引用计数和订阅代次受房间串行状态保护。
-4. Redis 订阅中断恢复后向活跃房间发送 `resync_required`。网关每 3 秒批量读取活跃房间的 MySQL 最大落库序号并下发 `history_progress`，前端叠加随机抖动后通过 `afterSeq` 增量补拉。 [Redis Pub/Sub 投递](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics) · [前端恢复](api.md#前端合并与恢复)
+4. Redis 订阅中断恢复后向活跃房间发送 `resync_required`，由客户端复用单次 `limit=50` 最近历史快照校准实时窗口（已移除原每 3 秒 `history_progress` 周期轮询与前端多页自动追赶，详见 [第四阶段实时恢复简化与心跳修正设计](../../performance/phase4-ws-recovery-simplification-and-heartbeat-fix.md)）。 [Redis Pub/Sub 投递](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics) · [前端恢复](api.md#前端合并与恢复)
 
 ## JVM 连接资源
 

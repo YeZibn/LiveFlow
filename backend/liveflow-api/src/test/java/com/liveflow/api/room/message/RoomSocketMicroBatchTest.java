@@ -2,7 +2,6 @@ package com.liveflow.api.room.message;
 
 import com.liveflow.core.auth.session.AuthSessionStore;
 import com.liveflow.core.room.message.RoomEvents.Message;
-import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomMessageBroadcast;
 import com.liveflow.core.room.message.RoomTicketService;
 import com.liveflow.core.room.message.RoomTicketStore.Binding;
@@ -133,8 +132,7 @@ class RoomSocketMicroBatchTest {
         var tickets = mock(RoomTicketService.class);
         var sessions = mock(AuthSessionStore.class);
         var broadcast = mock(RoomMessageBroadcast.class);
-        var history = mock(RoomHistoryService.class);
-        var handler = new RoomSocketHandler(tickets, sessions, broadcast, history,
+        var handler = new RoomSocketHandler(tickets, sessions, broadcast,
                 new SimpleMeterRegistry(), json, 16, 8, 64, 5, 15, 5000,
                 batchWindowMillis, batchMaxSize, batchMaxBytes);
         handler.start();

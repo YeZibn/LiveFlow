@@ -13,7 +13,6 @@ type RoomFrame =
   | (RoomMessage & { type: 'message' })
   | { type: 'messages'; items: RoomMessage[] }
   | { type: 'ready' | 'resync_required'; roomId: string }
-  | { type: 'history_progress'; latestStoredSeq: string }
   | { type: 'error'; code: string; message: string }
 
 interface TicketResponse { ticket: string; expiresIn: number }
@@ -38,7 +37,10 @@ export type MessageReceipt =
 
 export interface MessageSubmission { clientMessageId: string; content: string }
 
-export type HistoryCursor = { beforeSeq: string } | { afterSeq: string; throughSeq?: string }
+export type HistoryCursor =
+  | { beforeSeq: string; limit?: number }
+  | { afterSeq: string; throughSeq?: string; limit?: number }
+  | { limit?: number }
 
 export interface HistoryPage {
   items: RoomMessage[]
@@ -132,14 +134,17 @@ export async function requestRoomHistory(sessionId: string, roomId: string, curs
   const params = new URLSearchParams()
   const before = cursor && 'beforeSeq' in cursor ? cursor.beforeSeq : undefined
   const range = cursor && 'afterSeq' in cursor ? cursor : undefined
+  const pageLimit = cursor?.limit ?? 100
   if (before !== undefined) params.set('beforeSeq', before)
   if (range) {
     params.set('afterSeq', range.afterSeq)
     if (range.throughSeq !== undefined) params.set('throughSeq', range.throughSeq)
   }
+  if (cursor?.limit !== undefined) params.set('limit', String(cursor.limit))
   const path = `${roomUrl(roomId)}/messages`
-  const page = await requestJson<HistoryPage>(cursor ? `${path}?${params}` : path, { sessionId })
-  if (!isObject(page) || !Array.isArray(page.items) || page.items.length > 100 || !page.items.every(isMessage)
+  const query = params.toString()
+  const page = await requestJson<HistoryPage>(query ? `${path}?${query}` : path, { sessionId })
+  if (!isObject(page) || !Array.isArray(page.items) || page.items.length > pageLimit || !page.items.every(isMessage)
     || !isSequence(page.latestStoredSeq) || !isSequence(page.throughSeq)) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '历史响应无效。')
   }
@@ -149,8 +154,8 @@ export async function requestRoomHistory(sessionId: string, roomId: string, curs
   const first = page.items[0]?.roomSeq
   const last = page.items.at(-1)?.roomSeq
   if (upper !== (requestedUpper < latest ? requestedUpper : latest)
-    || (page.nextBeforeSeq !== null && (range || page.items.length !== 100 || page.nextBeforeSeq !== first))
-    || (page.nextAfterSeq !== null && (!range || page.items.length !== 100 || page.nextAfterSeq !== last))) {
+    || (page.nextBeforeSeq !== null && (range || page.items.length !== pageLimit || page.nextBeforeSeq !== first))
+    || (page.nextAfterSeq !== null && (!range || page.items.length !== pageLimit || page.nextAfterSeq !== last))) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '历史分页游标无效。')
   }
 
@@ -192,9 +197,6 @@ export function decodeRoomFrame(data: unknown): RoomFrame | undefined {
   if (!isObject(frame)) return undefined
   if ((frame.type === 'ready' || frame.type === 'resync_required') && isUuid(frame.roomId)) {
     return { type: frame.type, roomId: frame.roomId }
-  }
-  if (frame.type === 'history_progress' && isSequence(frame.latestStoredSeq)) {
-    return { type: 'history_progress', latestStoredSeq: frame.latestStoredSeq }
   }
   if (frame.type === 'error' && typeof frame.code === 'string' && typeof frame.message === 'string') {
     return { type: 'error', code: frame.code, message: frame.message }

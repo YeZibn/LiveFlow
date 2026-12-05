@@ -2,7 +2,7 @@
 
 - **文档状态**：已实现并验证
 - **基线与压测证据**：[16 核三实例集群压测与微批 A/B 报告](../../benchmarks/ubuntu-wsl-three-instance-2026-12-05/report.md)
-- **关联设计**：[第二阶段 WS 房间级微批合并帧](phase2-ws-micro-batching.md) · [直播间弹幕 V2 存储与连接资源](../room-messages/v2/storage.md#jvm-连接资源) · [直播间弹幕模块设计](../room-messages/design.md)
+- **关联设计**：[第二阶段 WS 房间级微批合并帧](phase2-ws-micro-batching.md) · [第四阶段实时恢复简化与心跳修正](phase4-ws-recovery-simplification-and-heartbeat-fix.md) · [直播间弹幕 V2 存储与连接资源](../room-messages/v2/storage.md#jvm-连接资源) · [直播间弹幕模块设计](../room-messages/design.md)
 
 ---
 

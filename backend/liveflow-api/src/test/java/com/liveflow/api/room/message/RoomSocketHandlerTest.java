@@ -2,7 +2,6 @@ package com.liveflow.api.room.message;
 
 import com.liveflow.core.auth.session.AuthSessionStore;
 import com.liveflow.core.room.message.RoomEvents;
-import com.liveflow.core.room.message.RoomHistoryService;
 import com.liveflow.core.room.message.RoomMessageBroadcast;
 import com.liveflow.core.room.message.RoomTicketService;
 import com.liveflow.core.room.message.RoomTicketStore.Binding;
@@ -19,6 +18,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.PingMessage;
+import org.springframework.web.socket.PongMessage;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.json.JsonMapper;
@@ -55,7 +56,7 @@ class RoomSocketHandlerTest {
             return () -> {};
         };
         var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                mock(RoomHistoryService.class), metrics, json,
+                metrics, json,
                 8, 4, 16, 5, 15, 5000, 0, 20, 16384, 5, 8, 10);
 
         var slow = mock(WebSocketSession.class);
@@ -152,7 +153,7 @@ class RoomSocketHandlerTest {
             return () -> {};
         };
         var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                mock(RoomHistoryService.class), metrics, json,
+                metrics, json,
                 8, 4, 16, 5, 15, 5000, 0, 20, 16384, 5, 10, 1);
 
         var slow = mock(WebSocketSession.class);
@@ -228,7 +229,7 @@ class RoomSocketHandlerTest {
             return () -> {};
         };
         var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                mock(RoomHistoryService.class), metrics, json,
+                metrics, json,
                 8, 4, 20, 5, 15, 5000, 0, 20, 16384, 5, 15, 1);
 
         var slow = mock(WebSocketSession.class);
@@ -308,7 +309,7 @@ class RoomSocketHandlerTest {
             return () -> {};
         };
         var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                mock(RoomHistoryService.class), metrics, json,
+                metrics, json,
                 8, 4, 10, 5, 15, 5000, 0, 20, 16384, 3, 5, 10);
 
         var slow = mock(WebSocketSession.class);
@@ -391,7 +392,7 @@ class RoomSocketHandlerTest {
         };
         // connectionLimit=1，验证死连接关闭后必须释放连接许可
         var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                mock(RoomHistoryService.class), new SimpleMeterRegistry(), json,
+                new SimpleMeterRegistry(), json,
                 1, 1, 16, 5, 15, 5000, 0, 20, 16384, 5, 10, 2);
 
         var dead = mock(WebSocketSession.class);
@@ -458,7 +459,7 @@ class RoomSocketHandlerTest {
             return () -> {};
         };
         var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
-                mock(RoomHistoryService.class), metrics, json,
+                metrics, json,
                 8, 4, 2, 5, 15, 5000, 0, 20, 16384, 1, 2, 10);
 
         var slow = mock(WebSocketSession.class);
@@ -503,6 +504,208 @@ class RoomSocketHandlerTest {
             assertThat(metrics.counter("liveflow.room.messages.websocket.slow").count()).isEqualTo(1.0);
         } finally {
             releaseSlow.countDown();
+            handler.stop();
+        }
+    }
+
+    @Test
+    void pingPrioritizedAheadOfQueuedDanmakuAndDoesNotTimeoutWhileQueued() throws Exception {
+        var ticketService = mock(RoomTicketService.class);
+        var roomId = UUID.randomUUID().toString();
+        when(ticketService.redeem("slow")).thenReturn(new Binding(1, UUID.randomUUID(), roomId));
+        var callback = new AtomicReference<Consumer<RoomEvents.Message>>();
+        var subscribed = new AtomicReference<Runnable>();
+        var registered = new CountDownLatch(1);
+        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
+            callback.set(events);
+            subscribed.set(ready);
+            registered.countDown();
+            return () -> {};
+        };
+        // 心跳间隔 80ms、Pong 超时 120ms，便于确定性验证排队超过 120ms 不误杀且 Ping 优先插队
+        var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
+                new SimpleMeterRegistry(), json,
+                8, 4, 16, 5, 60, 5000, 0, 20, 16384, 50, 100, 10, 80, 120);
+
+        var slow = mock(WebSocketSession.class);
+        when(slow.getId()).thenReturn("slow");
+        when(slow.isOpen()).thenReturn(true);
+        var sentOrder = new LinkedBlockingQueue<String>();
+        var readyLatch = new CountDownLatch(1);
+        var firstWriteStarted = new CountDownLatch(1);
+        var releaseFirstWrite = new CountDownLatch(1);
+        var closed = new LinkedBlockingQueue<CloseStatus>();
+
+        doAnswer(call -> {
+            Object arg = call.getArgument(0);
+            if (arg instanceof PingMessage) {
+                sentOrder.add("PING");
+                handler.handleMessage(slow, new PongMessage());
+            } else {
+                var frame = json.readTree(((TextMessage) arg).getPayload());
+                if (frame.get("type").asString().equals("ready")) {
+                    readyLatch.countDown();
+                } else {
+                    String content = frame.get("content").asString();
+                    if (content.equals("m1")) {
+                        firstWriteStarted.countDown();
+                        assertThat(releaseFirstWrite.await(5, TimeUnit.SECONDS)).isTrue();
+                    }
+                    sentOrder.add(content);
+                }
+            }
+            return null;
+        }).when(slow).sendMessage(any());
+        doAnswer(call -> {
+            closed.add(call.getArgument(0));
+            return null;
+        }).when(slow).close(any(CloseStatus.class));
+
+        try {
+            handler.afterConnectionEstablished(slow);
+            handler.handleMessage(slow, new TextMessage("{\"type\":\"auth\",\"ticket\":\"slow\"}"));
+            assertThat(registered.await(2, TimeUnit.SECONDS)).isTrue();
+            subscribed.get().run();
+            assertThat(readyLatch.await(2, TimeUnit.SECONDS)).isTrue();
+
+            callback.get().accept(msg(1, "m1"));
+            assertThat(firstWriteStarted.await(2, TimeUnit.SECONDS)).isTrue();
+            callback.get().accept(msg(2, "m2"));
+            callback.get().accept(msg(3, "m3"));
+
+            // 等待超过心跳间隔，触发 pingDue；再等超过 120ms 超时阈值再次 maintain，确认排队期不误杀
+            Thread.sleep(95);
+            handler.maintain();
+            Thread.sleep(160);
+            handler.maintain();
+            assertThat(closed.poll(50, TimeUnit.MILLISECONDS)).isNull();
+
+            releaseFirstWrite.countDown();
+            List<String> order = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                order.add(sentOrder.poll(2, TimeUnit.SECONDS));
+            }
+            // m1 写完后 Ping 必须插队先于 m2、m3 发出
+            assertThat(order).containsExactly("m1", "PING", "m2", "m3");
+            assertThat(closed.poll(150, TimeUnit.MILLISECONDS)).isNull();
+        } finally {
+            releaseFirstWrite.countDown();
+            handler.stop();
+        }
+    }
+
+    @Test
+    void pongArrivingBeforePingSendReturnsDoesNotTriggerFalseTimeout() throws Exception {
+        var ticketService = mock(RoomTicketService.class);
+        var roomId = UUID.randomUUID().toString();
+        when(ticketService.redeem("fast-pong")).thenReturn(new Binding(1, UUID.randomUUID(), roomId));
+        var subscribed = new AtomicReference<Runnable>();
+        var registered = new CountDownLatch(1);
+        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
+            subscribed.set(ready);
+            registered.countDown();
+            return () -> {};
+        };
+        var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
+                new SimpleMeterRegistry(), json,
+                8, 4, 16, 5, 60, 5000, 0, 20, 16384, 50, 100, 10, 80, 120);
+
+        var socket = mock(WebSocketSession.class);
+        when(socket.getId()).thenReturn("fast-pong");
+        when(socket.isOpen()).thenReturn(true);
+        var readyLatch = new CountDownLatch(1);
+        var pingSent = new CountDownLatch(1);
+        var closed = new LinkedBlockingQueue<CloseStatus>();
+
+        doAnswer(call -> {
+            Object arg = call.getArgument(0);
+            if (arg instanceof PingMessage) {
+                // 模拟对端极快回复 Pong：在 sendMessage(Ping) 尚未返回前就触发了 handlePongMessage
+                handler.handleMessage(socket, new PongMessage());
+                pingSent.countDown();
+            } else {
+                var frame = json.readTree(((TextMessage) arg).getPayload());
+                if (frame.get("type").asString().equals("ready")) readyLatch.countDown();
+            }
+            return null;
+        }).when(socket).sendMessage(any());
+        doAnswer(call -> {
+            closed.add(call.getArgument(0));
+            return null;
+        }).when(socket).close(any(CloseStatus.class));
+
+        try {
+            handler.afterConnectionEstablished(socket);
+            handler.handleMessage(socket, new TextMessage("{\"type\":\"auth\",\"ticket\":\"fast-pong\"}"));
+            assertThat(registered.await(2, TimeUnit.SECONDS)).isTrue();
+            subscribed.get().run();
+            assertThat(readyLatch.await(2, TimeUnit.SECONDS)).isTrue();
+
+            Thread.sleep(95);
+            handler.maintain();
+            assertThat(pingSent.await(2, TimeUnit.SECONDS)).isTrue();
+            // 经过超过 120ms 的 Pong 超时窗口后调用 maintain，不应发生假超时关闭
+            Thread.sleep(160);
+            handler.maintain();
+            assertThat(closed.poll(150, TimeUnit.MILLISECONDS)).isNull();
+        } finally {
+            handler.stop();
+        }
+    }
+
+    @Test
+    void closesConnectionWithSessionNotReliableWhenPongTimesOutAfterPingSent() throws Exception {
+        var ticketService = mock(RoomTicketService.class);
+        var roomId = UUID.randomUUID().toString();
+        when(ticketService.redeem("silent")).thenReturn(new Binding(1, UUID.randomUUID(), roomId));
+        var subscribed = new AtomicReference<Runnable>();
+        var registered = new CountDownLatch(1);
+        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
+            subscribed.set(ready);
+            registered.countDown();
+            return () -> {};
+        };
+        var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
+                new SimpleMeterRegistry(), json,
+                8, 4, 16, 5, 60, 5000, 0, 20, 16384, 50, 100, 10, 80, 120);
+
+        var socket = mock(WebSocketSession.class);
+        when(socket.getId()).thenReturn("silent");
+        when(socket.isOpen()).thenReturn(true);
+        var readyLatch = new CountDownLatch(1);
+        var pingSent = new CountDownLatch(1);
+        var closed = new LinkedBlockingQueue<CloseStatus>();
+
+        doAnswer(call -> {
+            Object arg = call.getArgument(0);
+            if (arg instanceof PingMessage) {
+                pingSent.countDown();
+            } else {
+                var frame = json.readTree(((TextMessage) arg).getPayload());
+                if (frame.get("type").asString().equals("ready")) readyLatch.countDown();
+            }
+            return null;
+        }).when(socket).sendMessage(any());
+        doAnswer(call -> {
+            closed.add(call.getArgument(0));
+            return null;
+        }).when(socket).close(any(CloseStatus.class));
+
+        try {
+            handler.afterConnectionEstablished(socket);
+            handler.handleMessage(socket, new TextMessage("{\"type\":\"auth\",\"ticket\":\"silent\"}"));
+            assertThat(registered.await(2, TimeUnit.SECONDS)).isTrue();
+            subscribed.get().run();
+            assertThat(readyLatch.await(2, TimeUnit.SECONDS)).isTrue();
+
+            Thread.sleep(95);
+            handler.maintain();
+            assertThat(pingSent.await(2, TimeUnit.SECONDS)).isTrue();
+            // Ping 写出后超过 120ms 未收到 Pong，应以 SESSION_NOT_RELIABLE 关闭
+            Thread.sleep(160);
+            handler.maintain();
+            assertThat(closed.poll(2, TimeUnit.SECONDS)).isEqualTo(CloseStatus.SESSION_NOT_RELIABLE);
+        } finally {
             handler.stop();
         }
     }
