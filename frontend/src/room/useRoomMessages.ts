@@ -162,9 +162,9 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
           connection.close()
         } else if (state.value === 'ready') {
           if (frame.type === 'message') {
-            receiveMessages([frame], false)
+            receiveLiveMessages([frame])
           } else if (frame.type === 'messages') {
-            receiveMessages(frame.items, false)
+            receiveLiveMessages(frame.items)
           } else if (frame.type === 'resync_required') {
             refreshHistory()
           }
@@ -199,22 +199,21 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     void connect()
   }
 
-  /**
-   * 将实时帧和最近历史合入跟随窗口，同时纠正回看范围内的记录。
-   * @param incoming 最新收到的实时帧或最近历史
-   * @param persisted 是否来自已落库的历史查询
-   */
-  function receiveMessages(incoming: RoomMessage[], persisted: boolean) {
+  function receiveLiveMessages(incoming: RoomMessage[]) {
+    mergeIntoReading(incoming, false)
+    recent.value = mergeMessages(recent.value, incoming, false, RECENT_WINDOW_LIMIT)
+  }
+
+  /** 将实时或快照中的记录合入当前回看范围。 */
+  function mergeIntoReading(incoming: RoomMessage[], persisted: boolean) {
     const view = reading.value
-    if (view) {
-      const first = BigInt(view.messages[0].roomSeq)
-      const visibleRange = incoming.filter(item => {
-        const sequence = BigInt(item.roomSeq)
-        return sequence >= first && sequence <= view.head
-      })
-      view.messages = mergeMessages(view.messages, visibleRange, persisted)
-    }
-    recent.value = mergeMessages(recent.value, incoming, persisted, RECENT_WINDOW_LIMIT)
+    if (!view || incoming.length === 0) return
+    const first = BigInt(view.messages[0].roomSeq)
+    const visibleRange = incoming.filter(item => {
+      const sequence = BigInt(item.roomSeq)
+      return sequence >= first && sequence <= view.head
+    })
+    view.messages = mergeMessages(view.messages, visibleRange, persisted)
   }
 
   /** 冻结当前列表的阅读范围，首次向上查询用实际显示的最小序号。 */
@@ -345,15 +344,7 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
       if (refresh !== historyRefresh) return
       const snapshotUpper = BigInt(page.throughSeq)
       const newerLive = recent.value.filter(item => BigInt(item.roomSeq) > snapshotUpper)
-      const view = reading.value
-      if (view && page.items.length > 0) {
-        const first = BigInt(view.messages[0].roomSeq)
-        const visibleRange = page.items.filter(item => {
-          const sequence = BigInt(item.roomSeq)
-          return sequence >= first && sequence <= view.head
-        })
-        view.messages = mergeMessages(view.messages, visibleRange, true)
-      }
+      mergeIntoReading(page.items, true)
       recent.value = mergeMessages(newerLive, page.items, true, RECENT_WINDOW_LIMIT)
       refresh.failures = 0
       syncFeedback.value = ''
@@ -456,12 +447,6 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
         clearSubmittedDraft(submission)
         failed.value = false
         feedback.value = '弹幕已发送。'
-        clearPending()
-        return
-      }
-      if (receipt.status === 'rejected') {
-        failed.value = true
-        feedback.value = receipt.code === 'MESSAGE_ID_CONFLICT' ? '提交标识已绑定其他弹幕。' : '弹幕提交已过期。'
         clearPending()
         return
       }

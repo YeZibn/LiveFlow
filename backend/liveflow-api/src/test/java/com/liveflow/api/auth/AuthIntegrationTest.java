@@ -65,7 +65,6 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -1528,7 +1527,7 @@ class AuthIntegrationTest {
     }
 
     @Test
-    void historyProgressTracksMaxSeqAndRespectsPartitionBlocks() throws Exception {
+    void historyTracksMaxSeqAndRespectsPartitionBlocks() throws Exception {
         var browser = new Browser();
         String targetSessionId = sessionId(browser.login());
         String room = createRoomFor(browser, targetSessionId);
@@ -1537,13 +1536,13 @@ class AuthIntegrationTest {
         var high = historyEvent(room, 103, UUID.randomUUID(), "先到", Instant.now());
         var late = historyEvent(room, 101, UUID.randomUUID(), "晚到", Instant.now());
         history.append(List.of(new HistoryRecord(high, 0)));
-        assertThat(history.progress(List.of(room))).singleElement()
-                .extracting(p -> p.latestStoredSeq())
-                .isEqualTo(103L);
+        var beforeLateWrite = roomResponse(browser.sendPath("GET", path, null, targetSessionId, false), 200);
+        assertThat(beforeLateWrite.get("latestStoredSeq").asString()).isEqualTo("103");
         history.append(List.of(new HistoryRecord(late, 1)));
-        assertThat(history.progress(List.of(room))).singleElement()
-                .extracting(p -> p.latestStoredSeq())
-                .isEqualTo(103L);
+        var afterLateWrite = roomResponse(browser.sendPath("GET", path, null, targetSessionId, false), 200);
+        assertThat(afterLateWrite.get("latestStoredSeq").asString()).isEqualTo("103");
+        assertThat(afterLateWrite.get("items").size()).isEqualTo(2);
+        assertThat(afterLateWrite.get("items").get(0).get("roomSeq").asString()).isEqualTo("101");
 
         jdbc.update("""
                 INSERT INTO room_message_processing_blocks
@@ -1554,7 +1553,6 @@ class AuthIntegrationTest {
             failure(browser.sendPath("GET", path, null, targetSessionId, false), 503, "ROOM_MESSAGES_UNAVAILABLE");
             failure(browser.sendPath("GET", path + "?beforeSeq=103", null, targetSessionId, false), 503,
                     "ROOM_MESSAGES_UNAVAILABLE");
-            assertThat(history.progress(List.of(room))).isEmpty();
         } finally {
             jdbc.update("DELETE FROM room_message_processing_blocks WHERE consumer_group = ? AND topic_name = ?"
                     + " AND partition_no = ? AND room_id = ''", historyGroup(), topic, partition(room));

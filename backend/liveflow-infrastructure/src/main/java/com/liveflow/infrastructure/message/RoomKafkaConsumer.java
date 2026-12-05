@@ -168,8 +168,6 @@ final class RoomKafkaConsumer implements AutoCloseable {
             lagAge.get(partition.partition()).set(0);
         } catch (WakeupException shutdown) {
             throw shutdown;
-        } catch (InvalidEvent failure) {
-            recordBlock(partition, new Fault("PROCESSING_ERROR", failure.offset));
         } catch (RuntimeException failure) {
             long first = hasEvents ? batch.getFirst().offset() : lastCommitted.getOrDefault(partition, next.offset());
             LOG.warn("弹幕消费暂停 group={} partition={} offset={} failure={}",
@@ -250,19 +248,6 @@ final class RoomKafkaConsumer implements AutoCloseable {
     }
 
     private record Fault(String reason, long offset) {}
-
-    /** 确定无法解析的持久事件。数据库或 Redis 的暂时故障沿用普通退避。 */
-    static final class InvalidEvent extends IllegalStateException {
-        private final long offset;
-
-        /** @param offset 无法处理的事件位点
-         * @param cause 原始事件契约错误
-         */
-        InvalidEvent(long offset, Throwable cause) {
-            super("弹幕事件契约无效", cause);
-            this.offset = offset;
-        }
-    }
 
     @Override
     public void close() {

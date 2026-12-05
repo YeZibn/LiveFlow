@@ -35,14 +35,6 @@ public interface RoomHistoryMapper {
     State state(@Param("roomId") String roomId);
 
     /**
-     * @param roomIds 有界的活跃房间列表
-     * @return 已建立状态的房间及其最大落库序号
-     */
-    @Select("<script>SELECT " + STATE + " FROM room_message_history_state WHERE room_id IN "
-            + "<foreach collection='roomIds' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
-    List<State> states(@Param("roomIds") List<String> roomIds);
-
-    /**
      * 按全局唯一消息 ID 反查历史记录，供不确定态回执兜底使用。
      * @param roomId 房间 UUID
      * @param messageId 正式消息 UUID

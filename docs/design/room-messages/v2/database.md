@@ -92,7 +92,7 @@ CREATE TABLE room_messages (
 | --- | --- |
 | `consumer_group`、`topic_name`、`partition_no` | 唯一定位职责组及受影响 Kafka 分区。 |
 | `room_id` | 分区级记录用空字符串。历史容错切换前留下的房间级记录使用规范房间 UUID。 |
-| `reason` | `OFFSET_OUT_OF_RANGE` 表示已提交位置超出可读日志范围。`PROCESSING_ERROR` 表示已定位到分区且需要修复的处理错误。`HISTORY_SEQUENCE_CONFLICT` 是切换前可能残留的旧原因。 |
+| `reason` | `OFFSET_OUT_OF_RANGE` 表示已提交位置超出可读日志范围。`PROCESSING_ERROR` 和 `HISTORY_SEQUENCE_CONFLICT` 可能留存在旧版本写入的阻断记录中。 |
 | `observed_offset` | 观察到的故障位置。无可确认值时允许为空。 |
 | `reported_by`、`updated_at` | 最近报告的实例标识与 UTC 时间，用于接管和修复定位。 |
 | `revision` | 记录版本。故障记录更新时递增，用于清除前校验。 |

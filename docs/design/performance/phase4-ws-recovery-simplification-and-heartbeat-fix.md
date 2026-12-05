@@ -61,7 +61,7 @@
 - 移除 `@Scheduled(fixedDelay = 3000) public void notifyHistoryProgress()`；
 - 移除内部 `HistoryFrame` record 与 `Connection.lastHistoryProgress` 字段；
 - 移除不再使用的 `RoomHistoryService history` 字段与构造器注入（同步更新构造器重载及 [RoomSocketHandlerTest.java](../../../backend/liveflow-api/src/test/java/com/liveflow/api/room/message/RoomSocketHandlerTest.java)、[RoomSocketMicroBatchTest.java](../../../backend/liveflow-api/src/test/java/com/liveflow/api/room/message/RoomSocketMicroBatchTest.java) 与 [AuthIntegrationTest.java](../../../backend/liveflow-api/src/test/java/com/liveflow/api/auth/AuthIntegrationTest.java)）；
-- `RoomHistoryService.progress(...)` 若无其他调用方可按最小改动保留或同步检查调用点（如仅原 `AuthIntegrationTest` 直接校验，保持核心历史进度写入与 `latestStoredSeq` 接口字段不变）。
+- 删除批量历史进度读取。集成测试通过历史接口验证最大落库序号、迟到记录和分区阻断行为。
 
 #### 2. 心跳 `Ping` 写线程优先发送与防竞态状态机
 将原混用 `lastPing` + `awaitingPong` 的逻辑拆分为清晰的三阶段（排队 / 发送中 / 等待 Pong），全部状态受 `connection.lock` 保护：

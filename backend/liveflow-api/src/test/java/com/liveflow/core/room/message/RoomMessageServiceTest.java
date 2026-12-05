@@ -1,7 +1,6 @@
 package com.liveflow.core.room.message;
 
 import com.liveflow.core.profile.service.UserProfileService;
-import com.liveflow.core.profile.service.UserProfileService.Profile;
 import com.liveflow.core.resilience.RoomMessageCircuitBreaker;
 import com.liveflow.core.room.message.RoomEvents.Accepted;
 import com.liveflow.core.room.message.RoomEvents.Message;
@@ -193,8 +192,7 @@ class RoomMessageServiceTest {
     @Test
     void pendingReceiptFallsBackToMysqlByMessageIdAndCachesAccepted() {
         UUID submissionId = reserved.submissionId();
-        var pending = new Receipt(1, submissionId, scope.roomId(), "42", scope.sessionId(),
-                "pending", messageId, null, null, null, "2026-11-24T00:30:00.123Z");
+        var pending = new Receipt(submissionId, "pending", messageId, null, null, "2026-11-24T00:30:00.123Z");
         when(receipts.find(scope, submissionId)).thenReturn(Optional.of(pending));
         when(history.findByMessageId(scope.roomId(), messageId))
                 .thenReturn(Optional.of(new Message("41", messageId, "显示名", "你好", "2026-11-24T00:00:00.123Z")));

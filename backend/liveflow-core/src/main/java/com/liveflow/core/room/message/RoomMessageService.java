@@ -115,9 +115,8 @@ public class RoomMessageService {
             }
             if (persisted.isPresent()) {
                 var message = persisted.get();
-                var resolved = new Receipt(1, current.submissionId(), current.roomId(), current.userId(),
-                        current.sessionId(), "accepted", message.messageId(), message.roomSeq(), message.sentAt(),
-                        null, current.expiresAt());
+                var resolved = new Receipt(current.submissionId(), "accepted", message.messageId(),
+                        message.roomSeq(), message.sentAt(), current.expiresAt());
                 try {
                     // 尽力回写 Redis，让同一 submissionId 的后续查询直接命中缓存而不再查库。
                     receipts.cacheAccepted(scope, resolved);
@@ -132,11 +131,8 @@ public class RoomMessageService {
 
     /**
      * 单次弹幕提交的核心编排：
-     * 1. 先只读检查既有预约，命中已确认记录时直接幂等返回（跳过查房、定序与生产，且归还熔断许可）。
-     * 2. 校验房间存在性与发送者显示名；若期间发生并发确认，允许读回既有结果。
-     * 3. 在写入 Redis 冷却前先预占本机 Producer 并发名额，防止本机过载时误扣用户冷却。
-     * 4. 依次完成 {userId} 槽预约与 {roomId} 槽定序；消息未交给 Kafka 前的同步失败均执行原子回滚。
-     * 5. 交由幂等 Producer 直写 accepted 主题，仅在 Broker 确认后回报熔断成功并异步写回 ACCEPTED 状态。
+     * 查房间与显示名后预占 Producer 名额，再预约并定序。查房或资料存储失败时尝试读回既有预约。
+     * 消息尚未交给 Kafka 时可回滚预约与冷却，Broker 确认后异步写回预约状态。
      */
     private SendAttempt submit(Scope scope, String clientMessageId, String content, Permit permit) {
         String hash = RoomEvents.hash(content);

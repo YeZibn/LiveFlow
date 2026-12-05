@@ -58,16 +58,6 @@ public class RedisUserDisplayNameCache implements UserDisplayNameCache {
         }
     }
 
-    @Override
-    public void evict(long userId) {
-        if (baseTtlSeconds == 0) return;
-        try {
-            redis.delete(key(userId));
-        } catch (DataAccessException failure) {
-            LOG.warn("显示名缓存失效失败 userId={} error={}", userId, failure.getClass().getSimpleName());
-        }
-    }
-
     private Duration sampleTtl() {
         long jitter = baseTtlSeconds > JITTER_SECONDS
                 ? ThreadLocalRandom.current().nextLong(-JITTER_SECONDS, JITTER_SECONDS + 1)

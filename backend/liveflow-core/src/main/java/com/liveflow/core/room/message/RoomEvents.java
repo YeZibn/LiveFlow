@@ -12,7 +12,6 @@ import java.util.UUID;
 /** 弹幕正式事件、预约和回执共用的领域契约。 */
 public final class RoomEvents {
     public static final long MAX_SEQUENCE = Long.MAX_VALUE - 1;
-    public static final int ACCEPT_SECONDS = 720;
     public static final int RECEIPT_SECONDS = 1800;
     public static final DateTimeFormatter UTC_MILLIS = new DateTimeFormatterBuilder().appendInstant(3).toFormatter();
 
@@ -62,20 +61,15 @@ public final class RoomEvents {
             String userId, String senderName, String content, String sentAt) {}
 
     /**
-     * @param schemaVersion 回执结构版本
      * @param submissionId 预约公开 UUID
-     * @param roomId 回执作用域中的房间 UUID
-     * @param userId 回执作用域中的十进制账号标识
-     * @param sessionId 回执作用域中的会话 UUID
      * @param status pending 或 accepted
      * @param messageId 预生成或已确认的正式消息 UUID
      * @param roomSeq 已确认时的正式序号，pending 时为空
      * @param sentAt 已确认时的 UTC 毫秒时间，pending 时为空
-     * @param code 保留的拒绝原因字段，现行直写路径为空
      * @param expiresAt 自本次预约首次许可起计算的绝对截止
      */
-    public record Receipt(int schemaVersion, UUID submissionId, String roomId, String userId, UUID sessionId,
-            String status, UUID messageId, String roomSeq, String sentAt, String code, String expiresAt) {}
+    public record Receipt(UUID submissionId, String status, UUID messageId, String roomSeq, String sentAt,
+            String expiresAt) {}
 
     /**
      * @param roomSeq 房间内的十进制序号

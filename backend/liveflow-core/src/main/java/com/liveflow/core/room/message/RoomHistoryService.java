@@ -157,19 +157,6 @@ public class RoomHistoryService {
     }
 
     /**
-     * 读取活跃房间可用于推送的历史进度。
-     * @param roomIds 活跃房间 UUID 分批列表
-     * @return 当前快照中未受历史阻断的房间进度
-     */
-    public List<State> progress(List<String> roomIds) {
-        if (roomIds.isEmpty()) return List.of();
-        return snapshot.execute(status -> {
-            var blocked = protection.blockedRooms(roomIds);
-            return mapper.states(roomIds).stream().filter(state -> !blocked.contains(state.roomId())).toList();
-        });
-    }
-
-    /**
      * 读取指定房间已落库的最大序号，供 Redis 序号键丢失自愈使用。
      * @param roomId 规范房间 UUID
      * @return 最大落库序号，房间从未写入时返回 0

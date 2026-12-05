@@ -7,7 +7,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -30,18 +29,9 @@ public class UserProfileService {
     /**
      * @param profiles 按账号读取和写入资料的 Mapper
      * @param transactionManager 资料库事务管理器
-     */
-    public UserProfileService(UserProfileMapper profiles, PlatformTransactionManager transactionManager) {
-        this(profiles, transactionManager, UserDisplayNameCache.NOOP, null);
-    }
-
-    /**
-     * @param profiles 按账号读取和写入资料的 Mapper
-     * @param transactionManager 资料库事务管理器
      * @param displayNameCache 显示名共享缓存
      * @param roomDetails 房间详情缓存（房主改名后尽力失效）
      */
-    @Autowired
     public UserProfileService(UserProfileMapper profiles, PlatformTransactionManager transactionManager,
             UserDisplayNameCache displayNameCache, RoomDetailsStore roomDetails) {
         this.profiles = profiles;
@@ -111,9 +101,7 @@ public class UserProfileService {
             return read(userId);
         });
         displayNameCache.put(userId, saved.displayName());
-        if (roomDetails != null) {
-            roomDetails.evictByOwner(userId);
-        }
+        roomDetails.evictByOwner(userId);
         return saved;
     }
 

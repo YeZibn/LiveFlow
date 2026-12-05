@@ -88,28 +88,6 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final Map<String, Room> rooms = new ConcurrentHashMap<>();
     private volatile boolean stopped;
 
-    /**
-     * @param tickets 一次性票据兑换
-     * @param sessions WS 绑定的登录会话复查
-     * @param broadcast Redis 房间订阅
-     * @param metrics 出站资源观测
-     * @param json 协议 JSON 编解码器
-     * @param connectionLimit 实例总连接上限
-     * @param pendingLimit 待完成首帧鉴权的上限
-     * @param queueCapacity 每连接待发送帧槽上限
-     * @param authSeconds 从握手到订阅就绪的秒数
-     * @param recheckSeconds 登录会话复查间隔
-     * @param writeMillis 容器阻塞发送的毫秒上限
-     */
-    public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
-            MeterRegistry metrics, JsonMapper json,
-            int connectionLimit, int pendingLimit, int queueCapacity,
-            long authSeconds, long recheckSeconds, long writeMillis) {
-        this(tickets, sessions, broadcast, metrics, json,
-                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis,
-                0, 20, 16384, 50, 100, 2, 20_000, 10_000);
-    }
-
     public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
             MeterRegistry metrics, JsonMapper json,
             int connectionLimit, int pendingLimit, int queueCapacity,

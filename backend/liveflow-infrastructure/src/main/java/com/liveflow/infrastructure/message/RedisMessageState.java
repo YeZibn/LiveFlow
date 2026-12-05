@@ -218,8 +218,7 @@ public class RedisMessageState implements Admission, Sequencer, Receipts {
             String roomSeq = entries.get(3) == null ? null : entries.get(3).toString();
             String sentAt = entries.get(4) == null ? null : entries.get(4).toString();
             String expiresAt = RoomEvents.UTC_MILLIS.format(Instant.ofEpochMilli(Long.parseLong(entries.get(5).toString())));
-            return Optional.of(new Receipt(1, id, scope.roomId(), Long.toString(scope.userId()), scope.sessionId(),
-                    status, messageId, roomSeq, sentAt, null, expiresAt));
+            return Optional.of(new Receipt(id, status, messageId, roomSeq, sentAt, expiresAt));
         } catch (IllegalArgumentException failure) {
             throw unavailable(failure);
         }

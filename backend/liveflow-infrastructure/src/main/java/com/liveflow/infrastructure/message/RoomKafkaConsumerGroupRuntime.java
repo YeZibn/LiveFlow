@@ -59,11 +59,9 @@ public final class RoomKafkaConsumerGroupRuntime {
         startConsumer("history", "accepted", this::persistHistory);
     }
 
-    private RoomKafkaConsumer startConsumer(String role, String sourceTopic, RoomKafkaConsumer.BatchHandler handler) {
-        var worker = new RoomKafkaConsumer(settings.consumerBase, topology.group(role), role,
-                topology.topic(sourceTopic), topology.partitions(), metrics, blocks, handler);
-        consumers.add(worker);
-        return worker;
+    private void startConsumer(String role, String sourceTopic, RoomKafkaConsumer.BatchHandler handler) {
+        consumers.add(new RoomKafkaConsumer(settings.consumerBase, topology.group(role), role,
+                topology.topic(sourceTopic), topology.partitions(), metrics, blocks, handler));
     }
 
     /** @return 广播与历史消费组是否均已加入组并开始运行 */

@@ -23,26 +23,25 @@ export interface SubmissionReceiptReference {
   receiptExpiresAt: string
 }
 
-export interface QueuedSubmission extends SubmissionReceiptReference {
+interface QueuedSubmission extends SubmissionReceiptReference {
   status: 'accepted'
   messageId: string
   roomSeq: string
   sentAt: string
 }
 
-export type MessageReceipt =
+type MessageReceipt =
   | { submissionId: string; status: 'unconfirmed' }
   | { submissionId: string; status: 'accepted'; messageId: string; roomSeq: string; sentAt: string }
-  | { submissionId: string; status: 'rejected'; code: 'MESSAGE_ID_CONFLICT' | 'MESSAGE_SUBMISSION_EXPIRED' }
 
 export interface MessageSubmission { clientMessageId: string; content: string }
 
-export type HistoryCursor =
-  | { beforeSeq: string; limit?: number }
-  | { afterSeq: string; throughSeq?: string; limit?: number }
-  | { limit?: number }
+interface HistoryOptions {
+  beforeSeq?: string
+  limit?: number
+}
 
-export interface HistoryPage {
+interface HistoryPage {
   items: RoomMessage[]
   latestStoredSeq: string
   throughSeq: string
@@ -115,8 +114,7 @@ export async function requestMessageReceipt(sessionId: string, roomId: string, i
     `${roomUrl(roomId)}/messages/submissions/${encodeURIComponent(id)}`, { sessionId })
   if (result.submissionId === id && (result.status === 'unconfirmed'
     || (result.status === 'accepted' && isUuid(result.messageId) && isSequence(result.roomSeq) && result.roomSeq !== '0'
-      && isTimestamp(result.sentAt))
-    || (result.status === 'rejected' && ['MESSAGE_ID_CONFLICT', 'MESSAGE_SUBMISSION_EXPIRED'].includes(result.code)))) {
+      && isTimestamp(result.sentAt)))) {
     return result
   }
   throw new ApiRequestError(0, 'RESPONSE_INVALID', '回执响应无效。')
@@ -126,21 +124,16 @@ export async function requestMessageReceipt(sessionId: string, roomId: string, i
  * 读取一页历史，允许空页和序号缺口。省略游标时读取最近一页。
  * @param sessionId 页面当前的会话标识
  * @param roomId 当前房间 UUID
- * @param cursor 可选的向上排他游标或向后补拉范围
- * @returns 同一快照中的消息、最大落库序号和对应方向的下一页游标
+ * @param options 可选的向上排他游标和每页条数
+ * @returns 同一快照中的消息、最大落库序号与更早一页的游标
  * @throws ApiRequestError 历史无法读取或响应无效
  */
-export async function requestRoomHistory(sessionId: string, roomId: string, cursor?: HistoryCursor): Promise<HistoryPage> {
+export async function requestRoomHistory(sessionId: string, roomId: string, options: HistoryOptions = {}): Promise<HistoryPage> {
   const params = new URLSearchParams()
-  const before = cursor && 'beforeSeq' in cursor ? cursor.beforeSeq : undefined
-  const range = cursor && 'afterSeq' in cursor ? cursor : undefined
-  const pageLimit = cursor?.limit ?? 100
-  if (before !== undefined) params.set('beforeSeq', before)
-  if (range) {
-    params.set('afterSeq', range.afterSeq)
-    if (range.throughSeq !== undefined) params.set('throughSeq', range.throughSeq)
-  }
-  if (cursor?.limit !== undefined) params.set('limit', String(cursor.limit))
+  const { beforeSeq, limit } = options
+  const pageLimit = limit ?? 100
+  if (beforeSeq !== undefined) params.set('beforeSeq', beforeSeq)
+  if (limit !== undefined) params.set('limit', String(limit))
   const path = `${roomUrl(roomId)}/messages`
   const query = params.toString()
   const page = await requestJson<HistoryPage>(query ? `${path}?${query}` : path, { sessionId })
@@ -148,20 +141,15 @@ export async function requestRoomHistory(sessionId: string, roomId: string, curs
     || !isSequence(page.latestStoredSeq) || !isSequence(page.throughSeq)) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '历史响应无效。')
   }
-  const latest = BigInt(page.latestStoredSeq)
-  const requestedUpper = range?.throughSeq === undefined ? latest : BigInt(range.throughSeq)
-  const upper = BigInt(page.throughSeq)
-  const first = page.items[0]?.roomSeq
-  const last = page.items.at(-1)?.roomSeq
-  if (upper !== (requestedUpper < latest ? requestedUpper : latest)
-    || (page.nextBeforeSeq !== null && (range || page.items.length !== pageLimit || page.nextBeforeSeq !== first))
-    || (page.nextAfterSeq !== null && (!range || page.items.length !== pageLimit || page.nextAfterSeq !== last))) {
+  if (page.throughSeq !== page.latestStoredSeq || page.nextAfterSeq !== null
+    || (page.nextBeforeSeq !== null && (page.items.length !== pageLimit || page.nextBeforeSeq !== page.items[0]?.roomSeq))) {
     throw new ApiRequestError(0, 'RESPONSE_INVALID', '历史分页游标无效。')
   }
 
   // 页内序号严格递增。向上边界独立于快照上界，应排除客户端已有的边界消息。
-  const exclusiveUpper = before === undefined ? undefined : BigInt(before)
-  let previous = range ? BigInt(range.afterSeq) : 0n
+  const upper = BigInt(page.throughSeq)
+  const exclusiveUpper = beforeSeq === undefined ? undefined : BigInt(beforeSeq)
+  let previous = 0n
   const ids = new Set<string>()
   for (const item of page.items) {
     const sequence = BigInt(item.roomSeq)
