@@ -2,7 +2,7 @@
 
 - **文档状态**：已确认（修订为 Kafka 式统一微批，待同步代码与规范）
 - **基线与拐点证据**：[第一阶段优化对比与 1,500 连接阶梯压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase1.md) · [第二阶段对比压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase2.md)
-- **关联设计**：[第一阶段热路径性能优化设计](phase1-hot-path-optimization.md) · [直播间弹幕 V2 设计](../room-messages/v2/design.md)
+- **关联设计**：[第一阶段热路径性能优化设计](phase1-hot-path-optimization.md) · [第三阶段 WS 丢旧保新分级背压设计](phase3-ws-drop-oldest-backpressure.md) · [直播间弹幕 V2 设计](../room-messages/v2/design.md)
 
 ---
 

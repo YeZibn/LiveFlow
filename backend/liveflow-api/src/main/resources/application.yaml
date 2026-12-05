@@ -75,6 +75,10 @@ liveflow:
       source-concurrency: ${LIVEFLOW_ROOM_CACHE_SOURCE_CONCURRENCY:4}
   room-messages:
     connection-limit: ${LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT:512}
+    queue-capacity: ${LIVEFLOW_ROOM_MESSAGES_QUEUE_CAPACITY:128}
+    queue-retain-messages: ${LIVEFLOW_ROOM_MESSAGES_QUEUE_RETAIN_MESSAGES:50}
+    queue-max-messages: ${LIVEFLOW_ROOM_MESSAGES_QUEUE_MAX_MESSAGES:100}
+    queue-stale-seconds: ${LIVEFLOW_ROOM_MESSAGES_QUEUE_STALE_SECONDS:2}
     batch-window-millis: ${LIVEFLOW_ROOM_MESSAGES_BATCH_WINDOW_MILLIS:80}
     batch-max-size: ${LIVEFLOW_ROOM_MESSAGES_BATCH_MAX_SIZE:20}
     batch-max-bytes: ${LIVEFLOW_ROOM_MESSAGES_BATCH_MAX_BYTES:16384}

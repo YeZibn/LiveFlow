@@ -5,7 +5,7 @@ import { decodeRoomFrame, openRoomSocket, requestMessageReceipt, requestRoomHist
   unknownSubmissionReceipt, type MessageSubmission, type RoomMessage, type SubmissionReceiptReference } from './roomMessagesClient'
 
 const RECONNECT_DELAYS = [500, 1200, 3000]
-const HISTORY_LIMIT = 100
+const RECENT_WINDOW_LIMIT = 50
 const HISTORY_RETRY_DELAYS = [250, 500, 1000, 2000]
 
 interface HistoryRefresh {
@@ -220,7 +220,7 @@ export function useRoomMessages(roomId: string, withSession: WithSession) {
     }
     const last = incoming.at(-1)
     if (last && BigInt(last.roomSeq) > latestSeen) latestSeen = BigInt(last.roomSeq)
-    recent.value = mergeMessages(recent.value, incoming, persisted, HISTORY_LIMIT)
+    recent.value = mergeMessages(recent.value, incoming, persisted, RECENT_WINDOW_LIMIT)
   }
 
   /** 冻结当前列表的阅读范围，首次向上查询用实际显示的最小序号。 */

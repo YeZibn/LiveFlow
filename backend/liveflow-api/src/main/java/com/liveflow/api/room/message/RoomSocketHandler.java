@@ -14,15 +14,18 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.websocket.Session;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.tomcat.websocket.Constants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,8 +61,6 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private static final long HEARTBEAT_INTERVAL = Duration.ofSeconds(20).toNanos();
     private static final long HEARTBEAT_TIMEOUT = Duration.ofSeconds(10).toNanos();
     private static final long SUBSCRIPTION_GRACE = Duration.ofSeconds(5).toNanos();
-    private static final long QUEUE_AGE = Duration.ofSeconds(2).toNanos();
-    private static final int QUEUE_BYTES = 128 * 1024;
     private static final int AUTH_FRAME_LIMIT = 1024;
     private final RoomTicketService tickets;
     private final AuthSessionStore sessions;
@@ -68,6 +69,9 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final JsonMapper json;
     private final ObjectReader reader;
     private final int queueCapacity;
+    private final int retainMessages;
+    private final int maxQueuedMessages;
+    private final long queueStaleNanos;
     private final long authTimeout;
     private final long recheckInterval;
     private final long writeTimeoutMillis;
@@ -78,6 +82,10 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final Semaphore unauthenticated;
     private final Counter slowConnections;
     private final Counter sentBytes;
+    private final Counter droppedOverflowFrames;
+    private final Counter droppedOverflowMessages;
+    private final Counter droppedStaleFrames;
+    private final Counter droppedStaleMessages;
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
     private final Map<String, Room> rooms = new ConcurrentHashMap<>();
     private volatile boolean stopped;
@@ -91,7 +99,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
      * @param json 协议 JSON 编解码器
      * @param connectionLimit 实例总连接上限
      * @param pendingLimit 待完成首帧鉴权的上限
-     * @param queueCapacity 每连接待发送帧上限
+     * @param queueCapacity 每连接待发送帧槽上限
      * @param authSeconds 从握手到订阅就绪的秒数
      * @param recheckSeconds 登录会话复查间隔
      * @param writeMillis 容器阻塞发送的毫秒上限
@@ -101,7 +109,18 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             int connectionLimit, int pendingLimit, int queueCapacity,
             long authSeconds, long recheckSeconds, long writeMillis) {
         this(tickets, sessions, broadcast, history, metrics, json,
-                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis, 0, 20, 16384);
+                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis,
+                0, 20, 16384, 50, 100, 2);
+    }
+
+    public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
+            RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
+            int connectionLimit, int pendingLimit, int queueCapacity,
+            long authSeconds, long recheckSeconds, long writeMillis,
+            long batchWindowMillis, int batchMaxSize, int batchMaxBytes) {
+        this(tickets, sessions, broadcast, history, metrics, json,
+                connectionLimit, pendingLimit, queueCapacity, authSeconds, recheckSeconds, writeMillis,
+                batchWindowMillis, batchMaxSize, batchMaxBytes, 50, 100, 2);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -109,17 +128,21 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             RoomHistoryService history, MeterRegistry metrics, JsonMapper json,
             @Value("${liveflow.room-messages.connection-limit:512}") int connectionLimit,
             @Value("${liveflow.room-messages.pending-limit:64}") int pendingLimit,
-            @Value("${liveflow.room-messages.queue-capacity:64}") int queueCapacity,
+            @Value("${liveflow.room-messages.queue-capacity:128}") int queueCapacity,
             @Value("${liveflow.room-messages.auth-seconds:5}") long authSeconds,
             @Value("${liveflow.room-messages.recheck-seconds:15}") long recheckSeconds,
             @Value("${liveflow.room-messages.write-millis:5000}") long writeMillis,
             @Value("${liveflow.room-messages.batch-window-millis:80}") long batchWindowMillis,
             @Value("${liveflow.room-messages.batch-max-size:20}") int batchMaxSize,
-            @Value("${liveflow.room-messages.batch-max-bytes:16384}") int batchMaxBytes) {
+            @Value("${liveflow.room-messages.batch-max-bytes:16384}") int batchMaxBytes,
+            @Value("${liveflow.room-messages.queue-retain-messages:50}") int retainMessages,
+            @Value("${liveflow.room-messages.queue-max-messages:100}") int maxQueuedMessages,
+            @Value("${liveflow.room-messages.queue-stale-seconds:2}") long queueStaleSeconds) {
         if (connectionLimit < 1 || pendingLimit < 1 || queueCapacity < 1
                 || authSeconds < 1 || recheckSeconds < 1 || writeMillis < 1
-                || batchWindowMillis < 0 || batchMaxSize < 1 || batchMaxBytes < 1) {
-            throw new IllegalArgumentException("房间连接上限、队列容量、微批参数和时间参数无效");
+                || batchWindowMillis < 0 || batchMaxSize < 1 || batchMaxBytes < 1
+                || retainMessages < 1 || maxQueuedMessages < retainMessages || queueStaleSeconds < 1) {
+            throw new IllegalArgumentException("房间连接上限、队列容量、丢旧保新水位、微批参数和时间参数无效");
         }
         this.tickets = tickets;
         this.sessions = sessions;
@@ -132,7 +155,14 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         this.unauthenticated = new Semaphore(pendingLimit);
         this.slowConnections = metrics.counter("liveflow.room.messages.websocket.slow");
         this.sentBytes = metrics.counter("liveflow.room.messages.websocket.sent.bytes");
+        this.droppedOverflowFrames = metrics.counter("liveflow.room.ws.dropped.frames", "reason", "overflow");
+        this.droppedOverflowMessages = metrics.counter("liveflow.room.ws.dropped.messages", "reason", "overflow");
+        this.droppedStaleFrames = metrics.counter("liveflow.room.ws.dropped.frames", "reason", "stale");
+        this.droppedStaleMessages = metrics.counter("liveflow.room.ws.dropped.messages", "reason", "stale");
         this.queueCapacity = queueCapacity;
+        this.retainMessages = retainMessages;
+        this.maxQueuedMessages = maxQueuedMessages;
+        this.queueStaleNanos = Duration.ofSeconds(queueStaleSeconds).toNanos();
         this.authTimeout = Duration.ofSeconds(authSeconds).toNanos();
         this.recheckInterval = Duration.ofSeconds(recheckSeconds).toNanos();
         this.writeTimeoutMillis = writeMillis;
@@ -181,12 +211,15 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     protected void handleTextMessage(WebSocketSession socket, TextMessage frame) {
         var connection = connections.get(socket.getId());
         if (connection == null) return;
-        synchronized (connection) {
+        connection.lock.lock();
+        try {
             if (connection.state != State.PENDING || timedOut(connection)) {
-                close(connection, CloseStatus.POLICY_VIOLATION, null);
+                closeLocked(connection, CloseStatus.POLICY_VIOLATION, null);
                 return;
             }
             connection.state = State.AUTHENTICATING;
+        } finally {
+            connection.lock.unlock();
         }
         try {
             JsonNode input = reader.readValue(frame.getPayload());
@@ -219,19 +252,22 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
                     room.retired.thenRunAsync(() -> attach(connection, binding), Thread::startVirtualThread);
                     return;
                 }
-                synchronized (connection) {
+                connection.lock.lock();
+                try {
                     if (connection.state != State.AUTHENTICATING || timedOut(connection)) {
-                        close(connection, CloseStatus.POLICY_VIOLATION, null);
+                        closeLocked(connection, CloseStatus.POLICY_VIOLATION, null);
                         return;
                     }
                     connection.binding = binding;
                     room.members.add(connection);
                     room.emptySince = 0;
-                    if (room.ready) ready(connection, id);
+                    if (room.ready) readyLocked(connection, id);
                     if (!room.subscribing) {
                         room.subscribing = true;
                         start = true;
                     }
+                } finally {
+                    connection.lock.unlock();
                 }
             }
             if (start) Thread.startVirtualThread(() -> subscribe(room));
@@ -277,21 +313,24 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             // 已就绪连接收到恢复提示；首次确认时，ready 一定排在同房间的消息帧前。
             TextMessage resync = text(new RoomFrame("resync_required", room.id));
             for (var member : room.members) {
-                synchronized (member) {
-                    if (member.state == State.READY) offer(member, resync);
-                    else ready(member, room.id);
+                member.lock.lock();
+                try {
+                    if (member.state == State.READY) offerLocked(member, resync, 0, false);
+                    else readyLocked(member, room.id);
+                } finally {
+                    member.lock.unlock();
                 }
             }
         }
     }
 
-    private void ready(Connection connection, String roomId) {
+    private void readyLocked(Connection connection, String roomId) {
         if (connection.state != State.AUTHENTICATING) return;
         if (timedOut(connection)) {
-            close(connection, CloseStatus.POLICY_VIOLATION, null);
+            closeLocked(connection, CloseStatus.POLICY_VIOLATION, null);
             return;
         }
-        if (offer(connection, text(new RoomFrame("ready", roomId)))) {
+        if (offerLocked(connection, text(new RoomFrame("ready", roomId)), 0, false)) {
             connection.state = State.READY;
             connection.lastPing = connection.lastCheck = System.nanoTime();
             unauthenticated.release();
@@ -306,7 +345,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             if (rooms.get(room.id) != room || room.retiring || !room.ready || stopped) return;
             if (batchWindowNanos == 0) {
                 dispatchFrameLocked(room, text(new MessageFrame("message", item.roomSeq(), item.messageId(),
-                        item.senderName(), item.content(), item.sentAt())));
+                        item.senderName(), item.content(), item.sentAt())), 1);
                 return;
             }
             if (room.pending.isEmpty()) {
@@ -338,8 +377,9 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
 
     private void flushLocked(Room room) {
         if (room.pending.isEmpty()) return;
+        int messageCount = room.pending.size();
         TextMessage frame;
-        if (room.pending.size() == 1) {
+        if (messageCount == 1) {
             var item = room.pending.getFirst();
             frame = text(new MessageFrame("message", item.roomSeq(), item.messageId(),
                     item.senderName(), item.content(), item.sentAt()));
@@ -347,13 +387,16 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             frame = text(new BatchMessageFrame("messages", List.copyOf(room.pending)));
         }
         clearPendingLocked(room);
-        dispatchFrameLocked(room, frame);
+        dispatchFrameLocked(room, frame, messageCount);
     }
 
-    private void dispatchFrameLocked(Room room, TextMessage frame) {
+    private void dispatchFrameLocked(Room room, TextMessage frame, int messageCount) {
         for (var member : room.members) {
-            synchronized (member) {
-                if (member.state == State.READY) offer(member, frame);
+            member.lock.lock();
+            try {
+                if (member.state == State.READY) offerLocked(member, frame, messageCount, true);
+            } finally {
+                member.lock.unlock();
             }
         }
     }
@@ -379,8 +422,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     protected void handlePongMessage(WebSocketSession socket, PongMessage frame) {
         var connection = connections.get(socket.getId());
         if (connection == null) return;
-        synchronized (connection) {
+        connection.lock.lock();
+        try {
             connection.awaitingPong = false;
+        } finally {
+            connection.lock.unlock();
         }
     }
 
@@ -428,9 +474,12 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         long now = System.nanoTime();
         List<Connection> dueRechecks = new ArrayList<>();
         for (var connection : connections.values()) {
-            synchronized (connection) {
-                if (connection.state == State.READY) maintainReady(connection, now, dueRechecks);
-                else if (timedOut(connection)) close(connection, CloseStatus.POLICY_VIOLATION, null);
+            connection.lock.lock();
+            try {
+                if (connection.state == State.READY) maintainReadyLocked(connection, now, dueRechecks);
+                else if (timedOut(connection)) closeLocked(connection, CloseStatus.POLICY_VIOLATION, null);
+            } finally {
+                connection.lock.unlock();
             }
         }
         for (int start = 0; start < dueRechecks.size(); start += RECHECK_BATCH_SIZE) {
@@ -473,10 +522,13 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
                         long latest = progress.latestStoredSeq();
                         var frame = text(new HistoryFrame("history_progress", Long.toString(latest)));
                         for (var member : room.members) {
-                            synchronized (member) {
+                            member.lock.lock();
+                            try {
                                 // 仅在成功入队后更新该连接的通知进度，迟到补写不会重复通知。
                                 if (member.state == State.READY && latest > member.lastHistoryProgress
-                                        && offer(member, frame)) member.lastHistoryProgress = latest;
+                                        && offerLocked(member, frame, 0, false)) member.lastHistoryProgress = latest;
+                            } finally {
+                                member.lock.unlock();
                             }
                         }
                     }
@@ -522,13 +574,13 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         }
     }
 
-    private void maintainReady(Connection connection, long now, List<Connection> dueRechecks) {
+    private void maintainReadyLocked(Connection connection, long now, List<Connection> dueRechecks) {
         if (connection.awaitingPong && now - connection.lastPing >= HEARTBEAT_TIMEOUT) {
-            close(connection, CloseStatus.SESSION_NOT_RELIABLE, null);
+            closeLocked(connection, CloseStatus.SESSION_NOT_RELIABLE, null);
         } else if (!connection.awaitingPong && now - connection.lastPing >= HEARTBEAT_INTERVAL) {
             connection.lastPing = now;
             connection.awaitingPong = true;
-            if (!offer(connection, new PingMessage())) return;
+            if (!offerLocked(connection, new PingMessage(), 0, false)) return;
         }
         if (connection.state == State.READY && !connection.checking && now - connection.lastCheck >= recheckInterval) {
             connection.checking = true;
@@ -560,24 +612,52 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         } finally {
             long checkedAt = System.nanoTime();
             for (var connection : batch) {
-                synchronized (connection) {
+                connection.lock.lock();
+                try {
                     connection.lastCheck = checkedAt;
                     connection.checking = false;
+                } finally {
+                    connection.lock.unlock();
                 }
             }
         }
     }
 
-    // 调用者持有连接锁。入队失败只关闭该连接，不等待网络。
-    private boolean offer(Connection connection, WebSocketMessage<?> frame) {
-        var output = new Output(frame, null, System.nanoTime(), frame.getPayloadLength());
+    // 调用者持有连接锁。双水位丢旧保新：控制帧永不丢弃，仅在控制帧独自撑爆槽位时触发 1013 关闭。
+    private boolean offerLocked(Connection connection, WebSocketMessage<?> frame, int messageCount, boolean droppable) {
         if (connection.state == State.CLOSED) return false;
-        if (connection.bytes + output.bytes() > QUEUE_BYTES || !connection.outgoing.offer(output)) {
-            slowConnections.increment();
-            close(connection, CloseStatus.SERVICE_OVERLOAD, null);
-            return false;
+        connection.outgoing.addLast(new Output(frame, null, System.nanoTime(), messageCount, droppable));
+        if (droppable) connection.droppableMessages += messageCount;
+        while (connection.droppableMessages > maxQueuedMessages || connection.outgoing.size() > queueCapacity) {
+            Output candidate = null;
+            Iterator<Output> iterator = connection.outgoing.iterator();
+            while (iterator.hasNext()) {
+                Output item = iterator.next();
+                if (item.droppable()) {
+                    candidate = item;
+                    break;
+                }
+            }
+            if (candidate == null) {
+                slowConnections.increment();
+                closeLocked(connection, CloseStatus.SERVICE_OVERLOAD, null);
+                return false;
+            }
+            if (connection.droppableMessages - candidate.messageCount() >= retainMessages) {
+                iterator.remove();
+                connection.droppableMessages -= candidate.messageCount();
+                droppedOverflowFrames.increment();
+                droppedOverflowMessages.increment(candidate.messageCount());
+            } else {
+                if (connection.outgoing.size() > queueCapacity) {
+                    slowConnections.increment();
+                    closeLocked(connection, CloseStatus.SERVICE_OVERLOAD, null);
+                    return false;
+                }
+                break;
+            }
         }
-        connection.bytes += output.bytes();
+        connection.notEmpty.signal();
         return true;
     }
 
@@ -597,33 +677,61 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     }
 
     private void close(Connection connection, CloseStatus status, TextMessage frame) {
-        synchronized (connection) {
-            if (connection.state == State.CLOSED) return;
-            if (connection.state != State.READY) unauthenticated.release();
-            connection.state = State.CLOSED;
-            connection.outgoing.clear();
-            connection.bytes = 0;
-            connection.outgoing.add(new Output(frame, status, System.nanoTime(), 0));
+        connection.lock.lock();
+        try {
+            closeLocked(connection, status, frame);
+        } finally {
+            connection.lock.unlock();
         }
+    }
+
+    private void closeLocked(Connection connection, CloseStatus status, TextMessage frame) {
+        if (connection.state == State.CLOSED) return;
+        if (connection.state != State.READY) unauthenticated.release();
+        connection.state = State.CLOSED;
+        connection.outgoing.clear();
+        connection.droppableMessages = 0;
+        connection.outgoing.addLast(new Output(frame, status, System.nanoTime(), 0, false));
+        connection.notEmpty.signal();
     }
 
     private void writeLoop(Connection connection) {
         CloseStatus status = CloseStatus.SERVER_ERROR;
         try {
             while (true) {
-                var output = connection.outgoing.take();
-                synchronized (connection) {
-                    if (connection.state == State.CLOSED && output.closeStatus() == null) continue;
-                    connection.bytes -= output.bytes();
+                Output output = null;
+                connection.lock.lock();
+                try {
+                    while (connection.outgoing.isEmpty()) {
+                        connection.notEmpty.await();
+                    }
+                    long now = System.nanoTime();
+                    while (!connection.outgoing.isEmpty()) {
+                        Output head = connection.outgoing.pollFirst();
+                        if (head.droppable()) {
+                            connection.droppableMessages -= head.messageCount();
+                        }
+                        if (connection.state == State.CLOSED && head.closeStatus() == null) {
+                            continue;
+                        }
+                        if (head.droppable()
+                                && now - head.queuedAt() > queueStaleNanos
+                                && connection.droppableMessages >= retainMessages) {
+                            droppedStaleFrames.increment();
+                            droppedStaleMessages.increment(head.messageCount());
+                            continue;
+                        }
+                        output = head;
+                        break;
+                    }
+                } finally {
+                    connection.lock.unlock();
                 }
-                if (output.closeStatus() == null && System.nanoTime() - output.queuedAt() > QUEUE_AGE) {
-                    slowConnections.increment();
-                    status = CloseStatus.SERVICE_OVERLOAD;
-                    break;
-                }
+                if (output == null) continue;
                 if (output.frame() != null && connection.socket.isOpen()) {
                     connection.socket.sendMessage(output.frame());
-                    if (output.bytes() > 0) sentBytes.increment(output.bytes());
+                    int payloadBytes = output.frame().getPayloadLength();
+                    if (payloadBytes > 0) sentBytes.increment(payloadBytes);
                 }
                 if (output.closeStatus() != null) {
                     status = output.closeStatus();
@@ -684,7 +792,9 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
 
     private static final class Connection {
         final WebSocketSession socket;
-        final ArrayBlockingQueue<Output> outgoing;
+        final ReentrantLock lock = new ReentrantLock();
+        final Condition notEmpty = lock.newCondition();
+        final ArrayDeque<Output> outgoing;
         final long openedAt = System.nanoTime();
         volatile State state = State.PENDING;
         Binding binding;
@@ -693,15 +803,16 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         long lastHistoryProgress;
         boolean awaitingPong;
         boolean checking;
-        int bytes;
+        int droppableMessages;
 
         Connection(WebSocketSession socket, int capacity) {
             this.socket = socket;
-            this.outgoing = new ArrayBlockingQueue<>(capacity);
+            this.outgoing = new ArrayDeque<>(Math.min(capacity, 64));
         }
     }
 
-    private record Output(WebSocketMessage<?> frame, CloseStatus closeStatus, long queuedAt, int bytes) {}
+    private record Output(WebSocketMessage<?> frame, CloseStatus closeStatus, long queuedAt,
+            int messageCount, boolean droppable) {}
     private record RoomFrame(String type, String roomId) {}
     private record HistoryFrame(String type, String latestStoredSeq) {}
     private record MessageItem(String roomSeq, java.util.UUID messageId, String senderName,
