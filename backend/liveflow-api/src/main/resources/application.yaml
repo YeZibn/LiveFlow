@@ -86,6 +86,7 @@ liveflow:
     allowed-origin: ${LIVEFLOW_ROOM_MESSAGES_ALLOWED_ORIGIN:}
     v2:
       accepting: ${LIVEFLOW_ROOM_MESSAGES_ACCEPTING:true}
+      max-in-flight: ${LIVEFLOW_ROOM_MESSAGES_MAX_IN_FLIGHT:1024}
       partitions: ${LIVEFLOW_ROOM_MESSAGES_PARTITIONS:6}
       block-cache-millis: ${LIVEFLOW_ROOM_MESSAGES_BLOCK_CACHE_MILLIS:1500}
       group-session-millis: ${LIVEFLOW_ROOM_MESSAGES_GROUP_SESSION_MILLIS:10000}

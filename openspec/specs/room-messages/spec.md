@@ -32,7 +32,7 @@
 
 ### Requirement: 发送弹幕及短期去重
 
-系统 MUST 提供 `POST /api/v1/rooms/{roomId}/messages`。写请求要求有效 Session Cookie、匹配的页面会话标识、CSRF 和存在的房间，JSON 正文只接受标准小写 UUID v4 的 `clientMessageId` 和字符串 `content`。原始正文拒绝控制字符、行段分隔符和未配对代理项，去除首尾 Unicode 空白后为 1–100 个码点。系统 MUST 在进入 Redis 预约前检查发送熔断、停写标志并预占本机生产者并发名额。确认正式事件已获得 Kafka Broker 持久化写入后，系统 MUST 返回不可缓存的 `202`、`Location` 和 `{submissionId,status,messageId,roomSeq,sentAt,receiptExpiresAt}`，其中 `status` 固定为 `accepted`，回执查询期限自首次预约许可起为 30 分钟。
+系统 MUST 提供 `POST /api/v1/rooms/{roomId}/messages`。写请求要求有效 Session Cookie、匹配的页面会话标识、CSRF 和存在的房间，JSON 正文只接受标准小写 UUID v4 的 `clientMessageId` 和字符串 `content`。原始正文拒绝控制字符、行段分隔符和未配对代理项，去除首尾 Unicode 空白后为 1–100 个码点。系统 MUST 在进入 Redis 预约前检查发送熔断、停写标志并预占本机生产者并发名额；单实例在途并发名额上限 MUST 支持通过 `liveflow.room-messages.v2.max-in-flight` 配置（默认 `1024`，须为正整数，非正数配置在启动阶段拒绝）。确认正式事件已获得 Kafka Broker 持久化写入后，系统 MUST 返回不可缓存的 `202`、`Location` 和 `{submissionId,status,messageId,roomSeq,sentAt,receiptExpiresAt}`，其中 `status` 固定为 `accepted`，回执查询期限自首次预约许可起为 30 分钟。
 
 系统 MUST 按认证账号共享冷却，默认两次新预约获准至少间隔 10 秒，覆盖不同房间、标签页和登录会话。冷却从新预约首次获准起算。冷却内拒绝的新提交不创建预约、不延长冷却。新预约在有效 Redis 绑定内只授予一次发布许可，按会话、房间 UUID 和客户端标识判重。通过发送准入后，同标识异文先于冷却裁决并返回 `409 MESSAGE_ID_CONFLICT`，同正文的已确认请求幂等返回原 `202`（含原 `messageId`、`roomSeq`、`sentAt`），待确认请求 MUST 使用与回执 GET 相同的结果确认规则。查到已确认回执或对应的已落库消息时返回原 `202`，沿用原 `submissionId`、`messageId`、`roomSeq`、`sentAt` 与 `receiptExpiresAt`。未确认时或确认依赖发生故障时，已命中待确认预约的重复 POST MUST 返回 `503 MESSAGE_SUBMISSION_UNKNOWN` 及原预约的查询信息。重复到达不授予新的发布许可、不延长冷却。新提交从认证账号取得显示名，账号不存在时按会话失效处理。资料查询故障在预约前返回 `503 ROOM_MESSAGES_UNAVAILABLE`。
 
@@ -62,6 +62,11 @@
 
 - **WHEN** 请求输入、认证或 CSRF 无效，发送获准后发现房间不存在，或本机停写/并发名额耗尽
 - **THEN** 按约定返回相应的 `400`、认证错误、`404` 或 `503 ROOM_MESSAGES_UNAVAILABLE`，未创建预约也不占用冷却
+
+#### Scenario: 配置化单实例在途并发上限与非法配置校验
+
+- **WHEN** `liveflow.room-messages.v2.max-in-flight` 采用默认值 `1024` 或配置为指定正整数 `N`，且本机已有 `N` 条未确认发送在途
+- **THEN** 第 `N + 1` 条发送在进入 Redis 预约前被非阻塞拒绝并返回 `503 ROOM_MESSAGES_UNAVAILABLE`；任意在途发送完成并释放名额后后续请求可继续获准；若配置为 `0` 或负数，应用启动阶段拒绝初始化
 
 #### Scenario: 预约后未进 Kafka 前同步失败自动回滚
 

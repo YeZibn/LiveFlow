@@ -53,7 +53,7 @@ import static org.mockito.Mockito.*;
 
 class RoomKafkaRuntimeTest {
     private final RoomKafkaSettings settings = new RoomKafkaSettings(mock(KafkaAdmin.class), (short) 1, 1,
-            true, true, 10_000, 2_000);
+            true, true, 10_000, 2_000, 1024);
     private final RoomMessageTopology topology = new RoomMessageTopology("test", 6);
     private final RoomKafkaProducer producer = mock(RoomKafkaProducer.class);
     private final RoomKafkaConsumerGroupRuntime consumers = mock(RoomKafkaConsumerGroupRuntime.class);
@@ -126,17 +126,50 @@ class RoomKafkaRuntimeTest {
             var httpWait = actual.copy().orTimeout(Duration.ofMillis(1).toMillis(), TimeUnit.MILLISECONDS);
             assertThatThrownBy(httpWait::join).isInstanceOf(CompletionException.class);
             assertThat(actual).isNotDone();
-            for (int i = 1; i < 256; i++) sender.publish(event, sender.acquireSlot());
-            assertThat(callbacks).hasSize(256);
+            for (int i = 1; i < 1024; i++) sender.publish(event, sender.acquireSlot());
+            assertThat(callbacks).hasSize(1024);
             assertThrows(RoomMessageFailure.class, sender::acquireSlot);
 
             callbacks.getFirst().onCompletion(null, null);
             actual.get(2, TimeUnit.SECONDS);
             sender.publish(event, sender.acquireSlot());
-            assertThat(callbacks).hasSize(257);
+            assertThat(callbacks).hasSize(1025);
             sender.stop();
             verify(construction.constructed().getFirst()).close(Duration.ofSeconds(3));
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void enforcesConfiguredMaxInFlightLimit() {
+        var customSettings = new RoomKafkaSettings(mock(KafkaAdmin.class), (short) 1, 1,
+                true, true, 10_000, 2_000, 3);
+        var sender = new RoomKafkaProducer(customSettings, topology, JsonMapper.builder().build(), new SimpleMeterRegistry());
+        try (var ignored = mockConstruction(KafkaProducer.class)) {
+            sender.prepare();
+            sender.openAdmission();
+            var first = sender.acquireSlot();
+            var second = sender.acquireSlot();
+            var third = sender.acquireSlot();
+            assertThrows(RoomMessageFailure.class, sender::acquireSlot);
+
+            first.release();
+            var fourth = sender.acquireSlot();
+            assertThrows(RoomMessageFailure.class, sender::acquireSlot);
+            second.release();
+            third.release();
+            fourth.release();
+            sender.stop();
+        }
+    }
+
+    @Test
+    void rejectsNonPositiveMaxInFlightSetting() {
+        var kafka = mock(KafkaAdmin.class);
+        assertThrows(IllegalArgumentException.class,
+                () -> new RoomKafkaSettings(kafka, (short) 1, 1, true, true, 10_000, 2_000, 0));
+        assertThrows(IllegalArgumentException.class,
+                () -> new RoomKafkaSettings(kafka, (short) 1, 1, true, true, 10_000, 2_000, -1));
     }
 
     @Test
@@ -238,7 +271,7 @@ class RoomKafkaRuntimeTest {
         String port = System.getenv().getOrDefault("LIVEFLOW_KAFKA_PORT", "19092");
         String broker = System.getenv().getOrDefault("LIVEFLOW_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:" + port);
         var kafka = new KafkaAdmin(Map.of("bootstrap.servers", broker));
-        var integrationSettings = new RoomKafkaSettings(kafka, (short) 1, 1, true, true, 10000, 2000);
+        var integrationSettings = new RoomKafkaSettings(kafka, (short) 1, 1, true, true, 10000, 2000, 1024);
         var integrationTopology = new RoomMessageTopology("rebuild-it-" + UUID.randomUUID().toString().substring(0, 8), 2);
         var topic = integrationTopology.topic("accepted");
         var historyGroup = integrationTopology.group("history");

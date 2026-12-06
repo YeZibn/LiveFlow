@@ -17,6 +17,7 @@ final class RoomKafkaSettings {
     final int minIsr;
     final boolean accepting;
     final boolean enabled;
+    final int maxInFlight;
 
     RoomKafkaSettings(KafkaAdmin kafka,
             @Value("${liveflow.room-messages.v2.replication-factor:1}") short replicas,
@@ -24,9 +25,11 @@ final class RoomKafkaSettings {
             @Value("${liveflow.room-messages.v2.accepting:true}") boolean accepting,
             @Value("${liveflow.room-messages.v2.enabled:true}") boolean enabled,
             @Value("${liveflow.room-messages.v2.group-session-millis:10000}") int sessionMillis,
-            @Value("${liveflow.room-messages.v2.group-heartbeat-millis:2000}") int heartbeatMillis) {
+            @Value("${liveflow.room-messages.v2.group-heartbeat-millis:2000}") int heartbeatMillis,
+            @Value("${liveflow.room-messages.v2.max-in-flight:1024}") int maxInFlight) {
         if (replicas < 1 || minIsr < 1 || minIsr > replicas
-                || heartbeatMillis <= 0 || sessionMillis / 3 < heartbeatMillis) {
+                || heartbeatMillis <= 0 || sessionMillis / 3 < heartbeatMillis
+                || maxInFlight < 1) {
             throw new IllegalArgumentException("弹幕 Kafka 配置无效");
         }
         base = Collections.unmodifiableMap(new HashMap<>(kafka.getConfigurationProperties()));
@@ -38,5 +41,6 @@ final class RoomKafkaSettings {
         this.minIsr = minIsr;
         this.accepting = accepting;
         this.enabled = enabled;
+        this.maxInFlight = maxInFlight;
     }
 }

@@ -61,7 +61,7 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | Kafka 保留 | 应用 Topic 72 小时；业务和回执状态窗口见事件文档 | 最长停机、原始提交积压、历史追平和磁盘容量 |
 | Producer 预算 | 应用生产阶段预算约 3 秒，`max.block.ms=500`、`delivery.timeout.ms=2500`、`request.timeout.ms=1500` | 生产超时标记结果未知，保留已登记的预约和回执查询期限 |
 | 广播新鲜窗口 | 已移除（不再按跨机墙钟过滤） | 统一由下游 WS 出站队列（`100 / 50 / 2s` 本机单调时钟）单点收口丢旧保新 |
-| 入口在途生产上限 | 每实例初始 256，满时拒绝新生产请求 | Kafka 延迟、内存和 MVC 并发预算 |
+| 入口在途生产上限 | 每实例默认 1024（通过 `liveflow.room-messages.v2.max-in-flight` 可配置，正整数），满时非阻塞拒绝新生产请求 | 异步 MVC 突发并发吸收、Kafka 延迟与内存兜底（按单条消息计数，与底层每连接 `max.in.flight.requests.per.connection` 互补） |
 | 历史批写 | 每分区一次最多 200 条，低流量刷新间隔不超过 100 毫秒 | MySQL 提交开销和水位延迟 |
 | 历史保留与清理 | 正式受理后 24 小时，按受理时间及主键顺序每批最多 500 条 | 持续平均消息量、磁盘余量与历史保障周期 |
 | WebSocket 资源 | 先沿用每实例 512 条连接和 64 条待鉴权连接；每连接队列见 Redis 与本机状态设计 | 单机内存、出站带宽、握手峰值与复查成本 |
@@ -94,6 +94,7 @@ java -jar backend/liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
 | `LIVEFLOW_ROOM_MESSAGES_KAFKA_REPLICAS`、`LIVEFLOW_ROOM_MESSAGES_KAFKA_MIN_ISR` | 本地默认 1 和 1，生产三 Broker 使用 3 和 2 |
 | `LIVEFLOW_ROOM_MESSAGES_CONNECTION_LIMIT` | 默认每实例 512，待鉴权连接上限为每实例 64 |
 | `LIVEFLOW_ROOM_MESSAGES_ACCEPTING` | 默认 `true`。`false` 暂停向 Kafka 写入新弹幕，后台广播/历史消费者继续排空 |
+| `LIVEFLOW_ROOM_MESSAGES_MAX_IN_FLIGHT` | 单实例 Producer 在途并发名额上限，默认 `1024`（对应 `liveflow.room-messages.v2.max-in-flight`） |
 | `LIVEFLOW_ROOM_MESSAGES_V2_ENVIRONMENT`、`LIVEFLOW_ROOM_MESSAGES_V2_KAFKA_NAMESPACE` | 分别隔离 Redis 和 Kafka 测试环境 |
 
 ## 发布与回退

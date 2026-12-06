@@ -32,7 +32,7 @@ public final class RoomKafkaProducer implements Producer {
     private final String topic;
     private final JsonMapper json;
     private final Timer enqueue;
-    private final Semaphore available = new Semaphore(256);
+    private final Semaphore available;
     private volatile KafkaProducer<String, String> producer;
     private volatile boolean running;
 
@@ -42,6 +42,7 @@ public final class RoomKafkaProducer implements Producer {
         this.topology = topology;
         this.topic = topology.topic("accepted");
         this.json = json;
+        this.available = new Semaphore(settings.maxInFlight);
         enqueue = RoomKafkaMetrics.stage(metrics, "enqueue");
     }
 
@@ -72,7 +73,7 @@ public final class RoomKafkaProducer implements Producer {
     }
 
     /**
-     * 前置检查停写标志与本机在途并发上限（默认 256）。
+     * 前置检查停写标志与本机在途并发上限（默认 1024，可通过 liveflow.room-messages.v2.max-in-flight 配置）。
      * 在进入 Redis 预约前预占名额，避免本机过载时误扣用户的 10 秒冷却。
      * 返回的 PublishSlot 内部使用 AtomicBoolean 保证无论经由同步失败、回滚还是异步回调都只释放一次。
      */
