@@ -511,11 +511,8 @@ class RoomSocketHandlerTest {
             callback.get().accept(msg(2, "m2"));
             callback.get().accept(msg(3, "m3"));
 
-            // 等待超过心跳间隔，触发 pingDue；再等超过 120ms 超时阈值再次 maintain，确认排队期不误杀
-            Thread.sleep(95);
-            handler.maintain();
-            Thread.sleep(160);
-            handler.maintain();
+            // 等待超过心跳间隔与 120ms 超时阈值，确认阻塞写排队期不误杀（无需手工 maintain）
+            Thread.sleep(250);
             assertThat(closed.poll(50, TimeUnit.MILLISECONDS)).isNull();
 
             releaseFirstWrite.countDown();
@@ -579,13 +576,9 @@ class RoomSocketHandlerTest {
             subscribed.get().run();
             assertThat(readyLatch.await(2, TimeUnit.SECONDS)).isTrue();
 
-            Thread.sleep(95);
-            handler.maintain();
+            // 事件驱动 awaitNanos 在 80ms 后自动发出 Ping，回调内同步收到 Pong；再等超过 120ms 确认不发生假超时
             assertThat(pingSent.await(2, TimeUnit.SECONDS)).isTrue();
-            // 经过超过 120ms 的 Pong 超时窗口后调用 maintain，不应发生假超时关闭
-            Thread.sleep(160);
-            handler.maintain();
-            assertThat(closed.poll(150, TimeUnit.MILLISECONDS)).isNull();
+            assertThat(closed.poll(220, TimeUnit.MILLISECONDS)).isNull();
         } finally {
             handler.stop();
         }
@@ -636,13 +629,164 @@ class RoomSocketHandlerTest {
             subscribed.get().run();
             assertThat(readyLatch.await(2, TimeUnit.SECONDS)).isTrue();
 
-            Thread.sleep(95);
-            handler.maintain();
+            // 事件驱动 awaitNanos 在 80ms 后自动发出 Ping，120ms 内未收到 Pong 自动以 SESSION_NOT_RELIABLE 关闭
             assertThat(pingSent.await(2, TimeUnit.SECONDS)).isTrue();
-            // Ping 写出后超过 120ms 未收到 Pong，应以 SESSION_NOT_RELIABLE 关闭
-            Thread.sleep(160);
-            handler.maintain();
             assertThat(closed.poll(2, TimeUnit.SECONDS)).isEqualTo(CloseStatus.SESSION_NOT_RELIABLE);
+        } finally {
+            handler.stop();
+        }
+    }
+
+    @Test
+    void rejoinDuringUnsubscribeWaitsForRetirementAndResubscribes() throws Exception {
+        var ticketService = mock(RoomTicketService.class);
+        var roomId = UUID.randomUUID().toString();
+        when(ticketService.redeem("u1")).thenReturn(new Binding(1, UUID.randomUUID(), roomId));
+        when(ticketService.redeem("u2")).thenReturn(new Binding(2, UUID.randomUUID(), roomId));
+
+        var subscribeCount = new java.util.concurrent.atomic.AtomicInteger();
+        var cancelStarted = new CountDownLatch(1);
+        var releaseCancel = new CountDownLatch(1);
+        var secondSubscribed = new CountDownLatch(1);
+
+        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
+            int n = subscribeCount.incrementAndGet();
+            ready.run();
+            if (n == 2) secondSubscribed.countDown();
+            return () -> {
+                if (n == 1) {
+                    cancelStarted.countDown();
+                    try {
+                        releaseCancel.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+        };
+
+        var handler = new RoomSocketHandler(ticketService, mock(AuthSessionStore.class), broadcast,
+                new SimpleMeterRegistry(), json,
+                8, 4, 16, 5000, 60000, 5000, 0, 20, 16384, 50, 100, 10, 20000, 10000, 50);
+
+        var s1 = mock(WebSocketSession.class);
+        when(s1.getId()).thenReturn("u1");
+        when(s1.isOpen()).thenReturn(true);
+        var r1 = new CountDownLatch(1);
+        doAnswer(call -> {
+            var frame = json.readTree(((TextMessage) call.getArgument(0)).getPayload());
+            if ("ready".equals(frame.get("type").asString())) r1.countDown();
+            return null;
+        }).when(s1).sendMessage(any());
+
+        var s2 = mock(WebSocketSession.class);
+        when(s2.getId()).thenReturn("u2");
+        when(s2.isOpen()).thenReturn(true);
+        var r2 = new CountDownLatch(1);
+        doAnswer(call -> {
+            var frame = json.readTree(((TextMessage) call.getArgument(0)).getPayload());
+            if ("ready".equals(frame.get("type").asString())) r2.countDown();
+            return null;
+        }).when(s2).sendMessage(any());
+
+        try {
+            handler.afterConnectionEstablished(s1);
+            handler.handleMessage(s1, new TextMessage("{\"type\":\"auth\",\"ticket\":\"u1\"}"));
+            assertThat(r1.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(subscribeCount.get()).isEqualTo(1);
+
+            // u1 离开，50ms 后触发锁外异步退订并阻塞在 cancel 中
+            handler.afterConnectionClosed(s1, CloseStatus.NORMAL);
+            assertThat(cancelStarted.await(2, TimeUnit.SECONDS)).isTrue();
+
+            // 退订进行中，u2 重新进房：必须等待旧退订完成后才发起第 2 次订阅
+            handler.afterConnectionEstablished(s2);
+            handler.handleMessage(s2, new TextMessage("{\"type\":\"auth\",\"ticket\":\"u2\"}"));
+            assertThat(secondSubscribed.await(120, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(subscribeCount.get()).isEqualTo(1);
+
+            releaseCancel.countDown();
+            assertThat(secondSubscribed.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(r2.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(subscribeCount.get()).isEqualTo(2);
+        } finally {
+            releaseCancel.countDown();
+            handler.stop();
+        }
+    }
+
+    @Test
+    void batchSessionRecheckClosesReplacedSessionAndKeepsActiveSession() throws Exception {
+        var ticketService = mock(RoomTicketService.class);
+        var sessionStore = mock(AuthSessionStore.class);
+        var roomId = UUID.randomUUID().toString();
+        UUID sidActive = UUID.randomUUID();
+        UUID sidReplaced = UUID.randomUUID();
+        when(ticketService.redeem("active")).thenReturn(new Binding(1, sidActive, roomId));
+        when(ticketService.redeem("replaced")).thenReturn(new Binding(2, sidReplaced, roomId));
+        when(sessionStore.checkCurrentBatch(any())).thenAnswer(inv -> {
+            List<AuthSessionStore.SessionTarget> targets = inv.getArgument(0);
+            return targets.stream()
+                    .map(t -> t.sessionId().equals(sidReplaced)
+                            ? AuthSessionStore.SessionState.REPLACED
+                            : AuthSessionStore.SessionState.ACTIVE)
+                    .toList();
+        });
+        RoomMessageBroadcast broadcast = (id, events, ready, disconnected) -> {
+            ready.run();
+            return () -> {};
+        };
+        var handler = new RoomSocketHandler(ticketService, sessionStore, broadcast,
+                new SimpleMeterRegistry(), json,
+                8, 4, 16, 5000, 40, 5000, 0, 20, 16384, 50, 100, 10, 20000, 10000, 5000);
+
+        var sActive = mock(WebSocketSession.class);
+        when(sActive.getId()).thenReturn("active");
+        when(sActive.isOpen()).thenReturn(true);
+        var activeReady = new CountDownLatch(1);
+        var activeClosed = new LinkedBlockingQueue<CloseStatus>();
+        doAnswer(call -> {
+            var frame = json.readTree(((TextMessage) call.getArgument(0)).getPayload());
+            if ("ready".equals(frame.get("type").asString())) activeReady.countDown();
+            return null;
+        }).when(sActive).sendMessage(any());
+        doAnswer(call -> {
+            activeClosed.add(call.getArgument(0));
+            return null;
+        }).when(sActive).close(any(CloseStatus.class));
+
+        var sReplaced = mock(WebSocketSession.class);
+        when(sReplaced.getId()).thenReturn("replaced");
+        when(sReplaced.isOpen()).thenReturn(true);
+        var replacedReady = new CountDownLatch(1);
+        var replacedErrorCode = new LinkedBlockingQueue<String>();
+        var replacedClosed = new LinkedBlockingQueue<CloseStatus>();
+        doAnswer(call -> {
+            var frame = json.readTree(((TextMessage) call.getArgument(0)).getPayload());
+            String type = frame.get("type").asString();
+            if ("ready".equals(type)) replacedReady.countDown();
+            else if ("error".equals(type)) replacedErrorCode.add(frame.get("code").asString());
+            return null;
+        }).when(sReplaced).sendMessage(any());
+        doAnswer(call -> {
+            replacedClosed.add(call.getArgument(0));
+            return null;
+        }).when(sReplaced).close(any(CloseStatus.class));
+
+        try {
+            handler.afterConnectionEstablished(sActive);
+            handler.afterConnectionEstablished(sReplaced);
+            handler.handleMessage(sActive, new TextMessage("{\"type\":\"auth\",\"ticket\":\"active\"}"));
+            handler.handleMessage(sReplaced, new TextMessage("{\"type\":\"auth\",\"ticket\":\"replaced\"}"));
+            assertThat(activeReady.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(replacedReady.await(2, TimeUnit.SECONDS)).isTrue();
+
+            Thread.sleep(60);
+            handler.recheckSessions();
+
+            assertThat(replacedErrorCode.poll(2, TimeUnit.SECONDS)).isEqualTo("AUTH_SESSION_REPLACED");
+            assertThat(replacedClosed.poll(2, TimeUnit.SECONDS)).isEqualTo(CloseStatus.POLICY_VIOLATION);
+            assertThat(activeClosed.poll(150, TimeUnit.MILLISECONDS)).isNull();
         } finally {
             handler.stop();
         }

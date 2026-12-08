@@ -1,7 +1,7 @@
 # LiveFlow 第四阶段设计：实时恢复链路简化与 WebSocket 心跳计时修正
 
-- **文档状态**：已实现并验证
-- **关联设计**：[第三阶段 WS 丢旧保新分级背压](phase3-ws-drop-oldest-backpressure.md) · [直播间弹幕 V2 API 与前端恢复](../room-messages/v2/api.md#前端合并与恢复) · [直播间弹幕 V2 存储与连接资源](../room-messages/v2/storage.md#房间频道与订阅) · [直播间弹幕 V2 设计总纲](../room-messages/v2/design.md)
+- **文档状态**：已实现并验证（恢复简化、心跳防竞态与 `enum HeartbeatState` 显式状态机重构均已在 `RoomSocketHandler` 中实现并通过单测回归）
+- **关联设计**：[第三阶段 WS 丢旧保新分级背压](phase3-ws-drop-oldest-backpressure.md) · [第五阶段 WS 网关职责拆分与事件驱动生命周期重构](phase5-ws-gateway-modular-refactoring.md) · [直播间弹幕 V2 API 与前端恢复](../room-messages/v2/api.md#前端合并与恢复) · [直播间弹幕 V2 存储与连接资源](../room-messages/v2/storage.md#房间频道与订阅) · [直播间弹幕 V2 设计总纲](../room-messages/v2/design.md)
 
 ---
 
@@ -48,7 +48,7 @@
 | **在线背压丢旧帧** | 慢连接触发 `100` 条高水位淘汰或 `2s` 滞留跳过 | 维持 `100 / 50 / 2s / 128` 丢旧保新策略，仅累加 `dropped.frames` / `dropped.messages` 指标，不发 `resync_required` | 继续展示较新实时弹幕，不触发额外历史 HTTP 请求，不诱发重连风暴。 |
 | **在线偶发漏单条（如 `101` 漏收）** | 收到 `100` 与 `102`，`101` 因乱序或上游跳过未实时到达 | 不做房间级摘要对比，正常落库 `101` 至 MySQL | 在线直接显示 `100、102`；若用户主动上翻回看或重连（且 `101` 已落库并在范围/保留期内），即可从 MySQL 读到 `101`。 |
 | **用户上翻回看** | 离开底部触发 `beginReading` / `loadOlder` | `GET /messages?beforeSeq=...` 按既有排他游标返回一页 MySQL 历史 | 从当前阅读列表最小序号向上查 1 页，用返回的 `nextBeforeSeq` 继续上翻；失败保留同游标重试；实时窗口在后台继续独立更新。 |
-| **慢写期间心跳保活** | 队列前排有连续慢写（如 3 帧 × 4s = 12s，每次 `< 5s` 写超时） | `maintain` 仅置 `pingDue = true` 不开启 10s 计时；当前帧写完后 `writeLoop` **优先插队发 `Ping`**，写出完成后才开始 10s 等 `Pong` | 活连接绝不因排队超过 10s 被误杀；仅在 `Ping` 实际写出后 10s 无 `Pong` 时关闭 `SESSION_NOT_RELIABLE`。 |
+| **慢写期间心跳保活** | 队列前排有连续慢写（如 3 帧 × 4s = 12s，每次 `< 5s` 写超时） | `maintain` 仅置 `heartbeat = DUE` 不开启 10s 计时；当前帧写完后 `writeLoop` **优先插队发 `Ping`**，写出完成后才切入 `AWAITING_PONG` 开始 10s 等 `Pong` | 活连接绝不因排队超过 10s 被误杀；仅在 `Ping` 实际写出后 10s 无 `Pong` 时关闭 `SESSION_NOT_RELIABLE`。 |
 
 ---
 
@@ -63,45 +63,63 @@
 - 移除不再使用的 `RoomHistoryService history` 字段与构造器注入（同步更新构造器重载及 [RoomSocketHandlerTest.java](../../../backend/liveflow-api/src/test/java/com/liveflow/api/room/message/RoomSocketHandlerTest.java)、[RoomSocketMicroBatchTest.java](../../../backend/liveflow-api/src/test/java/com/liveflow/api/room/message/RoomSocketMicroBatchTest.java) 与 [AuthIntegrationTest.java](../../../backend/liveflow-api/src/test/java/com/liveflow/api/auth/AuthIntegrationTest.java)）；
 - 删除批量历史进度读取。集成测试通过历史接口验证最大落库序号、迟到记录和分区阻断行为。
 
-#### 2. 心跳 `Ping` 写线程优先发送与防竞态状态机
-将原混用 `lastPing` + `awaitingPong` 的逻辑拆分为清晰的三阶段（排队 / 发送中 / 等待 Pong），全部状态受 `connection.lock` 保护：
+#### 2. 心跳 `Ping` 写线程优先发送与 `HeartbeatState` 显式状态机
+
+> **重构演进（已实现并验证）**：原实现使用 `pingDue`、`pingInFlight`、`pongReceivedInFlight`、`awaitingPong` 四个 `boolean` 字段表达心跳阶段，理论存在 $2^4 = 16$ 种组合，阅读与维护心智负担偏高。现已将其收拢为单一互斥枚举 `HeartbeatState`（5 个合法状态），**外部行为、并发语义与 OpenSpec 契约 100% 等价不变**，全部状态受 `connection.lock` 保护：
 
 ```java
 // Connection 心跳状态字段
-long lastActivityAt;           // 上次进入 READY 或上次 Ping/Pong 完成的起点（用于计算 20s 间隔）
-long pingSentAt;               // Ping 实际写出完成时刻（用于计算 10s Pong 超时）
-boolean pingDue;               // maintain 标记：需由 writeLoop 优先发出一次 Ping
-boolean pingInFlight;          // writeLoop 正在锁外执行 sendMessage(PingMessage)
-boolean pongReceivedInFlight;  // sendMessage(Ping) 尚未返回前已提前收到 Pong
-boolean awaitingPong;          // Ping 已写出完成，正在等待匹配的 Pong
+private enum HeartbeatState {
+    IDLE,          // 正常活跃/空闲，按 lastActivityAt 计算 20s 心跳间隔
+    DUE,           // maintain 标记：需由 writeLoop 优先插队发出一次 Ping
+    SENDING,       // writeLoop 正在锁外执行 sendMessage(PingMessage)
+    SENDING_ACKED, // sendMessage(Ping) 尚未返回前已提前收到对端 Pong
+    AWAITING_PONG  // Ping 已写出完成，按 pingSentAt 计算 10s Pong 超时
+}
+
+long lastActivityAt;                        // 上次进入 READY 或上次 Ping/Pong 完成时刻（20s 间隔起点）
+long pingSentAt;                            // Ping 实际写出完成时刻（10s 超时起点）
+HeartbeatState heartbeat = HeartbeatState.IDLE;
 ```
+
+**状态流转总表（受 `connection.lock` 保护）**：
+
+| 当前状态 | 触发事件 / 线程 | 迁移目标状态 | 副作用 |
+| --- | --- | --- | --- |
+| 任意状态 | `readyLocked()` / `closeLocked()` | `IDLE` | `readyLocked` 刷新 `lastActivityAt = now` |
+| `IDLE` | `maintainReadyLocked`：`now - lastActivityAt >= 20s` | `DUE` | `notEmpty.signal()` 唤醒写线程（不占 `outgoing` 槽位、不提前计时） |
+| `DUE` | `writeLoop` 持锁出队（且 `state != CLOSED`） | `SENDING` | 置局部变量 `sendPing = true`，随后释放锁执行 `sendMessage(Ping)` |
+| `SENDING` | `handlePongMessage`（`Pong` 早于 `sendMessage` 返回到达） | `SENDING_ACKED` | 刷新 `lastActivityAt = now` |
+| `SENDING_ACKED` | `writeLoop` 在 `sendMessage(Ping)` 返回后重新拿锁 | `IDLE` | 刷新 `lastActivityAt = sentAt`，本轮心跳直接闭环，绝不误入超时 |
+| `SENDING` | `writeLoop` 在 `sendMessage(Ping)` 返回后重新拿锁 | `AWAITING_PONG` | 记录 `pingSentAt = sentAt`，正式开启 10s 超时窗口 |
+| `AWAITING_PONG` | `handlePongMessage`（正常收到 `Pong`） | `IDLE` | 刷新 `lastActivityAt = now` |
+| `AWAITING_PONG` | `maintainReadyLocked`：`now - pingSentAt >= 10s` | `IDLE`（随关闭复位） | `closeLocked(connection, CloseStatus.SESSION_NOT_RELIABLE, null)` |
 
 **四个协作点精确逻辑**：
 
-1. **就绪初始化（`readyLocked`）**：
-   - `connection.lastActivityAt = System.nanoTime()`，`pingDue = false`，`pingInFlight = false`，`pongReceivedInFlight = false`，`awaitingPong = false`。
+1. **就绪与关闭复位（`readyLocked` / `closeLocked`）**：
+   - `readyLocked`：`connection.lastActivityAt = System.nanoTime()`，`connection.heartbeat = HeartbeatState.IDLE`；
+   - `closeLocked`：`connection.heartbeat = HeartbeatState.IDLE`。
 
 2. **定时维护检查（`maintainReadyLocked`，持 `connection.lock`）**：
    ```text
-   若 awaitingPong && now - pingSentAt >= HEARTBEAT_TIMEOUT (10s)：
+   若 heartbeat == AWAITING_PONG && now - pingSentAt >= HEARTBEAT_TIMEOUT (10s)：
      closeLocked(connection, CloseStatus.SESSION_NOT_RELIABLE, null)
      return
-   否则若 !awaitingPong && !pingDue && !pingInFlight && now - lastActivityAt >= HEARTBEAT_INTERVAL (20s)：
-     connection.pingDue = true
-     connection.notEmpty.signal()   // 唤醒 writeLoop，不占用 outgoing 队列帧槽、不提前计时
+   否则若 heartbeat == IDLE && now - lastActivityAt >= HEARTBEAT_INTERVAL (20s)：
+     connection.heartbeat = HeartbeatState.DUE
+     connection.notEmpty.signal()
    ```
 
 3. **单写线程优先发 `Ping`（`writeLoop`）**：
    ```text
    持 connection.lock：
-     while (outgoing.isEmpty() && !connection.pingDue):
+     while (outgoing.isEmpty() && !(connection.state != State.CLOSED && connection.heartbeat == HeartbeatState.DUE)):
        connection.notEmpty.await()
 
      // 若连接已进入 CLOSED，优先排空关闭指令而非发 Ping
-     if (connection.state != State.CLOSED && connection.pingDue):
-       connection.pingDue = false
-       connection.pingInFlight = true
-       connection.pongReceivedInFlight = false
+     if (connection.state != State.CLOSED && connection.heartbeat == HeartbeatState.DUE):
+       connection.heartbeat = HeartbeatState.SENDING
        sendPing = true
      else:
        按既有逻辑从 outgoing 取出队头帧（含 2s 滞留 + 保底 50 条跳过逻辑）
@@ -111,34 +129,33 @@ boolean awaitingPong;          // Ping 已写出完成，正在等待匹配的 P
        connection.socket.sendMessage(new PingMessage())
        long sentAt = System.nanoTime()
        持 connection.lock：
-         connection.pingInFlight = false
          if (connection.state != State.CLOSED):
-           if (connection.pongReceivedInFlight):
-             // Pong 在 sendMessage 返回前已到达：本轮心跳直接闭环，绝不误入 awaitingPong
-             connection.pongReceivedInFlight = false
-             connection.awaitingPong = false
+           if (connection.heartbeat == HeartbeatState.SENDING_ACKED):
+             // Pong 在 sendMessage 返回前已到达：本轮心跳直接闭环，绝不误入 AWAITING_PONG
+             connection.heartbeat = HeartbeatState.IDLE
              connection.lastActivityAt = sentAt
-           else:
+           else if (connection.heartbeat == HeartbeatState.SENDING):
              connection.pingSentAt = sentAt
-             connection.awaitingPong = true
+             connection.heartbeat = HeartbeatState.AWAITING_PONG
        continue
    ```
 
 4. **收到 `Pong` 回调（`handlePongMessage`，持 `connection.lock`）**：
    ```text
    long now = System.nanoTime()
-   if (connection.pingInFlight):
-     connection.pongReceivedInFlight = true
-   connection.awaitingPong = false
-   connection.lastActivityAt = now
+   if (connection.state != State.CLOSED):
+     connection.heartbeat = (connection.heartbeat == HeartbeatState.SENDING)
+         ? HeartbeatState.SENDING_ACKED
+         : HeartbeatState.IDLE
+     connection.lastActivityAt = now
    ```
 
 **状态机正确性验证**：
-- **排队超 10 秒**：`pingDue = true` 时 `awaitingPong` 为 `false`，`maintain` 绝不触发超时；当前阻塞写一结束，`writeLoop` 下轮立即优先插队发 `Ping`（跳过所有积压弹幕）。
+- **排队超 10 秒**：`heartbeat == DUE` 时绝不会命中 `AWAITING_PONG` 超时分支；当前阻塞写一结束，`writeLoop` 下轮立即优先插队发 `Ping`（跳过所有积压弹幕）。
 - **单次写卡死超 5 秒**：仍由 Tomcat `BLOCKING_SEND_TIMEOUT_PROPERTY = 5000ms` 抛异常触发关闭，分工明确。
-- **`Pong` 先于 `sendMessage` 返回**：`handlePongMessage` 置 `pongReceivedInFlight = true`；`sendMessage` 返回后看到该标志直接复位 `awaitingPong = false` 并刷新 `lastActivityAt`，彻底消除“先收 Pong 后置 awaitingPong 导致 10 秒假超时”的竞态。
-- **真正失联**：`Ping` 写出完成并设 `awaitingPong = true`、`pingSentAt = sentAt`，若 10 秒内无 `Pong`，`maintain` 准确以 `SESSION_NOT_RELIABLE` 关闭连接。
-- **单测可控性**：保留/支持测试构造器注入 `heartbeatIntervalMillis` 与 `heartbeatTimeoutMillis`（或默认 `20_000 / 10_000`），使心跳超时与竞态测试可在毫秒级确定性完成，无需真睡 20–30 秒。
+- **`Pong` 先于 `sendMessage` 返回**：`handlePongMessage` 将 `SENDING` 推进为 `SENDING_ACKED`；`sendMessage` 返回后看到 `SENDING_ACKED` 直接复位为 `IDLE` 并刷新 `lastActivityAt`，彻底消除“先收 Pong 后置超时导致 10 秒假超时”的竞态。
+- **真正失联**：`Ping` 写出完成并切入 `AWAITING_PONG`、`pingSentAt = sentAt`，若 10 秒内无 `Pong`，`maintain` 准确以 `SESSION_NOT_RELIABLE` 关闭连接。
+- **单测可控性**：保留测试构造器注入 `heartbeatIntervalMillis` 与 `heartbeatTimeoutMillis`（默认 `20_000 / 10_000`），使 H1 / H2 / H3 单测在毫秒级确定性完成，无需修改既有测试语义。
 
 ---
 
@@ -207,7 +224,7 @@ boolean awaitingPong;          // Ping 已写出完成，正在等待匹配的 P
 
 实现完成后必须通过以下验证：
 1. **后端心跳单测（`RoomSocketHandlerTest`）**：
-   - **H1（慢写排队超 10s 不误杀 + Ping 优先插队）**：队列前排存在慢写（累计阻塞超过心跳超时阈值，但单次写成功），`maintain` 标记 `pingDue` 后不触发超时；慢写一结束 `writeLoop` 立即优先发出 `PingMessage`（先于后续积压弹幕），连接保持存活。
+   - **H1（慢写排队超 10s 不误杀 + Ping 优先插队）**：队列前排存在慢写（累计阻塞超过心跳超时阈值，但单次写成功），`maintain` 标记 `heartbeat = DUE` 后不触发超时；慢写一结束 `writeLoop` 立即优先发出 `PingMessage`（先于后续积压弹幕），连接保持存活。
    - **H2（`Pong` 先于 `sendMessage(ping)` 返回不假超时）**：在 `sendMessage(PingMessage)` 回调内部同步调用 `handlePongMessage`，随后等待超过心跳超时阈值再调用 `maintain` → 连接**不被关闭**。
    - **H3（`Ping` 写出后真超时关闭）**：`PingMessage` 成功写出后不回复 `Pong`，等待超过心跳超时阈值调用 `maintain` → 连接以 `CloseStatus.SESSION_NOT_RELIABLE` 关闭并释放许可。
 2. **后端背压与全量回归**：
@@ -223,7 +240,7 @@ boolean awaitingPong;          // Ping 已写出完成，正在等待匹配的 P
 
 ## 6. 决策状态与后续阶段
 
-- **文档状态**：**已确认**（极简单页建窗恢复 + 独立修正心跳计时与竞态），待进入 OpenSpec 提案或直接实现验证。
+- **文档状态**：**已实现并验证**（极简单页建窗恢复、心跳防竞态与 `enum HeartbeatState` 状态机重构均已完成并通过单元测试回归）。
 - **已同步引用**：
   - [第三阶段 WS 丢旧保新分级背压设计](phase3-ws-drop-oldest-backpressure.md)（补充关联链接）
   - [直播间弹幕 V2 存储与连接资源](../room-messages/v2/storage.md#房间频道与订阅)（标注 `history_progress` 的待下线演进指向）
