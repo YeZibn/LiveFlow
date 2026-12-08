@@ -22,7 +22,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.tomcat.websocket.Constants;
@@ -86,6 +90,7 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     private final Counter droppedStaleMessages;
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
     private final Map<String, Room> rooms = new ConcurrentHashMap<>();
+    private volatile ScheduledThreadPoolExecutor batchFlusher;
     private volatile boolean stopped;
 
     public RoomSocketHandler(RoomTicketService tickets, AuthSessionStore sessions, RoomMessageBroadcast broadcast,
@@ -343,30 +348,37 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
                         item.senderName(), item.content(), item.sentAt())), 1);
                 return;
             }
-            if (room.pending.isEmpty()) {
-                // 仅首条入队时记录批次开启时间，避免持续来消息导致窗口不断延后。
-                room.batchOpenedAt = System.nanoTime();
-            }
+            boolean opened = room.pending.isEmpty();
             room.pending.add(item);
             room.pendingBytes += itemBytes;
             if (room.pending.size() >= batchMaxSize || room.pendingBytes >= batchMaxBytes) {
                 flushLocked(room);
+                return;
+            }
+            if (opened) {
+                // 仅首条入队时调度精确延时刷出任务，后续消息不重置期限，避免窗口饿死。
+                long generation = ++room.batchGeneration;
+                var flusher = ensureBatchFlusher();
+                if (flusher != null) {
+                    try {
+                        room.flushTask = flusher.schedule(() -> flushBatch(room, generation),
+                                batchWindowNanos, TimeUnit.NANOSECONDS);
+                    } catch (RejectedExecutionException ignored) {
+                        clearPendingLocked(room);
+                    }
+                }
             }
         }
     }
 
-    /** 定时刷出达到微批时间窗口的房间弹幕缓冲，消除高扇出单帧写放大。 */
-    @Scheduled(fixedDelay = 25)
-    public void flushBatches() {
-        if (batchWindowNanos == 0 || stopped) return;
-        long now = System.nanoTime();
-        for (Room room : rooms.values()) {
-            synchronized (room) {
-                if (rooms.get(room.id) != room || room.retiring || !room.ready || room.pending.isEmpty()) continue;
-                if (now - room.batchOpenedAt >= batchWindowNanos) {
-                    flushLocked(room);
-                }
+    /** 事件驱动精确延时回调：仅当代次仍匹配当前待刷批次时执行合并刷出。 */
+    private void flushBatch(Room room, long expectedGeneration) {
+        synchronized (room) {
+            if (rooms.get(room.id) != room || room.retiring || !room.ready || stopped
+                    || room.pending.isEmpty() || room.batchGeneration != expectedGeneration) {
+                return;
             }
+            flushLocked(room);
         }
     }
 
@@ -398,8 +410,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
 
     private static void clearPendingLocked(Room room) {
         room.pending.clear();
-        room.batchOpenedAt = 0;
         room.pendingBytes = 0;
+        room.batchGeneration++;
+        var task = room.flushTask;
+        room.flushTask = null;
+        if (task != null) task.cancel(false);
     }
 
     private static int estimateBytes(MessageItem item) {
@@ -511,8 +526,11 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
 
     /** 允许接收房间连接。 */
     @Override
-    public void start() {
+    public synchronized void start() {
         stopped = false;
+        if (batchWindowNanos > 0 && (batchFlusher == null || batchFlusher.isShutdown())) {
+            batchFlusher = newBatchFlusher();
+        }
     }
 
     /** @return 当前实例尚未进入连接关闭阶段 */
@@ -525,6 +543,12 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
     @Override
     public void stop() {
         stopped = true;
+        ScheduledThreadPoolExecutor flusher;
+        synchronized (this) {
+            flusher = batchFlusher;
+            batchFlusher = null;
+        }
+        if (flusher != null) flusher.shutdownNow();
         connections.values().forEach(connection -> close(connection, CloseStatus.GOING_AWAY, null));
         for (Room room : rooms.values()) {
             Runnable cancel;
@@ -536,6 +560,28 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
             }
             if (cancel != null) cancelSubscription(cancel);
         }
+    }
+
+    private ScheduledThreadPoolExecutor ensureBatchFlusher() {
+        var current = batchFlusher;
+        if (current != null && !current.isShutdown()) return current;
+        synchronized (this) {
+            if (stopped) return null;
+            if (batchFlusher == null || batchFlusher.isShutdown()) {
+                batchFlusher = newBatchFlusher();
+            }
+            return batchFlusher;
+        }
+    }
+
+    private static ScheduledThreadPoolExecutor newBatchFlusher() {
+        var executor = new ScheduledThreadPoolExecutor(1, task -> {
+            var thread = new Thread(task, "room-batch-flusher");
+            thread.setDaemon(true);
+            return thread;
+        });
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
     }
 
     private void maintainReadyLocked(Connection connection, long now, List<Connection> dueRechecks) {
@@ -781,8 +827,9 @@ public class RoomSocketHandler extends AbstractWebSocketHandler implements Smart
         boolean subscribing;
         boolean retiring;
         long emptySince;
-        long batchOpenedAt;
+        long batchGeneration;
         int pendingBytes;
+        ScheduledFuture<?> flushTask;
         Runnable cancel;
 
         Room(String id) { this.id = id; }

@@ -1,6 +1,6 @@
 # LiveFlow 第二阶段性能优化设计：WebSocket 房间级微批合并帧
 
-- **文档状态**：已确认（修订为 Kafka 式统一微批，待同步代码与规范）
+- **文档状态**：已实现（Kafka 式统一微批与事件驱动精确延时刷出均已在 `RoomSocketHandler` 中实现）
 - **基线与拐点证据**：[第一阶段优化对比与 1,500 连接阶梯压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase1.md) · [第二阶段对比压测报告](../../benchmarks/three-instance-2026-12-04/comparison-phase2.md)
 - **关联设计**：[第一阶段热路径性能优化设计](phase1-hot-path-optimization.md) · [第三阶段 WS 丢旧保新分级背压设计](phase3-ws-drop-oldest-backpressure.md) · [直播间弹幕 V2 设计](../room-messages/v2/design.md)
 
@@ -74,16 +74,17 @@
 ### 3.1 后端房间级 Kafka 式微批缓冲（`RoomSocketHandler`）
 
 #### 1. `Room` 内部状态
-在 [RoomSocketHandler.java](../../../backend/liveflow-api/src/main/java/com/liveflow/api/room/message/RoomSocketHandler.java) 的 `Room` 内部类中仅保留三个微批字段（均由房间锁保护，不保留 `lastFlushedAt`）：
+在 [RoomSocketHandler.java](../../../backend/liveflow-api/src/main/java/com/liveflow/api/room/message/RoomSocketHandler.java) 的 `Room` 内部类中维护微批缓冲状态（均由房间锁保护，不保留 `lastFlushedAt`）：
 ```java
 final List<MessageItem> pending = new ArrayList<>();
-long batchOpenedAt;
+long batchGeneration;
 int pendingBytes;
+ScheduledFuture<?> flushTask;
 ```
-其中 `MessageItem` 为不带 `type` 字段的消息载体：`record MessageItem(String roomSeq, UUID messageId, String senderName, String content, String sentAt) {}`，批量帧封装为 `record BatchMessageFrame(String type, List<MessageItem> items) {}`。
+其中 `MessageItem` 为不带 `type` 字段的消息载体：`record MessageItem(String roomSeq, UUID messageId, String senderName, String content, String sentAt) {}`，批量帧封装为 `record BatchMessageFrame(String type, List<MessageItem> items) {}`。`batchGeneration` 为单调递增的批次代次（用于回调 $O(1)$ 核对是否已被提前刷出），`flushTask` 保存当前待触发的延时句柄以便提前刷出或退订时立即 `cancel(false)` 回收。
 
 #### 2. 统一 Flush 触发条件
-$$\text{Flush} = (\text{pending.size} \ge \text{batchMaxSize}) \lor (\text{pendingBytes} \ge \text{batchMaxBytes}) \lor (\text{now} - \text{batchOpenedAt} \ge \text{batchWindowNanos})$$
+$$\text{Flush} = (\text{pending.size} \ge \text{batchMaxSize}) \lor (\text{pendingBytes} \ge \text{batchMaxBytes}) \lor (\text{自首条入队起经过 } \text{batchWindowNanos})$$
 
 #### 3. `deliver(Room room, Message message)` 逻辑
 ```text
@@ -93,27 +94,34 @@ $$\text{Flush} = (\text{pending.size} \ge \text{batchMaxSize}) \lor (\text{pendi
     2. 若 batchWindowNanos == 0（关闭合包）：
        直接序列化单帧 message 并向所有 READY 成员 offer，返回。
     3. 统一入队（不区分房间冷热）：
-       若 pending.isEmpty()，记录 room.batchOpenedAt = now（后续消息不得重置，防止窗口饿死）；
+       boolean opened = pending.isEmpty();
        pending.add(item)；
        room.pendingBytes += itemBytes；
        若 pending.size() >= batchMaxSize（默认 20）或 room.pendingBytes >= batchMaxBytes（默认 16 KB）：
-         立即调用 flushLocked(room) 提前下发。
+         立即调用 flushLocked(room) 提前下发（若之前已有未触发的 flushTask，在 clearPendingLocked 中 cancel(false) 取消），返回；
+       若 opened（缓冲由空变非空，且未立即触达条数/字节上限）：
+         long generation = ++room.batchGeneration；
+         向单线程守护调度器 batchFlusher 提交一次性精确延时任务：
+           room.flushTask = batchFlusher.schedule(
+               () -> flushBatch(room, generation), batchWindowNanos, TimeUnit.NANOSECONDS)；
+         （后续到达的消息不重置定时器，确保单条弹幕最多等待 batchWindowNanos，防止窗口饿死）。
 ```
 
-#### 4. 定时窗口驱动 `flushBatches()`
-- 新增轻量定时任务 `@Scheduled(fixedDelay = 25)` 的 `flushBatches()`：
-  - 遍历 `rooms.values()`，对非空且 `now - room.batchOpenedAt >= batchWindowNanos` 的房间调用 `flushLocked(room)`；
-  - 每次 `flushLocked(room)`：
+#### 4. 事件驱动精确窗口刷出（替代 25ms 全局轮询）
+- **改造动机**：原 `@Scheduled(fixedDelay = 25)` 每 25 ms 全量扫描 `rooms.values()`，不仅空房时存在无谓轮询，且 `fixedDelay` 叠加本轮刷批耗时会引入 `0–25+ ms` 量化抖动，导致评测小窗口（如 `20 ms` / `40 ms`）时实际延迟失真。
+- **单线程精确调度器 `batchFlusher`**：在 `RoomSocketHandler` 内持有独立单线程守护 `ScheduledExecutorService`（配合 `setRemoveOnCancelPolicy(true)`，取消任务时立即从延时队列移出，防高频提前刷出造成堆内存残留）；调度线程到点后直接调用 `flushBatch(Room room, long expectedGeneration)`：
+  - 获取 `synchronized (room)`：若房间已失效、`retiring`、未 `ready`、已 `stopped`、`pending.isEmpty()` 或 `room.batchGeneration != expectedGeneration`（说明已被条数/字节上限提前刷出或已切入下一批次），直接 $O(1)$ 返回；
+  - 否则调用 `flushLocked(room)`：
     1. 若 `pending.isEmpty()` 直接返回；
     2. `pending.size() == 1` → 序列化为 `MessageFrame("message", ...)`；
     3. `pending.size() >= 2` → 序列化为 `BatchMessageFrame("messages", List.copyOf(pending))`（**整批仅序列化一次 `TextMessage`**）；
-    4. `pending.clear()`，`room.batchOpenedAt = 0`，`room.pendingBytes = 0`；
+    4. `clearPendingLocked(room)`：`pending.clear()`、`room.pendingBytes = 0`、`room.batchGeneration++`（使旧代次任务失效），若 `room.flushTask != null` 则 `cancel(false)` 并置 `null`；
     5. 遍历 `room.members`，对每个 `READY` 成员调用 `offer(member, frame)`（共享同一份 `TextMessage` 对象）。
 
 #### 5. 锁、字节边界与生命周期
 - **字节上限估算**：单条弹幕最坏约 550–600 字节（100 字符 UTF-8 + UUID/昵称/时间戳/JSON 包装），估算值按 `item.content().length() * 3 + item.senderName().length() * 3 + 160`（保守上界，无额外分配）；达到 `batchMaxBytes`（默认 `16384` = 16 KB）即刻 Flush，确保单帧远小于连接出站队列 `QUEUE_BYTES = 128 KB`。
-- **退订与停机清理**：在 `disconnected(Room)`、`stop()` 及 `maintain()` 清理 `retiring` 房间时，同步清空 `room.pending`、`room.batchOpenedAt = 0` 与 `room.pendingBytes = 0`，防止旧订阅缓冲的残余消息在重连后乱序或向关闭房间下发。
-- **取舍说明**：相比冷房首条直发，统一微批会使稀疏房间的单条弹幕多等待 80–105 ms，但换来了更少的状态字段、零分支特判、突发 2–3 条也能直接合包，以及更易测试与维护的确定性行为。
+- **退订与停机清理**：在 `disconnected(Room)`、`stop()` 及 `maintain()` 清理 `retiring` 房间时，通过 `clearPendingLocked(room)` 同步清空 `room.pending`、取消未触发的 `flushTask` 并推进 `batchGeneration`；`stop()` 同步关闭 `batchFlusher.shutdownNow()` 释放守护线程，防止停机后残留回调或资源泄漏。
+- **取舍说明**：相比冷房首条直发，统一微批会使稀疏房间的单条弹幕等待约 `batchWindowNanos`（默认 `~80 ms`，消除原 25 ms 轮询带来的 `80–105 ms` 抖动），同时零空转、无需全表扫描 `rooms.values()`，便于在服务器上精准评测 `20 / 40 / 80 / 150 ms` 等多档窗口参数。
 
 ---
 
@@ -155,7 +163,7 @@ liveflow:
 ## 5. 验证计划
 
 1. **单元测试与前端构建**：
-   - 后端更新 `RoomSocketMicroBatchTest`：验证窗口到期单条发 `message` / 多条发 `messages`、达到 `batchMaxSize`（20 条）立即提前 Flush、达到 `batchMaxBytes`（16 KB）立即提前 Flush、`batchOpenedAt` 不被后续消息重置、`batch-window-millis=0` 关闭合包，以及 `disconnected`/`stop` 清空 `pending`。
+   - 后端更新 `RoomSocketMicroBatchTest`：验证精确延时窗口到期单条发 `message` / 多条发 `messages`、达到 `batchMaxSize`（20 条）或 `batchMaxBytes`（16 KB）提前 Flush 并取消旧延时任务（不重复刷出）、后续消息不重置窗口期限、`batch-window-millis=0` 关闭合包，以及 `disconnected`/`stop` 清空 `pending` 与关闭调度器。
    - 前端执行 `npm run build`（`vue-tsc --noEmit && vite build`）校验类型与构建；运行后端 `./mvnw clean verify`。
 2. **1,500 连接高扇出对比压测**：
    - 升级压测客户端 `bench_viewer_worker.mjs` 支持统计 `messages` 批量帧中的每条 `item`（精确计数、逐条 `roomSeq` 去重校验、逐条端到端延迟采样）；

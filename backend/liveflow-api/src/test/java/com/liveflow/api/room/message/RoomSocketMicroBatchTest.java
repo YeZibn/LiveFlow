@@ -35,12 +35,12 @@ class RoomSocketMicroBatchTest {
     void flushesImmediatelyWhenBatchMaxSizeReached() throws Exception {
         var sent = new LinkedBlockingQueue<JsonNode>();
         var listenerRef = new AtomicReference<Consumer<Message>>();
-        var handler = createHandler(500, 3, 16384, sent, listenerRef);
+        var handler = createHandler(80, 3, 16384, sent, listenerRef);
         try {
             var listener = listenerRef.get();
             listener.accept(msg("1", "合包A"));
             listener.accept(msg("2", "合包B"));
-            assertThat(sent.poll(50, TimeUnit.MILLISECONDS)).isNull();
+            assertThat(sent.poll(25, TimeUnit.MILLISECONDS)).isNull();
 
             listener.accept(msg("3", "合包C"));
             JsonNode batch = sent.poll(1, TimeUnit.SECONDS);
@@ -49,6 +49,8 @@ class RoomSocketMicroBatchTest {
             assertThat(batch.get("items").size()).isEqualTo(3);
             assertThat(batch.get("items").get(0).get("roomSeq").asString()).isEqualTo("1");
             assertThat(batch.get("items").get(2).get("roomSeq").asString()).isEqualTo("3");
+            // 原 80ms 延时任务已被取消，窗口到期后不产生重复或空刷出
+            assertThat(sent.poll(130, TimeUnit.MILLISECONDS)).isNull();
         } finally {
             handler.stop();
         }
@@ -82,23 +84,19 @@ class RoomSocketMicroBatchTest {
         var handler = createHandler(45, 20, 16384, sent, listenerRef);
         try {
             var listener = listenerRef.get();
-            // 窗口内只有 1 条 -> 到期仍发单帧 message
+            // 窗口内只有 1 条 -> 无需手工轮询，45ms 到期自动发单帧 message
             listener.accept(msg("1", "单条到期"));
-            assertThat(sent.poll(20, TimeUnit.MILLISECONDS)).isNull();
-            Thread.sleep(35);
-            handler.flushBatches();
-            JsonNode single = sent.poll(1, TimeUnit.SECONDS);
+            assertThat(sent.poll(15, TimeUnit.MILLISECONDS)).isNull();
+            JsonNode single = sent.poll(500, TimeUnit.MILLISECONDS);
             assertThat(single).isNotNull();
             assertThat(single.get("type").asString()).isEqualTo("message");
             assertThat(single.get("roomSeq").asString()).isEqualTo("1");
 
-            // 窗口内陆续来 2 条，第 2 条不重置 batchOpenedAt -> 按第 1 条起算 45ms 到期合包发 messages
+            // 窗口内陆续来 2 条，第 2 条不重置定时器 -> 按第 1 条起算 45ms 自动合包发 messages
             listener.accept(msg("2", "批1"));
-            Thread.sleep(25);
+            Thread.sleep(20);
             listener.accept(msg("3", "批2"));
-            Thread.sleep(30);
-            handler.flushBatches();
-            JsonNode batch = sent.poll(1, TimeUnit.SECONDS);
+            JsonNode batch = sent.poll(500, TimeUnit.MILLISECONDS);
             assertThat(batch).isNotNull();
             assertThat(batch.get("type").asString()).isEqualTo("messages");
             assertThat(batch.get("items").size()).isEqualTo(2);
@@ -124,6 +122,16 @@ class RoomSocketMicroBatchTest {
         } finally {
             handler.stop();
         }
+    }
+
+    @Test
+    void stopCancelsPendingBatchFlushTasks() throws Exception {
+        var sent = new LinkedBlockingQueue<JsonNode>();
+        var listenerRef = new AtomicReference<Consumer<Message>>();
+        var handler = createHandler(60, 20, 16384, sent, listenerRef);
+        listenerRef.get().accept(msg("1", "停机前未到期消息"));
+        handler.stop();
+        assertThat(sent.poll(120, TimeUnit.MILLISECONDS)).isNull();
     }
 
     @SuppressWarnings("unchecked")
