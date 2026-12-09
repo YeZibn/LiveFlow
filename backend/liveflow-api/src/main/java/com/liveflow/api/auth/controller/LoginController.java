@@ -5,9 +5,12 @@ import com.liveflow.api.auth.dto.LoginResponse;
 import com.liveflow.api.auth.exception.CaptchaInvalidException;
 
 import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.account.policy.PasswordPolicy;
 import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
 import com.liveflow.core.auth.captcha.service.CaptchaService;
 import com.liveflow.core.auth.login.service.LoginService;
+import com.liveflow.core.auth.ratelimit.service.LoginRateLimitService;
 import com.liveflow.core.auth.session.service.SessionService;
 import com.liveflow.core.auth.session.exception.SessionFailure;
 import java.time.Duration;
@@ -36,6 +39,8 @@ public class LoginController {
     private final LoginService loginService;
     /** 消费并校验登录用途的验证码。 */
     private final CaptchaService captchaService;
+    /** 验证码通过后按账号申请登录额度。 */
+    private final LoginRateLimitService loginRateLimitService;
     /** 与认证过滤器读取 Cookie 使用同一个配置。 */
     private final String cookieName;
     /** 生产环境为 true；本地 HTTP 联调可显式设置为 false。 */
@@ -44,14 +49,17 @@ public class LoginController {
     /**
      * @param loginService 账号密码核对和会话签发用例
      * @param captchaService 验证码用例
+     * @param loginRateLimitService 登录账号限流服务
      * @param cookieName 会话 Cookie 名称
      * @param secureCookie 是否要求 Cookie 通过 HTTPS 传输
      */
     public LoginController(LoginService loginService, CaptchaService captchaService,
+            LoginRateLimitService loginRateLimitService,
             @Value("${liveflow.auth.session-cookie-name:__Host-lf_session}") String cookieName,
             @Value("${liveflow.auth.session-cookie-secure:true}") boolean secureCookie) {
         this.loginService = loginService;
         this.captchaService = captchaService;
+        this.loginRateLimitService = loginRateLimitService;
         this.cookieName = cookieName;
         this.secureCookie = secureCookie;
         // 浏览器要求 __Host- 前缀 Cookie 必须设置 Secure。
@@ -72,13 +80,18 @@ public class LoginController {
     @PostMapping(value = "/login", consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<LoginResponse> login(@RequestBody LoginRequest request) {
+        // 先复用核心规则检查输入，格式错误时不消费验证码或限流额度。
+        Username username = new Username(request.username());
+        PasswordPolicy.validateCredential(request.password());
         // 格式合法的答案会在 Redis 中一次性消费；无效时不执行密码哈希或创建会话。
         // 校验通过后，即使后续密码错误，也需要重新获取验证码。
         if (!captchaService.verify(CaptchaPurpose.LOGIN, request.captchaId(), request.captchaAnswer())) {
             throw new CaptchaInvalidException();
         }
+        // 验证码通过后才申请额度，超限或存储故障时不执行密码校验。
+        loginRateLimitService.check(username.value());
         // 核心层先核对密码，再签发会话；任一步失败都不会执行下面的 Cookie 设置。
-        LoginService.LoginResult result = loginService.login(request.username(), request.password());
+        LoginService.LoginResult result = loginService.login(username.value(), request.password());
         SessionService.IssuedSession issuedSession = result.issuedSession();
 
         // 会话采用绝对截止时间；Cookie 剩余寿命按同一截止时间计算。

@@ -2,6 +2,7 @@ package com.liveflow.api.auth.http;
 
 import com.liveflow.api.auth.controller.LoginController;
 import com.liveflow.api.auth.exception.CaptchaExceptionHandler;
+import com.liveflow.api.auth.exception.LoginRateLimitExceptionHandler;
 import com.liveflow.api.auth.filter.AuthRequestFilter;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -16,6 +17,10 @@ import com.liveflow.core.auth.account.model.Username;
 import com.liveflow.core.auth.login.service.LoginService;
 import com.liveflow.core.auth.captcha.service.CaptchaService;
 import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.ratelimit.service.LoginRateLimitService;
+import com.liveflow.core.auth.ratelimit.exception.LoginRateLimitStorageException;
+import com.liveflow.core.auth.ratelimit.persistence.LoginRateLimitRepository;
+import java.time.Duration;
 import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.auth.session.service.SessionService;
 import com.liveflow.core.auth.session.exception.SessionStorageException;
@@ -32,10 +37,13 @@ class LoginControllerTest {
     private final Sessions store = new Sessions();
     private final SessionService sessions = new SessionService(store);
     private final LoginService login = new LoginService(new AccountService(accounts, new TestHasher()), sessions);
-    private final CaptchaService captcha = new CaptchaService(new TestCaptchaStore(CaptchaPurpose.LOGIN));
-    private final LoginController controller = new LoginController(login, captcha, "__Host-lf_session", true);
+    private final TestCaptchaStore captchaStore = new TestCaptchaStore(CaptchaPurpose.LOGIN);
+    private final CaptchaService captcha = new CaptchaService(captchaStore);
+    private final MemoryLimit limit = new MemoryLimit();
+    private final LoginRateLimitService limiter = new LoginRateLimitService(limit, 60, 5);
+    private final LoginController controller = new LoginController(login, captcha, limiter, "__Host-lf_session", true);
     private final org.springframework.test.web.servlet.MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
-            .setControllerAdvice(new CaptchaExceptionHandler())
+            .setControllerAdvice(new CaptchaExceptionHandler(), new LoginRateLimitExceptionHandler())
             .addFilters(new AuthRequestFilter(() -> sessions, "__Host-lf_session"))
             .build();
 
@@ -52,6 +60,56 @@ class LoginControllerTest {
         assertTrue(response.getContentAsString().contains("AUTH_CAPTCHA_INVALID"));
         assertNull(response.getHeader(HttpHeaders.SET_COOKIE));
         assertNull(store.current);
+        assertEquals(0, limit.calls);
+    }
+
+    @Test
+    void invalidAccountInputDoesNotConsumeCaptchaOrLimit() throws Exception {
+        org.springframework.mock.web.MockHttpServletResponse response = mvc.perform(
+                post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                        .contentType("application/json").header("X-Requested-By", "LiveFlow")
+                        .content("{\"username\":\"a\",\"password\":\"correct\","
+                                + "\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\","
+                                + "\"captchaAnswer\":\"1\"}"))
+                .andReturn().getResponse();
+        assertEquals(400, response.getStatus());
+        assertEquals(0, limit.calls);
+        assertEquals(0, captchaStore.consumes);
+        assertNull(store.current);
+    }
+
+    @Test
+    void rejectsExceededAndUnavailableLimitsBeforePasswordCheck() throws Exception {
+        limit.waitMillis = 1001;
+        org.springframework.mock.web.MockHttpServletResponse limited = validLogin();
+        assertEquals(429, limited.getStatus());
+        assertEquals("2", limited.getHeader(HttpHeaders.RETRY_AFTER));
+        assertTrue(limited.getContentAsString().contains("AUTH_RATE_LIMITED"));
+        assertNull(store.current);
+        limit.fail = true;
+        org.springframework.mock.web.MockHttpServletResponse unavailable = validLogin();
+        assertEquals(503, unavailable.getStatus());
+        assertTrue(unavailable.getContentAsString().contains("AUTH_SERVICE_UNAVAILABLE"));
+        assertNull(store.current);
+    }
+
+    private org.springframework.mock.web.MockHttpServletResponse validLogin() throws Exception {
+        return mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                .contentType("application/json").header("X-Requested-By", "LiveFlow")
+                .content("{\"username\":\"Alice_01\",\"password\":\"correct\","
+                        + "\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
+                .andReturn().getResponse();
+    }
+
+    private static final class MemoryLimit implements LoginRateLimitRepository {
+        private int calls;
+        private long waitMillis;
+        private boolean fail;
+        @Override public long tryAcquire(String username, Duration window, int maxAttempts) {
+            calls++;
+            if (fail) throw new LoginRateLimitStorageException("unavailable");
+            return waitMillis;
+        }
     }
 
     @Test
@@ -99,8 +157,8 @@ class LoginControllerTest {
 
     @Test
     void validatesCookieSecurityAndLoginPrecondition() throws Exception {
-        assertThrows(IllegalArgumentException.class, () -> new LoginController(login, captcha, "__Host-lf_session", false));
-        assertDoesNotThrow(() -> new LoginController(login, captcha, "lf_session", false));
+        assertThrows(IllegalArgumentException.class, () -> new LoginController(login, captcha, limiter, "__Host-lf_session", false));
+        assertDoesNotThrow(() -> new LoginController(login, captcha, limiter, "lf_session", false));
         var rejected = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();

@@ -9,6 +9,10 @@ liveflow:
     session-cookie-name: ${LIVEFLOW_AUTH_SESSION_COOKIE_NAME:__Host-lf_session}
     # 生产默认仅通过 HTTPS 发送；本地 HTTP 联调需显式关闭。
     session-cookie-secure: ${LIVEFLOW_AUTH_SESSION_COOKIE_SECURE:true}
+    login-limit:
+      # 同一账号从首次获准尝试起，在固定窗口内最多尝试指定次数。
+      window-seconds: ${LIVEFLOW_LOGIN_LIMIT_WINDOW_SECONDS:60}
+      max-attempts: ${LIVEFLOW_LOGIN_LIMIT_MAX_ATTEMPTS:5}
 management:
   endpoints:
     web:
