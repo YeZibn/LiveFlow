@@ -10,6 +10,8 @@ import com.liveflow.core.auth.account.UserAccount;
 import com.liveflow.core.auth.account.UserRepository;
 import com.liveflow.core.auth.account.Username;
 import com.liveflow.core.auth.login.LoginService;
+import com.liveflow.core.auth.captcha.CaptchaService;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
 import com.liveflow.core.auth.session.LoginSession;
 import com.liveflow.core.auth.session.SessionService;
 import com.liveflow.core.auth.session.SessionStorageException;
@@ -26,16 +28,33 @@ class LoginControllerTest {
     private final Sessions store = new Sessions();
     private final SessionService sessions = new SessionService(store);
     private final LoginService login = new LoginService(new AccountService(accounts, new TestHasher()), sessions);
-    private final LoginController controller = new LoginController(login, "__Host-lf_session", true);
+    private final CaptchaService captcha = new CaptchaService(new TestCaptchaStore(CaptchaPurpose.LOGIN));
+    private final LoginController controller = new LoginController(login, captcha, "__Host-lf_session", true);
     private final org.springframework.test.web.servlet.MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+            .setControllerAdvice(new CaptchaExceptionHandler())
             .addFilters(new AuthRequestFilter(() -> sessions, "__Host-lf_session"))
             .build();
+
+    @Test
+    void invalidCaptchaRejectsLoginBeforeCreatingSession() throws Exception {
+        org.springframework.mock.web.MockHttpServletResponse response = mvc.perform(
+                post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                        .contentType("application/json").header("X-Requested-By", "LiveFlow")
+                        .content("{\"username\":\"Alice_01\",\"password\":\"correct\","
+                                + "\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\","
+                                + "\"captchaAnswer\":\"2\"}"))
+                .andReturn().getResponse();
+        assertEquals(400, response.getStatus());
+        assertTrue(response.getContentAsString().contains("AUTH_CAPTCHA_INVALID"));
+        assertNull(response.getHeader(HttpHeaders.SET_COOKIE));
+        assertNull(store.current);
+    }
 
     @Test
     void successfulLoginReturnsCookieAndNonSecretResponse() throws Exception {
         var response = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
-                .content("{\"username\":\"Alice_01\",\"password\":\"correct\"}"))
+                .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(200, response.getStatus());
         String cookie = response.getHeader(HttpHeaders.SET_COOKIE);
@@ -60,7 +79,7 @@ class LoginControllerTest {
     void rejectsInvalidCredentialsAndUncertainStorageWithoutCookie() throws Exception {
         var bad = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
-                .content("{\"username\":\"Alice_01\",\"password\":\"bad\"}"))
+                .content("{\"username\":\"Alice_01\",\"password\":\"bad\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(401, bad.getStatus());
         assertTrue(bad.getContentAsString().contains("INVALID_CREDENTIALS"));
@@ -68,7 +87,7 @@ class LoginControllerTest {
         store.fail = true;
         var unavailable = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
-                .content("{\"username\":\"Alice_01\",\"password\":\"correct\"}"))
+                .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(503, unavailable.getStatus());
         assertNull(unavailable.getHeader(HttpHeaders.SET_COOKIE));
@@ -76,10 +95,10 @@ class LoginControllerTest {
 
     @Test
     void validatesCookieSecurityAndLoginPrecondition() throws Exception {
-        assertThrows(IllegalArgumentException.class, () -> new LoginController(login, "__Host-lf_session", false));
-        assertDoesNotThrow(() -> new LoginController(login, "lf_session", false));
+        assertThrows(IllegalArgumentException.class, () -> new LoginController(login, captcha, "__Host-lf_session", false));
+        assertDoesNotThrow(() -> new LoginController(login, captcha, "lf_session", false));
         var rejected = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
-                .contentType("application/json").content("{\"username\":\"Alice_01\",\"password\":\"correct\"}"))
+                .contentType("application/json").content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(403, rejected.getStatus());
         assertNull(store.current);

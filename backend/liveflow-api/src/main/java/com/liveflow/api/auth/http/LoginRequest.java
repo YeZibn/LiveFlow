@@ -9,8 +9,10 @@ package com.liveflow.api.auth.http;
  *
  * @param username 用户输入的用户名，保留原始大小写
  * @param password 用户输入的原始密码
+ * @param captchaId 登录验证码 ID
+ * @param captchaAnswer 用户填写的验证码答案
  */
-public record LoginRequest(String username, String password) {
+public record LoginRequest(String username, String password, String captchaId, String captchaAnswer) {
     /**
      * record 默认生成的 toString() 会包含所有字段。
      *

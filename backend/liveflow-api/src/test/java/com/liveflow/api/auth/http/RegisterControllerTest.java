@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 import com.liveflow.core.auth.account.AccountFailure;
+import com.liveflow.core.auth.captcha.CaptchaService;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
 import com.liveflow.core.auth.account.AccountService;
 import com.liveflow.core.auth.account.PasswordHasher;
 import com.liveflow.core.auth.account.UserAccount;
@@ -21,7 +23,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 class RegisterControllerTest {
     private final Accounts accounts = new Accounts();
     private final AccountService accountService = new AccountService(accounts, new TestHasher());
-    private final MockMvc mvc = MockMvcBuilders.standaloneSetup(new RegisterController(accountService))
+    private final MockMvc mvc = MockMvcBuilders.standaloneSetup(new RegisterController(accountService, new CaptchaService(new TestCaptchaStore(CaptchaPurpose.REGISTER))))
             .addFilters(new AuthRequestFilter(() -> null, "__Host-lf_session"))
             .build();
 
@@ -66,7 +68,7 @@ class RegisterControllerTest {
     private org.springframework.mock.web.MockHttpServletResponse submit(String username, String password) throws Exception {
         return mvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
-                .content("{\"username\":\"" + username + "\",\"password\":\"" + password + "\"}"))
+                .content("{\"username\":\"" + username + "\",\"password\":\"" + password + "\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
     }
 

@@ -1,7 +1,10 @@
 package com.liveflow.api.auth.http;
 
 import com.liveflow.core.auth.account.AccountFailure;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.CaptchaService;
 import com.liveflow.core.auth.login.LoginService;
+import com.liveflow.core.auth.session.SessionService;
 import com.liveflow.core.auth.session.SessionFailure;
 import java.time.Duration;
 import java.time.Instant;
@@ -27,6 +30,8 @@ import org.springframework.web.bind.annotation.RestController;
 @Profile("mysql & redis")
 public class LoginController {
     private final LoginService loginService;
+    /** 消费并校验登录用途的验证码。 */
+    private final CaptchaService captchaService;
     /** 与认证过滤器读取 Cookie 使用同一个配置。 */
     private final String cookieName;
     /** 生产环境为 true；本地 HTTP 联调可显式设置为 false。 */
@@ -34,13 +39,15 @@ public class LoginController {
 
     /**
      * @param loginService 账号密码核对和会话签发用例
+     * @param captchaService 验证码用例
      * @param cookieName 会话 Cookie 名称
      * @param secureCookie 是否要求 Cookie 通过 HTTPS 传输
      */
-    public LoginController(LoginService loginService,
+    public LoginController(LoginService loginService, CaptchaService captchaService,
             @Value("${liveflow.auth.session-cookie-name:__Host-lf_session}") String cookieName,
             @Value("${liveflow.auth.session-cookie-secure:true}") boolean secureCookie) {
         this.loginService = loginService;
+        this.captchaService = captchaService;
         this.cookieName = cookieName;
         this.secureCookie = secureCookie;
         // 浏览器要求 __Host- 前缀 Cookie 必须设置 Secure。
@@ -61,9 +68,14 @@ public class LoginController {
     @PostMapping(value = "/login", consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<LoginResponse> login(@RequestBody LoginRequest request) {
+        // 格式合法的答案会在 Redis 中一次性消费；无效时不执行密码哈希或创建会话。
+        // 校验通过后，即使后续密码错误，也需要重新获取验证码。
+        if (!captchaService.verify(CaptchaPurpose.LOGIN, request.captchaId(), request.captchaAnswer())) {
+            throw new CaptchaInvalidException();
+        }
         // 核心层先核对密码，再签发会话；任一步失败都不会执行下面的 Cookie 设置。
         LoginService.LoginResult result = loginService.login(request.username(), request.password());
-        var issuedSession = result.issuedSession();
+        SessionService.IssuedSession issuedSession = result.issuedSession();
 
         // 会话采用绝对截止时间；Cookie 剩余寿命按同一截止时间计算。
         Duration remaining = Duration.between(Instant.now(), issuedSession.session().expiresAt());

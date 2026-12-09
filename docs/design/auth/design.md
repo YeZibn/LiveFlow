@@ -58,7 +58,9 @@
 
 ## 登录前请求与认证态 CSRF
 
-登录前不创建匿名预会话，也不签发预会话 Token。浏览器调用 `POST /api/v1/auth/login` 和 `POST /api/v1/auth/register` 时必须同时使用 `Content-Type: application/json` 与 `X-Requested-By: LiveFlow`。固定请求头并非秘密；其作用是让跨源浏览器脚本先经过 CORS 预检。登录接口已接入账号校验和会话签发；注册接口调用账号用例创建账号，注册后不自动登录。验证码和限流尚未实现。
+登录前不创建匿名预会话，也不签发预会话 Token。浏览器调用 `POST /api/v1/auth/login` 和 `POST /api/v1/auth/register` 时必须同时使用 `Content-Type: application/json` 与 `X-Requested-By: LiveFlow`。固定请求头并非秘密；其作用是让跨源浏览器脚本先经过 CORS 预检。注册和登录均需通过算术验证码；注册后不自动登录。取题限流及账号/IP 限流尚未实现。
+
+`GET /api/v1/auth/captcha?purpose=login|register` 返回 `captchaId`、SVG 图片 data URL 和有效秒数（120 秒）。登录与注册请求均提交 `captchaId`、`captchaAnswer`；格式正确的答案提交时，通过 Redis GETDEL 一次性消费，答错及用途不匹配也会失效。格式不合法的输入不消费题目，存储故障返回 503。注册、登录需要同时启用 `mysql` 和 `redis` profile。图片只是轻量防刷门槛，不能抵御有针对性的自动识别，需要配合后续限流。
 
 跨源前端必须在 `LIVEFLOW_AUTH_ALLOWED_ORIGINS` 中按完整来源配置，例如 `https://app.example.com`，多个来源以英文逗号分隔。不允许通配符；默认不允许跨源访问，允许凭证的 CORS 响应只返回匹配的来源。不带 Origin 的请求仍可进入后续校验，因此这不是对非浏览器调用方的身份认证，也不能取代验证码和限流。反向代理需要正确保留来源和协议语义。固定请求头与严格 CORS 的组合用于浏览器 CSRF 防护，其边界参见 [OWASP CSRF 防护建议](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。
 

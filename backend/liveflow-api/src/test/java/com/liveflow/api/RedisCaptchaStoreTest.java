@@ -1,0 +1,82 @@
+package com.liveflow.api;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.liveflow.LiveFlowApplication;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.CaptchaStorageException;
+import com.liveflow.core.auth.captcha.CaptchaStore;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+/** 需要显式启用并连接真实 Redis，验证 TTL、不可覆盖和并发一次性消费。 */
+@EnabledIfEnvironmentVariable(named = "LIVEFLOW_REDIS_INTEGRATION", matches = "true")
+class RedisCaptchaStoreTest {
+    @Test
+    void storesExpiresAndConsumesOnlyOnceAcrossConcurrentRequests() throws Exception {
+        try (org.springframework.context.ConfigurableApplicationContext context =
+                     new SpringApplicationBuilder(LiveFlowApplication.class)
+                             .profiles("redis").web(WebApplicationType.NONE).run()) {
+            CaptchaStore store = context.getBean(CaptchaStore.class);
+            StringRedisTemplate redis = context.getBean(StringRedisTemplate.class);
+            UUID id = UUID.randomUUID();
+            String key = "liveflow:auth:captcha:" + id;
+            try {
+                store.save(id, CaptchaPurpose.LOGIN, "17", Duration.ofSeconds(120));
+                Long ttl = redis.getExpire(key);
+                assertNotNull(ttl);
+                assertTrue(ttl > 0 && ttl <= 120);
+                assertThrows(CaptchaStorageException.class,
+                        () -> store.save(id, CaptchaPurpose.REGISTER, "18", Duration.ofSeconds(120)));
+
+                int count = 8;
+                CountDownLatch start = new CountDownLatch(1);
+                ExecutorService pool = Executors.newFixedThreadPool(count);
+                try {
+                    List<Future<CaptchaStore.StoredCaptcha>> futures = new ArrayList<>();
+                    for (int i = 0; i < count; i++) {
+                        futures.add(pool.submit(() -> {
+                            start.await();
+                            return store.consume(id);
+                        }));
+                    }
+                    start.countDown();
+                    int successes = 0;
+                    for (Future<CaptchaStore.StoredCaptcha> future : futures) {
+                        CaptchaStore.StoredCaptcha result = future.get();
+                        if (result != null) {
+                            successes++;
+                            assertEquals(CaptchaPurpose.LOGIN, result.purpose());
+                            assertEquals("17", result.answer());
+                            assertFalse(result.toString().contains("17"));
+                        }
+                    }
+                    assertEquals(1, successes);
+                    assertNull(store.consume(id));
+                } finally {
+                    pool.shutdownNow();
+                }
+
+                // 使用 Redis 删除模拟过期后的缺失状态，无须在测试中等待 TTL。
+                store.save(id, CaptchaPurpose.LOGIN, "17", Duration.ofSeconds(120));
+                redis.delete(key);
+                assertNull(store.consume(id));
+                redis.opsForValue().set(key, "broken", Duration.ofSeconds(30));
+                assertThrows(CaptchaStorageException.class, () -> store.consume(id));
+            } finally {
+                redis.delete(key);
+            }
+        }
+    }
+}

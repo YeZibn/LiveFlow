@@ -3,6 +3,8 @@ package com.liveflow.api.auth.http;
 import com.liveflow.core.auth.account.AccountFailure;
 import com.liveflow.core.auth.account.AccountService;
 import com.liveflow.core.auth.account.UserAccount;
+import com.liveflow.core.auth.captcha.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.CaptchaService;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -19,21 +21,25 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <p>负责接收注册请求、调用账号用例并组织 HTTP 响应。
  * 用户名和密码校验、密码编码以及账号保存由 AccountService 负责。
- * 账号服务依赖 MySQL，因此只有启用 mysql profile 时才注册该 Controller。
+ * 注册依赖 MySQL 保存账号和 Redis 校验验证码，因此需要同时启用两个 profile。
  */
 @RestController
 @RequestMapping("/api/v1/auth")
-@Profile("mysql")
+@Profile("mysql & redis")
 public class RegisterController {
     /** 负责创建账号和核对凭证。 */
     private final AccountService accountService;
+    /** 消费并校验注册用途的验证码。 */
+    private final CaptchaService captchaService;
 
     /**
      * Spring 创建 Controller 时自动注入账号服务。
      * @param accountService 账号用例
+     * @param captchaService 验证码用例
      */
-    public RegisterController(AccountService accountService) {
+    public RegisterController(AccountService accountService, CaptchaService captchaService) {
         this.accountService = accountService;
+        this.captchaService = captchaService;
     }
 
     /**
@@ -48,6 +54,10 @@ public class RegisterController {
     @PostMapping(value = "/register", consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<RegisterResponse> register(@RequestBody RegisterRequest request) {
+        // 在密码编码及数据库写入之前消费验证码；后续注册失败也需要重新取题。
+        if (!captchaService.verify(CaptchaPurpose.REGISTER, request.captchaId(), request.captchaAnswer())) {
+            throw new CaptchaInvalidException();
+        }
         // 核心用例负责校验用户名和新密码、编码密码并保存账号；
         // 同名并发由数据库唯一约束裁决。
         UserAccount account = accountService.create(request.username(), request.password());
