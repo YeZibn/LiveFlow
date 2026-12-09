@@ -1,0 +1,34 @@
+package com.liveflow.api;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import com.liveflow.LiveFlowApplication;
+import java.time.Duration;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+/** 使用指定的 Redis 验证应用实际读写，测试数据在结束后清理。 */
+@EnabledIfEnvironmentVariable(named = "LIVEFLOW_REDIS_INTEGRATION", matches = "true")
+class RedisConnectionTest {
+
+    @Test
+    void writesAndReadsValue() {
+        try (var context = new SpringApplicationBuilder(LiveFlowApplication.class)
+                .profiles("redis")
+                .web(WebApplicationType.NONE)
+                .run()) {
+            var redis = context.getBean(StringRedisTemplate.class);
+            String key = "liveflow:test:redis-connection:" + UUID.randomUUID();
+            try {
+                redis.opsForValue().set(key, "connected", Duration.ofSeconds(30));
+                assertEquals("connected", redis.opsForValue().get(key));
+            } finally {
+                redis.delete(key);
+            }
+        }
+    }
+}

@@ -14,3 +14,13 @@ spring:
       on-profile: "!mysql"
   autoconfigure:
     exclude: org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+---
+# 默认模式保持独立健康检查，启用 redis profile 时检测 Redis。
+spring:
+  config:
+    activate:
+      on-profile: "!redis"
+management:
+  health:
+    redis:
+      enabled: false

@@ -20,6 +20,30 @@ java -jar liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar --server.address=1
 curl --fail http://127.0.0.1:8080/actuator/health
 ```
 
+## Redis 本地联调
+
+在项目根目录启动 Redis，数据保存在 Docker 命名卷中。
+
+```bash
+docker compose up -d --wait
+docker compose exec redis redis-cli ping
+```
+
+默认宿主机端口为 16379，可通过 `LIVEFLOW_REDIS_PORT` 修改。应用在 `backend/` 目录启用 Redis 配置。
+
+```bash
+java -jar liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
+  --server.address=127.0.0.1 --spring.profiles.active=redis
+```
+
+在 Redis 运行时执行应用读写测试。
+
+```bash
+LIVEFLOW_REDIS_INTEGRATION=true ./mvnw clean verify
+```
+
+使用 `docker compose down` 停止容器，命名卷中的数据会保留。
+
 ## 账号持久化联调
 
 使用一套独立的 MySQL 8.4 测试库，将 `LIVEFLOW_MYSQL_URL`、`LIVEFLOW_MYSQL_USERNAME` 和 `LIVEFLOW_MYSQL_PASSWORD` 配置为该库的连接信息。库应已创建，首次启动由 Flyway 建立账号表。

@@ -1,0 +1,12 @@
+spring:
+  data:
+    redis:
+      host: ${LIVEFLOW_REDIS_HOST:127.0.0.1}
+      port: ${LIVEFLOW_REDIS_PORT:16379}
+      connect-timeout: 2s
+      timeout: 2s
+
+management:
+  health:
+    redis:
+      enabled: true
