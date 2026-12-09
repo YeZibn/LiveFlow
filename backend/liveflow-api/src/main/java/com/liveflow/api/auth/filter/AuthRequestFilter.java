@@ -27,8 +27,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * 登录后的写请求则要求 Cookie、Session ID 和会话内的随机 Token 一致。
  * CORS 检查由顺序更靠前的 CorsFilter 执行，不在本类中重复实现。
  *
- * <p>安全方法在此直接放行，意味着本类不会为所有 GET 接口做登录鉴权；
- * 将来需要登录才能读取的接口，仍须由后续认证授权机制保护。
+ * <p>房间路径的 GET 和 HEAD 需要认证，其他安全方法直接放行；
+ * 新增需要登录的读取接口时，仍须明确配置认证。
  */
 public final class AuthRequestFilter extends OncePerRequestFilter {
     /** 只提供认证态 Token，不再提供匿名预会话 Token。 */
@@ -62,6 +62,15 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
         // 必须先于通用 GET 放行处理，否则会跳过 Token 接口的会话校验。
         if ("GET".equals(request.getMethod()) && CSRF_PATH.equals(path)) {
             issueCsrf(request, response);
+            return;
+        }
+        // 房间读取也需要登录；安全方法无需 CSRF，但必须先验证会话 Cookie。
+        if (("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod()))
+                && ("/api/v1/rooms".equals(path) || path.startsWith("/api/v1/rooms/"))) {
+            LoginSession session = authenticate(request, response);
+            if (session == null) return;
+            request.setAttribute(LoginSession.class.getName(), session);
+            chain.doFilter(request, response);
             return;
         }
         // 普通安全方法不在此处做 CSRF 校验；这不代表接口已经完成权限校验。

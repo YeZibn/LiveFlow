@@ -1,0 +1,87 @@
+package com.liveflow.infrastructure.room.repository;
+
+import com.liveflow.core.room.exception.RoomFailure;
+import com.liveflow.core.room.model.Room;
+import com.liveflow.core.room.persistence.RoomRepository;
+import com.liveflow.infrastructure.room.dao.RoomMapper;
+import java.sql.SQLException;
+import java.time.ZoneOffset;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import org.springframework.context.annotation.Profile;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+/** 房间仓储：转换核心模型、执行存储调用并识别明确的唯一键冲突。 */
+@Repository
+@Profile("mysql")
+public class RoomRepositoryImpl implements RoomRepository {
+    private static final int MYSQL_DUPLICATE_ENTRY = 1062;
+    // MySQL 返回的索引名可能带表前缀，例如 rooms.uk_rooms_owner_user_id。
+    private static final Pattern OWNER_INDEX = Pattern.compile("for key '(?:[^']+\\.)?uk_rooms_owner_user_id'$");
+    private static final Pattern ROOM_ID_INDEX = Pattern.compile("for key '(?:[^']+\\.)?uk_rooms_room_uuid'$");
+    private final RoomMapper roomMapper;
+
+    /** @param roomMapper 房间表 SQL 映射 */
+    public RoomRepositoryImpl(RoomMapper roomMapper) {
+        this.roomMapper = roomMapper;
+    }
+
+    /** 在同一事务内插入并回读数据库生成的字段，回读失败会回滚事务。 */
+    @Override
+    @Transactional
+    public Room create(UUID roomId, long ownerUserId, String title) {
+        RoomMapper.NewRoom row = new RoomMapper.NewRoom(roomId.toString(), ownerUserId, title);
+        try {
+            int inserted = roomMapper.insert(row);
+            if (inserted != 1 || row.id() == null) {
+                throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
+            }
+            RoomMapper.StoredRoom stored = roomMapper.findById(row.id());
+            if (stored == null) {
+                throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
+            }
+            return toRoom(stored);
+        } catch (DuplicateKeyException failure) {
+            // 仅将明确识别的索引冲突转换为对应业务错误。
+            throw translateDuplicateKey(failure);
+        } catch (DataAccessException failure) {
+            throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
+        }
+    }
+
+    /** 不存在时返回 null；读取失败不能误认为房间不存在。 */
+    @Override
+    public Room findByRoomId(UUID roomId) {
+        try {
+            RoomMapper.StoredRoom stored = roomMapper.findByRoomId(roomId.toString());
+            return stored == null ? null : toRoom(stored);
+        } catch (DataAccessException failure) {
+            throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
+        }
+    }
+
+    /** 将 UUID 字符串和按 UTC 保存的 DATETIME 还原为核心模型。 */
+    private Room toRoom(RoomMapper.StoredRoom stored) {
+        try {
+            return new Room(stored.id(), UUID.fromString(stored.roomId()), stored.ownerUserId(), stored.title(),
+                    stored.createdAt().toInstant(ZoneOffset.UTC));
+        } catch (IllegalArgumentException | NullPointerException failure) {
+            throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
+        }
+    }
+
+    /** 区分房主与 UUID 唯一索引冲突，无法明确识别时按存储故障处理。 */
+    private RoomFailure translateDuplicateKey(DuplicateKeyException failure) {
+        Throwable cause = failure.getMostSpecificCause();
+        if (cause instanceof SQLException sqlException && sqlException.getErrorCode() == MYSQL_DUPLICATE_ENTRY
+                && sqlException.getMessage() != null) {
+            String message = sqlException.getMessage();
+            if (OWNER_INDEX.matcher(message).find()) return new RoomFailure(RoomFailure.Code.ROOM_ALREADY_EXISTS);
+            if (ROOM_ID_INDEX.matcher(message).find()) return new RoomFailure(RoomFailure.Code.ROOM_ID_CONFLICT);
+        }
+        return new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
+    }
+}

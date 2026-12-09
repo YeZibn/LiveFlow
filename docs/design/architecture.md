@@ -23,6 +23,8 @@ liveflow-api ───────────────────→ livefl
 
 HTTP 通过 Spring MVC Controller 进入核心用例。API 对基础设施的依赖用于应用装配。业务 Controller 使用核心用例的公开方法。核心用例使用 `core` 定义的接口，具体实现由应用启动时装配。
 
+当前房间接口提供创建和按 UUID 查询。创建时复用写请求会话与 CSRF 校验，以服务端会话中的账号作为房主；房间路径的 GET、HEAD 也要求有效会话，但不校验 CSRF。其他安全方法仍按各自接口的授权需求配置。两个房间接口在 `mysql` 与 `redis` profile 同时启用时装配。
+
 在各模块内优先按认证、房间、弹幕组织包。包内对象可以直接组合，公开接口用于稳定的跨包调用，以及存储、消息等外部依赖的接入。 [Spring Boot 代码组织](https://docs.spring.io/spring-boot/reference/using/structuring-your-code.html)
 
 ## 对象与状态归属
