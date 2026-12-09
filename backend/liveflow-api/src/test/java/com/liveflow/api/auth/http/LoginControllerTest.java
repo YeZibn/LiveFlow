@@ -1,0 +1,114 @@
+package com.liveflow.api.auth.http;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+
+import com.liveflow.core.auth.account.AccountFailure;
+import com.liveflow.core.auth.account.AccountService;
+import com.liveflow.core.auth.account.PasswordHasher;
+import com.liveflow.core.auth.account.UserAccount;
+import com.liveflow.core.auth.account.UserRepository;
+import com.liveflow.core.auth.account.Username;
+import com.liveflow.core.auth.login.LoginService;
+import com.liveflow.core.auth.session.LoginSession;
+import com.liveflow.core.auth.session.SessionService;
+import com.liveflow.core.auth.session.SessionStorageException;
+import com.liveflow.core.auth.session.SessionStore;
+import java.util.Optional;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+/** 验证 HTTP 过滤、登录用例与 Cookie 响应之间的衔接。 */
+class LoginControllerTest {
+    private final Accounts accounts = new Accounts();
+    private final Sessions store = new Sessions();
+    private final SessionService sessions = new SessionService(store);
+    private final LoginService login = new LoginService(new AccountService(accounts, new TestHasher()), sessions);
+    private final LoginController controller = new LoginController(login, "__Host-lf_session", true);
+    private final org.springframework.test.web.servlet.MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+            .addFilters(new AuthRequestFilter(() -> sessions, "__Host-lf_session"))
+            .build();
+
+    @Test
+    void successfulLoginReturnsCookieAndNonSecretResponse() throws Exception {
+        var response = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                .contentType("application/json").header("X-Requested-By", "LiveFlow")
+                .content("{\"username\":\"Alice_01\",\"password\":\"correct\"}"))
+                .andReturn().getResponse();
+        assertEquals(200, response.getStatus());
+        String cookie = response.getHeader(HttpHeaders.SET_COOKIE);
+        assertNotNull(cookie);
+        assertTrue(cookie.startsWith("__Host-lf_session="));
+        assertTrue(cookie.contains("HttpOnly"));
+        assertTrue(cookie.contains("Secure"));
+        assertTrue(cookie.contains("Path=/"));
+        assertTrue(cookie.contains("SameSite=Lax"));
+        assertFalse(cookie.contains("Domain="));
+        assertEquals("no-store", response.getHeader(HttpHeaders.CACHE_CONTROL));
+        String credential = cookie.substring(cookie.indexOf('=') + 1, cookie.indexOf(';'));
+        assertEquals(store.current, sessions.authenticate(credential));
+        String body = response.getContentAsString();
+        assertTrue(body.contains("Alice_01"));
+        assertTrue(body.contains(store.current.sessionId().toString()));
+        assertFalse(body.contains(credential));
+        assertFalse(body.contains(store.current.csrfToken()));
+    }
+
+    @Test
+    void rejectsInvalidCredentialsAndUncertainStorageWithoutCookie() throws Exception {
+        var bad = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                .contentType("application/json").header("X-Requested-By", "LiveFlow")
+                .content("{\"username\":\"Alice_01\",\"password\":\"bad\"}"))
+                .andReturn().getResponse();
+        assertEquals(401, bad.getStatus());
+        assertTrue(bad.getContentAsString().contains("INVALID_CREDENTIALS"));
+        assertNull(bad.getHeader(HttpHeaders.SET_COOKIE));
+        store.fail = true;
+        var unavailable = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                .contentType("application/json").header("X-Requested-By", "LiveFlow")
+                .content("{\"username\":\"Alice_01\",\"password\":\"correct\"}"))
+                .andReturn().getResponse();
+        assertEquals(503, unavailable.getStatus());
+        assertNull(unavailable.getHeader(HttpHeaders.SET_COOKIE));
+    }
+
+    @Test
+    void validatesCookieSecurityAndLoginPrecondition() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> new LoginController(login, "__Host-lf_session", false));
+        assertDoesNotThrow(() -> new LoginController(login, "lf_session", false));
+        var rejected = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+                .contentType("application/json").content("{\"username\":\"Alice_01\",\"password\":\"correct\"}"))
+                .andReturn().getResponse();
+        assertEquals(403, rejected.getStatus());
+        assertNull(store.current);
+    }
+
+    private static final class Accounts implements UserRepository {
+        @Override public UserAccount insert(Username username, String hash) { throw new UnsupportedOperationException(); }
+        @Override public Optional<Credentials> findCredentials(Username username) {
+            if (!username.value().equals("Alice_01")) return Optional.empty();
+            return Optional.of(new Credentials(new UserAccount(42, username), "hash:correct"));
+        }
+    }
+    private static final class TestHasher implements PasswordHasher {
+        @Override public String hash(String value) { return "hash:" + value; }
+        @Override public boolean matches(String value, String hash) { return hash(value).equals(hash); }
+    }
+    private static final class Sessions implements SessionStore {
+        private LoginSession current;
+        private boolean fail;
+        @Override public void replace(LoginSession session) {
+            current = session;
+            // 模拟写入可能已成功，但调用方未能确认结果。
+            if (fail) throw new SessionStorageException("无法确认写入结果");
+        }
+        @Override public Optional<LoginSession> findCurrent(long id) {
+            return Optional.ofNullable(current).filter(session -> session.userId() == id);
+        }
+        @Override public boolean revokeIfCurrent(long id, UUID sessionId, String hash) {
+            throw new UnsupportedOperationException();
+        }
+    }
+}

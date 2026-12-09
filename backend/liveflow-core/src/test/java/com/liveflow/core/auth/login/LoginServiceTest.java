@@ -1,0 +1,139 @@
+package com.liveflow.core.auth.login;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import com.liveflow.core.auth.account.AccountFailure;
+import com.liveflow.core.auth.account.AccountService;
+import com.liveflow.core.auth.account.PasswordHasher;
+import com.liveflow.core.auth.account.UserAccount;
+import com.liveflow.core.auth.account.UserRepository;
+import com.liveflow.core.auth.account.Username;
+import com.liveflow.core.auth.session.LoginSession;
+import com.liveflow.core.auth.session.SessionFailure;
+import com.liveflow.core.auth.session.SessionService;
+import com.liveflow.core.auth.session.SessionStorageException;
+import com.liveflow.core.auth.session.SessionStore;
+import java.util.Optional;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+
+/** 使用内存仓储验证登录编排，真实 Redis 的原子操作由会话存储集成测试验证。 */
+class LoginServiceTest {
+    private final Accounts accounts = new Accounts();
+    private final Sessions sessions = new Sessions();
+    private final SessionService sessionService = new SessionService(sessions);
+    private final LoginService service = new LoginService(new AccountService(accounts, new TestHasher()), sessionService);
+
+    @Test
+    void springCreatesLoginServiceOnlyWhenBothProfilesAreEnabled() {
+        // 用真实组件扫描和内存依赖验证 profile，不需要启动 MySQL 或 Redis。
+        for (String[] profiles : new String[][] {
+                {}, {"mysql"}, {"redis"}, {"mysql", "redis"}
+        }) {
+            try (var context = new AnnotationConfigApplicationContext()) {
+                context.getEnvironment().setActiveProfiles(profiles);
+                context.registerBean(AccountService.class, () -> new AccountService(accounts, new TestHasher()));
+                context.registerBean(SessionService.class, () -> sessionService);
+                context.scan("com.liveflow.core.auth.login");
+                context.refresh();
+                boolean expected = profiles.length == 2;
+                assertEquals(expected, context.getBeansOfType(LoginService.class).size() == 1);
+                if (expected) {
+                    assertEquals(42, context.getBean(LoginService.class).login("Alice_01", "correct").account().id());
+                }
+            }
+        }
+    }
+
+    @Test
+    void loginIssuesCurrentSessionWithoutExposingSecretsInString() {
+        var result = service.login("Alice_01", "correct");
+        assertEquals(42, result.account().id());
+        assertEquals(result.issuedSession().session(),
+                sessionService.authenticate(result.issuedSession().credential().value()));
+        assertFalse(result.toString().contains(result.issuedSession().credential().value()));
+        assertFalse(result.toString().contains(result.issuedSession().session().csrfToken()));
+    }
+
+    @Test
+    void invalidPasswordOrMissingAccountDoesNotReplaceExistingSession() {
+        var old = service.login("Alice_01", "correct").issuedSession();
+        int previousWrites = sessions.writes;
+        assertEquals(AccountFailure.Code.INVALID_CREDENTIALS,
+                assertThrows(AccountFailure.class, () -> service.login("Alice_01", "wrong")).code());
+        assertEquals(AccountFailure.Code.INVALID_CREDENTIALS,
+                assertThrows(AccountFailure.class, () -> service.login("alice_01", "correct")).code());
+        assertEquals(previousWrites, sessions.writes);
+        assertEquals(old.session(), sessionService.authenticate(old.credential().value()));
+    }
+
+    @Test
+    void accountStorageFailureDoesNotAttemptSessionWrite() {
+        accounts.fail = true;
+        assertEquals(AccountFailure.Code.STORAGE_UNAVAILABLE,
+                assertThrows(AccountFailure.class, () -> service.login("Alice_01", "correct")).code());
+        assertEquals(0, sessions.writes);
+    }
+
+    @Test
+    void uncertainSessionWriteReturnsFailureEvenWhenStoreHasChanged() {
+        // 模拟 Redis 已执行写入，但响应丢失：调用方无法取得新凭证，也不能假设旧会话仍有效。
+        var old = service.login("Alice_01", "correct").issuedSession();
+        sessions.failAfterWrite = true;
+        assertEquals(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE,
+                assertThrows(SessionFailure.class, () -> service.login("Alice_01", "correct")).code());
+        assertNotEquals(old.session().sessionId(), sessions.current.sessionId());
+        assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
+                assertThrows(SessionFailure.class, () -> sessionService.authenticate(old.credential().value())).code());
+    }
+
+    @Test
+    void successfulLoginReplacesOldSession() {
+        var old = service.login("Alice_01", "correct").issuedSession();
+        var current = service.login("Alice_01", "correct").issuedSession();
+        assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
+                assertThrows(SessionFailure.class, () -> sessionService.authenticate(old.credential().value())).code());
+        assertEquals(current.session(), sessionService.authenticate(current.credential().value()));
+    }
+
+    /** 测试替身保留大小写语义；不负责测试真实数据库。 */
+    private static final class Accounts implements UserRepository {
+        private boolean fail;
+        @Override public UserAccount insert(Username username, String passwordHash) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public Optional<Credentials> findCredentials(Username username) {
+            if (fail) throw new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);
+            if (!username.value().equals("Alice_01")) return Optional.empty();
+            return Optional.of(new Credentials(new UserAccount(42, username), "hash:correct"));
+        }
+    }
+
+    /** 只用于编排测试，实际密码哈希由基础设施层实现。 */
+    private static final class TestHasher implements PasswordHasher {
+        @Override public String hash(String password) { return "hash:" + password; }
+        @Override public boolean matches(String password, String hash) { return hash.equals(hash(password)); }
+    }
+
+    /** 模拟单账号的当前会话和写入结果不确定的场景。 */
+    private static final class Sessions implements SessionStore {
+        private LoginSession current;
+        private int writes;
+        private boolean failAfterWrite;
+        @Override public void replace(LoginSession session) {
+            writes++;
+            current = session;
+            if (failAfterWrite) throw new SessionStorageException("无法确认写入结果");
+        }
+        @Override public Optional<LoginSession> findCurrent(long userId) {
+            return Optional.ofNullable(current).filter(session -> session.userId() == userId);
+        }
+        @Override public boolean revokeIfCurrent(long userId, UUID sessionId, String credentialHash) {
+            throw new UnsupportedOperationException();
+        }
+    }
+}

@@ -13,6 +13,11 @@
     <artifactId>liveflow-core</artifactId>
 
     <dependencies>
+        <!-- 仅用于将核心用例交给 Spring 管理，不引入 Web 或具体存储实现。 -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

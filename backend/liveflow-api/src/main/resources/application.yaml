@@ -1,6 +1,14 @@
 spring:
   application:
     name: liveflow
+liveflow:
+  auth:
+    # 多个可信前端来源使用英文逗号分隔；空值表示不允许跨源浏览器访问。
+    allowed-origins: ${LIVEFLOW_AUTH_ALLOWED_ORIGINS:}
+    # 生产 HTTPS 使用 __Host- 前缀；本地 HTTP 联调需显式改为 lf_session。
+    session-cookie-name: ${LIVEFLOW_AUTH_SESSION_COOKIE_NAME:__Host-lf_session}
+    # 生产默认仅通过 HTTPS 发送；本地 HTTP 联调需显式关闭。
+    session-cookie-secure: ${LIVEFLOW_AUTH_SESSION_COOKIE_SECURE:true}
 management:
   endpoints:
     web:
