@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: liveflow
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
