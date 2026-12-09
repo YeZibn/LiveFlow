@@ -3,9 +3,9 @@ package com.liveflow.api;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.LiveFlowApplication;
-import com.liveflow.core.auth.captcha.CaptchaPurpose;
-import com.liveflow.core.auth.captcha.CaptchaStorageException;
-import com.liveflow.core.auth.captcha.CaptchaStore;
+import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.exception.CaptchaStorageException;
+import com.liveflow.core.auth.captcha.persistence.CaptchaRepository;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,7 +28,7 @@ class RedisCaptchaStoreTest {
         try (org.springframework.context.ConfigurableApplicationContext context =
                      new SpringApplicationBuilder(LiveFlowApplication.class)
                              .profiles("redis").web(WebApplicationType.NONE).run()) {
-            CaptchaStore store = context.getBean(CaptchaStore.class);
+            CaptchaRepository store = context.getBean(CaptchaRepository.class);
             StringRedisTemplate redis = context.getBean(StringRedisTemplate.class);
             UUID id = UUID.randomUUID();
             String key = "liveflow:auth:captcha:" + id;
@@ -44,7 +44,7 @@ class RedisCaptchaStoreTest {
                 CountDownLatch start = new CountDownLatch(1);
                 ExecutorService pool = Executors.newFixedThreadPool(count);
                 try {
-                    List<Future<CaptchaStore.StoredCaptcha>> futures = new ArrayList<>();
+                    List<Future<CaptchaRepository.StoredCaptcha>> futures = new ArrayList<>();
                     for (int i = 0; i < count; i++) {
                         futures.add(pool.submit(() -> {
                             start.await();
@@ -53,8 +53,8 @@ class RedisCaptchaStoreTest {
                     }
                     start.countDown();
                     int successes = 0;
-                    for (Future<CaptchaStore.StoredCaptcha> future : futures) {
-                        CaptchaStore.StoredCaptcha result = future.get();
+                    for (Future<CaptchaRepository.StoredCaptcha> future : futures) {
+                        CaptchaRepository.StoredCaptcha result = future.get();
                         if (result != null) {
                             successes++;
                             assertEquals(CaptchaPurpose.LOGIN, result.purpose());

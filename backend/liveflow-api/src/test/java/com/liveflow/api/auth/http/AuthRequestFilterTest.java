@@ -1,10 +1,13 @@
 package com.liveflow.api.auth.http;
 
+import com.liveflow.api.auth.config.AuthHttpConfiguration;
+import com.liveflow.api.auth.filter.AuthRequestFilter;
+
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.liveflow.core.auth.session.LoginSession;
-import com.liveflow.core.auth.session.SessionService;
-import com.liveflow.core.auth.session.SessionStore;
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.service.SessionService;
+import com.liveflow.core.auth.session.persistence.SessionRepository;
 import jakarta.servlet.http.Cookie;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,7 +19,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 /** 从 HTTP 边界验证登录前请求与会话绑定 Token 的完整校验顺序。 */
 class AuthRequestFilterTest {
     private LoginSession current;
-    private final SessionStore store = new SessionStore() {
+    private final SessionRepository store = new SessionRepository() {
         @Override public void replace(LoginSession session) { current = session; }
         @Override public Optional<LoginSession> findCurrent(long userId) {
             return current != null && current.userId() == userId ? Optional.of(current) : Optional.empty();

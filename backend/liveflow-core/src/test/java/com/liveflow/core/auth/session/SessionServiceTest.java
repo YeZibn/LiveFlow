@@ -1,5 +1,12 @@
 package com.liveflow.core.auth.session;
 
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.model.SessionCredential;
+import com.liveflow.core.auth.session.service.SessionService;
+import com.liveflow.core.auth.session.persistence.SessionRepository;
+import com.liveflow.core.auth.session.exception.SessionFailure;
+import com.liveflow.core.auth.session.exception.SessionStorageException;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -75,7 +82,7 @@ class SessionServiceTest {
     }
 
     /** 模拟共享存储，允许在核验与条件删除之间插入另一次登录。 */
-    private static final class MemoryStore implements SessionStore {
+    private static final class MemoryStore implements SessionRepository {
         private LoginSession current;
         private LoginSession replaceBeforeRevoke;
         private boolean fail;

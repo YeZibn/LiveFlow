@@ -8,4 +8,4 @@ spring:
 logging:
   level:
     # Mapper 的 SQL 参数包含密码哈希，关闭这个 Mapper 的参数日志。
-    com.liveflow.infrastructure.auth.account.UserMapper: "OFF"
+    com.liveflow.infrastructure.auth.account.dao.UserMapper: "OFF"

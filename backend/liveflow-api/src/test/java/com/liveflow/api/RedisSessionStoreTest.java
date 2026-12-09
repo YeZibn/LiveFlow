@@ -6,9 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.liveflow.LiveFlowApplication;
-import com.liveflow.core.auth.session.LoginSession;
-import com.liveflow.core.auth.session.SessionStorageException;
-import com.liveflow.core.auth.session.SessionStore;
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.exception.SessionStorageException;
+import com.liveflow.core.auth.session.persistence.SessionRepository;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
@@ -26,7 +26,7 @@ class RedisSessionStoreTest {
     void replacesAndRevokesOnlyTheMatchingSession() {
         try (var context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("redis").web(WebApplicationType.NONE).run()) {
-            var store = context.getBean(SessionStore.class);
+            var store = context.getBean(SessionRepository.class);
             var redis = context.getBean(StringRedisTemplate.class);
             long userId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
             String key = "liveflow:auth:session:v3:" + userId;

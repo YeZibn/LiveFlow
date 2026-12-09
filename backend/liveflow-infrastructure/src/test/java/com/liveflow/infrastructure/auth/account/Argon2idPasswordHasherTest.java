@@ -1,13 +1,16 @@
 package com.liveflow.infrastructure.auth.account;
 
+import com.liveflow.infrastructure.auth.account.dao.UserMapper;
+import com.liveflow.infrastructure.auth.account.security.Argon2idPasswordHasher;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.liveflow.core.auth.account.UserAccount;
-import com.liveflow.core.auth.account.UserRepository;
-import com.liveflow.core.auth.account.Username;
+import com.liveflow.core.auth.account.model.UserAccount;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.model.Username;
 import java.util.Base64;
 import org.junit.jupiter.api.Test;
 

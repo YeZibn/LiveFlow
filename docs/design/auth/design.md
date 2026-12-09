@@ -21,12 +21,14 @@
 | `core.auth.account` | `Username`、`UserAccount` | `Username` 保证账号名合法并保留原始拼写。不可变的 `UserAccount` 表达业务身份，只带账号 ID 和用户名。 |
 | `core.auth.account` | `PasswordPolicy`、`AccountService` | 密码规则集中定义。账号服务编排创建账号和凭证核对，返回账号摘要或失败结果。 |
 | `core.auth.account` | `UserRepository`、`PasswordHasher` | 仓储提供插入账号和按原样用户名读取凭证两项能力。哈希接口提供编码与验证。凭证查询结果仅在账号用例内部使用，打印时隐藏哈希。 |
-| `infrastructure.auth.account` | `MyBatisUserRepository`、`UserMapper` | 执行持久化和查询，回填数据库生成的 ID，将用户名唯一索引冲突转换为重名结果。MyBatis 的写入参数和行映射类型留在包内。 |
+| `infrastructure.auth.account` | `UserRepositoryImpl`、`UserMapper` | 仓储实现负责数据转换和错误映射；Mapper 执行 SQL、映射数据并回填主键。 |
 | `infrastructure.auth.account` | `Argon2idPasswordHasher` | 实现 `PasswordHasher`，复用 Spring Security 的 Argon2 实现。Bouncy Castle 库由基础设施模块引入。 |
 | `infrastructure` 资源目录 | `db/migration/` | 管理 `users` 建表迁移。 |
 | `api` | 应用装配 | 接入启用 MySQL 的运行配置及账号用例装配。后续由注册、登录 Controller 调用账号用例。 |
 
 依赖沿用[后端架构](../architecture.md)。账号规则在 `core`，MyBatis、数据库异常和 Spring Security Crypto 具体类型留在 `infrastructure`。领域对象与持久化对象可以分别测试。
+
+认证业务按 `account`、`session`、`captcha` 等划分，核心层再按 `model`、`service`、`persistence` 和 `exception` 等职责组织。核心层的 `UserRepository`、`SessionRepository`、`CaptchaRepository` 由基础设施层的对应 `RepositoryImpl` 实现；其中 `UserMapper` 执行 SQL，`SessionRedis` 和 `CaptchaRedis` 执行 Redis 命令。会话替换、撤销仍各通过一次 Lua 调用执行，验证码仍使用 GETDEL 一次消费。API 层按 `config`、`controller`、`dto`、`exception`、`filter` 组织。
 
 ## 创建账号与核对凭证
 

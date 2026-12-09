@@ -1,16 +1,19 @@
 package com.liveflow.api.auth.http;
 
+import com.liveflow.api.auth.controller.RegisterController;
+import com.liveflow.api.auth.filter.AuthRequestFilter;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
-import com.liveflow.core.auth.account.AccountFailure;
-import com.liveflow.core.auth.captcha.CaptchaService;
-import com.liveflow.core.auth.captcha.CaptchaPurpose;
-import com.liveflow.core.auth.account.AccountService;
-import com.liveflow.core.auth.account.PasswordHasher;
-import com.liveflow.core.auth.account.UserAccount;
-import com.liveflow.core.auth.account.UserRepository;
-import com.liveflow.core.auth.account.Username;
+import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.captcha.service.CaptchaService;
+import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.account.service.AccountService;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.model.UserAccount;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.model.Username;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;

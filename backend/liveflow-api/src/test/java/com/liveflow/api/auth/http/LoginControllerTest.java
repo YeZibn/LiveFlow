@@ -1,21 +1,25 @@
 package com.liveflow.api.auth.http;
 
+import com.liveflow.api.auth.controller.LoginController;
+import com.liveflow.api.auth.exception.CaptchaExceptionHandler;
+import com.liveflow.api.auth.filter.AuthRequestFilter;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
-import com.liveflow.core.auth.account.AccountFailure;
-import com.liveflow.core.auth.account.AccountService;
-import com.liveflow.core.auth.account.PasswordHasher;
-import com.liveflow.core.auth.account.UserAccount;
-import com.liveflow.core.auth.account.UserRepository;
-import com.liveflow.core.auth.account.Username;
-import com.liveflow.core.auth.login.LoginService;
-import com.liveflow.core.auth.captcha.CaptchaService;
-import com.liveflow.core.auth.captcha.CaptchaPurpose;
-import com.liveflow.core.auth.session.LoginSession;
-import com.liveflow.core.auth.session.SessionService;
-import com.liveflow.core.auth.session.SessionStorageException;
-import com.liveflow.core.auth.session.SessionStore;
+import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.account.service.AccountService;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.model.UserAccount;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.login.service.LoginService;
+import com.liveflow.core.auth.captcha.service.CaptchaService;
+import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.service.SessionService;
+import com.liveflow.core.auth.session.exception.SessionStorageException;
+import com.liveflow.core.auth.session.persistence.SessionRepository;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -115,7 +119,7 @@ class LoginControllerTest {
         @Override public String hash(String value) { return "hash:" + value; }
         @Override public boolean matches(String value, String hash) { return hash(value).equals(hash); }
     }
-    private static final class Sessions implements SessionStore {
+    private static final class Sessions implements SessionRepository {
         private LoginSession current;
         private boolean fail;
         @Override public void replace(LoginSession session) {

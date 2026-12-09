@@ -1,19 +1,24 @@
 package com.liveflow.api.auth.http;
 
+import com.liveflow.api.auth.controller.RegisterController;
+import com.liveflow.api.auth.controller.CaptchaController;
+import com.liveflow.api.auth.exception.CaptchaExceptionHandler;
+import com.liveflow.api.auth.filter.AuthRequestFilter;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
-import com.liveflow.core.auth.account.AccountService;
-import com.liveflow.core.auth.account.PasswordHasher;
-import com.liveflow.core.auth.account.UserAccount;
-import com.liveflow.core.auth.account.UserRepository;
-import com.liveflow.core.auth.account.Username;
-import com.liveflow.core.auth.captcha.CaptchaPurpose;
-import com.liveflow.core.auth.captcha.CaptchaService;
-import com.liveflow.core.auth.captcha.CaptchaStorageException;
-import com.liveflow.core.auth.captcha.CaptchaStore;
-import com.liveflow.infrastructure.auth.captcha.CaptchaImageRenderer;
+import com.liveflow.core.auth.account.service.AccountService;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.model.UserAccount;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.service.CaptchaService;
+import com.liveflow.core.auth.captcha.exception.CaptchaStorageException;
+import com.liveflow.core.auth.captcha.persistence.CaptchaRepository;
+import com.liveflow.infrastructure.auth.captcha.image.CaptchaImageRenderer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
@@ -92,7 +97,7 @@ class CaptchaFlowTest {
         return matcher.group(1);
     }
 
-    private static final class MemoryCaptchas implements CaptchaStore {
+    private static final class MemoryCaptchas implements CaptchaRepository {
         private final Map<UUID, StoredCaptcha> records = new HashMap<>();
         private boolean fail;
         @Override public void save(UUID id, CaptchaPurpose purpose, String answer, Duration ttl) {

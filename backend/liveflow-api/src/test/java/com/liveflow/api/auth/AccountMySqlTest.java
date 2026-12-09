@@ -6,8 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.liveflow.LiveFlowApplication;
-import com.liveflow.core.auth.account.AccountFailure;
-import com.liveflow.core.auth.account.AccountService;
+import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.account.service.AccountService;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;

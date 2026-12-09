@@ -1,5 +1,10 @@
 package com.liveflow.core.auth.captcha;
 
+import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.service.CaptchaService;
+import com.liveflow.core.auth.captcha.persistence.CaptchaRepository;
+import com.liveflow.core.auth.captcha.exception.CaptchaStorageException;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
@@ -18,7 +23,7 @@ class CaptchaServiceTest {
         // 多次出题以覆盖随机加减法，并验证计算答案与存储值一致。
         for (int i = 0; i < 100; i++) {
             CaptchaService.CaptchaChallenge challenge = service.issue(CaptchaPurpose.LOGIN);
-            CaptchaStore.StoredCaptcha stored = store.records.get(challenge.captchaId());
+            CaptchaRepository.StoredCaptcha stored = store.records.get(challenge.captchaId());
             String[] parts = challenge.expression().split(" ");
             int left = Integer.parseInt(parts[0]);
             int right = Integer.parseInt(parts[2]);
@@ -59,7 +64,7 @@ class CaptchaServiceTest {
     }
 
     /** 内存替身用于验证服务编排；不模拟 Redis 的并发和过期语义。 */
-    private static final class MemoryStore implements CaptchaStore {
+    private static final class MemoryStore implements CaptchaRepository {
         private final Map<UUID, StoredCaptcha> records = new HashMap<>();
         private Duration lastTtl;
         private boolean fail;

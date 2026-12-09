@@ -1,21 +1,23 @@
 package com.liveflow.core.auth.login;
 
+import com.liveflow.core.auth.login.service.LoginService;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import com.liveflow.core.auth.account.AccountFailure;
-import com.liveflow.core.auth.account.AccountService;
-import com.liveflow.core.auth.account.PasswordHasher;
-import com.liveflow.core.auth.account.UserAccount;
-import com.liveflow.core.auth.account.UserRepository;
-import com.liveflow.core.auth.account.Username;
-import com.liveflow.core.auth.session.LoginSession;
-import com.liveflow.core.auth.session.SessionFailure;
-import com.liveflow.core.auth.session.SessionService;
-import com.liveflow.core.auth.session.SessionStorageException;
-import com.liveflow.core.auth.session.SessionStore;
+import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.account.service.AccountService;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.model.UserAccount;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.exception.SessionFailure;
+import com.liveflow.core.auth.session.service.SessionService;
+import com.liveflow.core.auth.session.exception.SessionStorageException;
+import com.liveflow.core.auth.session.persistence.SessionRepository;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -120,7 +122,7 @@ class LoginServiceTest {
     }
 
     /** 模拟单账号的当前会话和写入结果不确定的场景。 */
-    private static final class Sessions implements SessionStore {
+    private static final class Sessions implements SessionRepository {
         private LoginSession current;
         private int writes;
         private boolean failAfterWrite;
