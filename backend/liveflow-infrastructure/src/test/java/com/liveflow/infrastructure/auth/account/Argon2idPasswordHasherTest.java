@@ -1,0 +1,44 @@
+package com.liveflow.infrastructure.auth.account;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.liveflow.core.auth.account.UserAccount;
+import com.liveflow.core.auth.account.UserRepository;
+import com.liveflow.core.auth.account.Username;
+import java.util.Base64;
+import org.junit.jupiter.api.Test;
+
+/** 核对旧版 Argon2id 参数、盐独立性和凭证字符串的脱敏行为。 */
+class Argon2idPasswordHasherTest {
+
+    @Test
+    void encodesWithLegacyParametersAndIndependentSalts() {
+        var hasher = new Argon2idPasswordHasher();
+        String first = hasher.hash("Example42!");
+        String second = hasher.hash("Example42!");
+        String[] parts = first.split("\\$");
+
+        assertTrue(first.startsWith("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assertEquals(16, Base64.getDecoder().decode(parts[4]).length);
+        assertEquals(32, Base64.getDecoder().decode(parts[5]).length);
+        assertNotEquals(parts[4], second.split("\\$")[4]);
+        assertTrue(hasher.matches("Example42!", first));
+        assertTrue(hasher.matches("Example42!", second));
+        assertFalse(hasher.matches("Example42?", first));
+    }
+
+    @Test
+    void credentialRepresentationsOmitPasswordHashes() {
+        String hash = "sensitive-hash";
+        var account = new UserAccount(7, new Username("Alice"));
+        var credentials = new UserRepository.Credentials(account, hash);
+        var stored = new UserMapper.StoredUser(account.id(), account.username().value(), hash);
+
+        assertFalse(credentials.toString().contains(hash));
+        assertFalse(stored.toString().contains(hash));
+        assertFalse(account.toString().contains(hash));
+    }
+}

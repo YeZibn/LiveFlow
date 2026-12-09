@@ -6,3 +6,11 @@ management:
     web:
       exposure:
         include: health
+---
+# 未启用 mysql profile 时跳过数据源装配，应用可以独立启动。
+spring:
+  config:
+    activate:
+      on-profile: "!mysql"
+  autoconfigure:
+    exclude: org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration

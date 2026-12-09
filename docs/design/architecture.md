@@ -6,7 +6,7 @@
 
 LiveFlow 重建版的第一版覆盖多实例登录与会话保护、弹幕幂等与定序、Kafka 异步投递与双消费组、Redis 跨实例广播、单连接背压和房间微批。观众进房、刷新和重连只建立实时接收，主动上翻时才从 MySQL 查历史。
 
-工程骨架是第一版的第一步。验收先覆盖三个模块的构建、应用启动和健康接口。随后用一次房间详情查询验证业务分层，再逐步接入认证和弹幕链路。
+工程骨架已覆盖三个模块的构建、应用启动和健康接口。认证从[账号模型与密码规则](auth/design.md)开始，接下来逐步接入注册和登录。房间详情查询用于验证房间业务的分层。
 
 ## 模块与依赖
 
@@ -73,7 +73,7 @@ backend/
 | 阶段 | 验收条件 |
 | --- | --- |
 | 工程骨架 | 在 `backend/` 下运行 `./mvnw clean verify`，三个模块构建成功。启动 API 的可执行 JAR 时无需预先运行中间件，`GET /actuator/health` 返回 HTTP `200` 和 `UP`。 |
-| 第一条业务链路 | 接入 MySQL 后查询存在的房间返回详情，查询不存在的房间返回 `404`。从 Controller 能沿核心用例和存储接口定位到 MyBatis 实现。 |
+| 房间详情分层验收 | 接入 MySQL 后查询存在的房间返回详情，查询不存在的房间返回 `404`。从 Controller 能沿核心用例和存储接口定位到 MyBatis 实现。 |
 | 第一版集成 | 三实例验证会话替换、提交去重、消费重放、跨实例扇出、慢连接背压、合帧，以及刷新和重连零历史请求。 |
 
 启动命令和默认端口见 [README](../../README.md)。Spring Boot 版本见[父 POM](../../backend/pom.xml)，Maven 版本见 [Wrapper 配置](../../backend/.mvn/wrapper/maven-wrapper.properties)。 [Spring Boot 健康端点](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html)

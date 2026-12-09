@@ -1,0 +1,102 @@
+package com.liveflow.api.auth;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.liveflow.LiveFlowApplication;
+import com.liveflow.core.auth.account.AccountFailure;
+import com.liveflow.core.auth.account.AccountService;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+/** 使用显式提供的 MySQL 测试库验证迁移、账号查询和并发写入。 */
+@EnabledIfEnvironmentVariable(named = "LIVEFLOW_MYSQL_INTEGRATION", matches = "true")
+class AccountMySqlTest {
+
+    @Test
+    void migratesAndKeepsExactUsernameAndCredentialsAcrossRestart() {
+        String suffix = testSuffix();
+        String upper = "Alice_" + suffix;
+        String lower = "alice_" + suffix;
+        long accountId;
+
+        // 第一次启动应用迁移，第二次启动验证已持久化的账号仍可核对。
+        try (var context = start()) {
+            var accounts = context.getBean(AccountService.class);
+            var first = accounts.create(upper, "Example42!");
+            var second = accounts.create(lower, "Different42!");
+            accountId = first.id();
+            assertNotEquals(first.id(), second.id());
+            assertEquals(upper, first.username().value());
+            assertEquals(first, accounts.verifyCredentials(upper, "Example42!"));
+            assertEquals(second, accounts.verifyCredentials(lower, "Different42!"));
+            assertEquals(AccountFailure.Code.INVALID_CREDENTIALS, assertThrows(AccountFailure.class,
+                    () -> accounts.verifyCredentials(lower, "Example42!")).code());
+            String stored = context.getBean(JdbcTemplate.class).queryForObject(
+                    "SELECT password_hash FROM users WHERE id = ?", String.class, first.id());
+            assertTrue(stored.startsWith("$argon2id$"));
+            assertNotEquals("Example42!", stored);
+        }
+
+        try (var context = start()) {
+            assertEquals(accountId, context.getBean(AccountService.class)
+                    .verifyCredentials(upper, "Example42!").id());
+            assertEquals(1, context.getBean(JdbcTemplate.class).queryForObject("""
+                    SELECT COUNT(*) FROM flyway_schema_history
+                    WHERE script = 'V1__create_users.sql' AND success = 1
+                    """, Integer.class));
+        }
+    }
+
+    @Test
+    void concurrentCreationUsesTheUsernameUniqueIndex() throws Exception {
+        String username = "Race_" + testSuffix();
+        try (var context = start(); var executor = Executors.newFixedThreadPool(2)) {
+            var accounts = context.getBean(AccountService.class);
+            var start = new CountDownLatch(1);
+            Callable<Optional<AccountFailure.Code>> create = () -> {
+                start.await();
+                try {
+                    accounts.create(username, "Example42!");
+                    return Optional.empty();
+                } catch (AccountFailure failure) {
+                    return Optional.of(failure.code());
+                }
+            };
+            var one = executor.submit(create);
+            var two = executor.submit(create);
+            // 让两个请求经过同一个起跑点，由 MySQL 唯一索引裁决。
+            start.countDown();
+            var results = List.of(one.get(15, TimeUnit.SECONDS), two.get(15, TimeUnit.SECONDS));
+
+            assertEquals(1, results.stream().filter(Optional::isEmpty).count());
+            assertTrue(results.contains(Optional.of(AccountFailure.Code.USERNAME_ALREADY_EXISTS)));
+            assertEquals(1, context.getBean(JdbcTemplate.class).queryForObject(
+                    "SELECT COUNT(*) FROM users WHERE username = ?", Integer.class, username));
+        }
+    }
+
+    private ConfigurableApplicationContext start() {
+        return new SpringApplicationBuilder(LiveFlowApplication.class)
+                .profiles("mysql")
+                .web(WebApplicationType.NONE)
+                .run();
+    }
+
+    private String testSuffix() {
+        return UUID.randomUUID().toString().substring(0, 12).replace("-", "");
+    }
+}

@@ -1,0 +1,11 @@
+# mysql profile 从环境读取目标库的连接信息。
+spring:
+  datasource:
+    url: ${LIVEFLOW_MYSQL_URL}
+    username: ${LIVEFLOW_MYSQL_USERNAME}
+    password: ${LIVEFLOW_MYSQL_PASSWORD}
+
+logging:
+  level:
+    # Mapper 的 SQL 参数包含密码哈希，关闭这个 Mapper 的参数日志。
+    com.liveflow.infrastructure.auth.account.UserMapper: "OFF"

@@ -19,3 +19,22 @@ java -jar liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar --server.address=1
 ```bash
 curl --fail http://127.0.0.1:8080/actuator/health
 ```
+
+## 账号持久化联调
+
+使用一套独立的 MySQL 8.4 测试库，将 `LIVEFLOW_MYSQL_URL`、`LIVEFLOW_MYSQL_USERNAME` 和 `LIVEFLOW_MYSQL_PASSWORD` 配置为该库的连接信息。库应已创建，首次启动由 Flyway 建立账号表。
+
+在 `backend/` 下启用 MySQL profile 启动 API。
+
+```bash
+java -jar liveflow-api/target/liveflow-api-0.1.0-SNAPSHOT.jar \
+  --server.address=127.0.0.1 --spring.profiles.active=mysql
+```
+
+在同样的环境变量下运行账号集成测试。
+
+```bash
+LIVEFLOW_MYSQL_INTEGRATION=true ./mvnw clean verify
+```
+
+测试会向目标库写入测试账号。账号规则见 [认证模块设计](docs/design/auth/design.md)。

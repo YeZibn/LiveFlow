@@ -1,0 +1,37 @@
+package com.liveflow.core.auth.account;
+
+import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
+
+/** 分别校验新设密码的复杂度和凭证核对时的输入上限。 */
+final class PasswordPolicy {
+    private static final Pattern NEW_PASSWORD =
+            Pattern.compile("(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])(?=.*[^A-Za-z0-9])[!-~]{10,25}");
+    private static final int MAX_CREDENTIAL_BYTES = 256;
+
+    private PasswordPolicy() {}
+
+    /**
+     * 新密码使用 10–25 个 ASCII 可见字符，须同时含大小写字母、数字和标点。
+     * @param password 用户新设置的原始密码
+     * @throws AccountFailure 密码缺失或不符合复杂度要求
+     */
+    static void validateNewPassword(String password) {
+        if (password == null || !NEW_PASSWORD.matcher(password).matches()) {
+            throw new AccountFailure(AccountFailure.Code.INVALID_REQUEST);
+        }
+    }
+
+    /**
+     * 凭证核对接受非空输入，以上限 256 个 UTF-8 字节做校验。
+     * @param password 本次用于核对的原始密码
+     * @throws AccountFailure 密码缺失、为空或超过字节上限
+     */
+    static void validateCredential(String password) {
+        // 先用字符长度排除明显超限的输入，再计算实际 UTF-8 字节数。
+        if (password == null || password.isEmpty() || password.length() > MAX_CREDENTIAL_BYTES
+                || password.getBytes(StandardCharsets.UTF_8).length > MAX_CREDENTIAL_BYTES) {
+            throw new AccountFailure(AccountFailure.Code.INVALID_REQUEST);
+        }
+    }
+}
