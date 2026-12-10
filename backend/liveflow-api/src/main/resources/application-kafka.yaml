@@ -1,0 +1,21 @@
+# 启用 kafka profile 时加载客户端配置；当前尚未接入弹幕生产者或消费者。
+spring:
+  kafka:
+    # 宿主机使用映射端口；Compose 网络中的应用应使用 kafka-rebuild:19092。
+    bootstrap-servers: ${LIVEFLOW_KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
+    producer:
+      # 后续使用字符串承载房间 ID 和序列化后的弹幕 JSON。
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      # 按同步副本配置等待确认；本地单副本不能提供副本容灾。
+      acks: all
+      properties:
+        # 避免同一 Producer 内部重试重复写入；不等于 HTTP 请求幂等。
+        enable.idempotence: true
+
+liveflow:
+  room:
+    message:
+      kafka:
+        # 本地显式创建的弹幕主题，后续生产者读取该配置。
+        accepted-topic: ${LIVEFLOW_KAFKA_ACCEPTED_TOPIC:liveflow.room-messages.accepted}

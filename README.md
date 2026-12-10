@@ -25,7 +25,7 @@ curl --fail http://127.0.0.1:8080/actuator/health
 在项目根目录启动 Redis，数据保存在 Docker 命名卷中。
 
 ```bash
-docker compose up -d --wait
+docker compose up -d --wait redis
 docker compose exec redis redis-cli ping
 ```
 
@@ -43,6 +43,23 @@ LIVEFLOW_REDIS_INTEGRATION=true ./mvnw clean verify
 ```
 
 使用 `docker compose down` 停止容器，命名卷中的数据会保留。
+
+## Kafka 本地联调
+
+Kafka 采用按需启用的 Compose profile，不影响单独启动 Redis。以下命令在项目根目录运行：
+
+```bash
+docker compose --profile kafka up -d --wait kafka-rebuild
+docker compose --profile kafka exec kafka-rebuild /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server kafka-rebuild:19092 --create --if-not-exists \
+  --topic liveflow.room-messages.accepted --partitions 3 --replication-factor 1
+docker compose --profile kafka exec kafka-rebuild /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server kafka-rebuild:19092 --describe --topic liveflow.room-messages.accepted
+```
+
+创建命令仅在 Topic 不存在时创建，不会修改已有 Topic 的分区数或副本数，应检查 describe 的实际结果。宿主机默认连接 `127.0.0.1:19092`；可用 `LIVEFLOW_KAFKA_PORT` 调整映射端口，同时通过 `LIVEFLOW_KAFKA_BOOTSTRAP_SERVERS` 修改应用连接地址。其他 Compose 容器使用 `kafka-rebuild:19092`。
+
+应用可组合启用 `mysql,redis,kafka` profile，MySQL 环境变量仍需按下方说明设置。此阶段只准备 Kafka 环境和配置，尚无弹幕生产者或消费者，应用启动也不代表 Kafka 已可用。Kafka 为单节点、单副本且未启用认证，仅供本地开发；独立命名卷 `kafka-rebuild-data` 保存消息和集群元数据。
 
 ## 账号持久化联调
 

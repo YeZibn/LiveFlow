@@ -8,10 +8,13 @@ import com.liveflow.core.room.message.exception.RoomMessageFailure;
 import com.liveflow.core.room.message.exception.RoomMessageRateLimitExceededException;
 import com.liveflow.core.room.message.exception.RoomMessageRateLimitStorageException;
 import com.liveflow.core.room.message.exception.RoomMessageSequenceStorageException;
-import com.liveflow.core.room.message.model.RoomMessage;
+import com.liveflow.core.room.message.exception.RoomMessagePublishException;
 import com.liveflow.core.room.message.service.RoomMessageService;
 import com.liveflow.core.room.policy.RoomIdPolicy;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
@@ -30,8 +33,10 @@ import org.springframework.web.bind.annotation.RestController;
 /** 弹幕入口；写请求在进入接口前由认证过滤器校验登录会话和 CSRF Token。 */
 @RestController
 @RequestMapping("/api/v1/rooms")
-@Profile("mysql & redis")
+@Profile("mysql & redis & kafka")
 public class RoomMessageController {
+    /** 只限制 HTTP 异步等待，不取消 Kafka 的后台投递。 */
+    private static final long CONFIRMATION_TIMEOUT_SECONDS = 3;
     private final RoomMessageService roomMessageService;
 
     /** @param roomMessageService 弹幕业务服务 */
@@ -40,26 +45,44 @@ public class RoomMessageController {
     }
 
     /**
-     * 校验弹幕并返回消息标识和房间序号；当前不会保存或广播。
+     * 提交弹幕，收到 Kafka 确认后返回消息标识和房间序号。
      * @param session 认证过滤器提供的可信会话
      * @param roomId 路径中的标准小写 UUID v4 房间标识
      * @param request 用户提交的正文
-     * @return 仅表示校验通过的结果
+     * @return 确认后的 202，或明确未发送 / 结果未知的 503
      */
     @PostMapping(value = "/{roomId}/messages", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<SendRoomMessageResponse> submit(
+    public CompletableFuture<ResponseEntity<?>> submit(
             @RequestAttribute(name = "com.liveflow.core.auth.session.model.LoginSession") LoginSession session,
             @PathVariable("roomId") String roomId, @RequestBody SendRoomMessageRequest request) {
         UUID parsedRoomId;
         try {
             parsedRoomId = RoomIdPolicy.parse(roomId);
         } catch (IllegalArgumentException failure) {
-            return ResponseEntity.badRequest().header(HttpHeaders.CACHE_CONTROL, "no-store").build();
+            return CompletableFuture.completedFuture(
+                    ResponseEntity.badRequest().header(HttpHeaders.CACHE_CONTROL, "no-store").build());
         }
         // 发送者身份只取自服务端会话，不接受客户端自行指定。
-        RoomMessage message = roomMessageService.submit(parsedRoomId, session.userId(), request.content());
-        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store")
-                .body(new SendRoomMessageResponse("validated", message.messageId(), Long.toString(message.roomSeq())));
+        // copy 上设置超时，不取消原 Future；HTTP 超时后 Kafka 仍可能确认成功。
+        return roomMessageService.submit(parsedRoomId, session.userId(), request.content())
+                .copy().orTimeout(CONFIRMATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .handle((roomMessage, failure) -> {
+                    if (failure != null) {
+                        Throwable cause = failure;
+                        while (cause instanceof CompletionException && cause.getCause() != null) {
+                            cause = cause.getCause();
+                        }
+                        if (cause instanceof RoomMessagePublishException publishFailure
+                                && publishFailure.code() == RoomMessagePublishException.Code.NOT_SENT) {
+                            return error(HttpStatus.SERVICE_UNAVAILABLE, "ROOM_MESSAGE_NOT_SENT");
+                        }
+                        // 超时、未知发布结果等均不代表 Kafka 一定没有收到。
+                        return error(HttpStatus.SERVICE_UNAVAILABLE, "ROOM_MESSAGE_SUBMISSION_UNKNOWN");
+                    }
+                    return ResponseEntity.accepted().header(HttpHeaders.CACHE_CONTROL, "no-store")
+                            .body(new SendRoomMessageResponse("accepted", roomMessage.messageId(),
+                                    Long.toString(roomMessage.roomSeq())));
+                });
     }
 
     /** 正文错误与房间不存在分别返回 400 和 404。 */

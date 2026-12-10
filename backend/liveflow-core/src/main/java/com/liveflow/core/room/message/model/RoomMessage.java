@@ -1,5 +1,6 @@
 package com.liveflow.core.room.message.model;
 
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -9,5 +10,7 @@ import java.util.UUID;
  * @param roomSeq 房间内递增业务序号，允许存在缺口
  * @param senderId 从已认证会话取得的发送者账号 ID
  * @param content 已规范化并通过校验的正文
+ * @param createdAt 服务端创建弹幕对象的时间，不表示 Kafka 确认时间
  */
-public record RoomMessage(UUID messageId, UUID roomId, long roomSeq, long senderId, String content) {}
+public record RoomMessage(UUID messageId, UUID roomId, long roomSeq, long senderId, String content,
+        Instant createdAt) {}
