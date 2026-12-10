@@ -1,0 +1,107 @@
+package com.liveflow.api.room.controller;
+
+import com.liveflow.api.room.dto.SendRoomMessageRequest;
+import com.liveflow.api.room.dto.SendRoomMessageResponse;
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.room.exception.RoomFailure;
+import com.liveflow.core.room.message.exception.RoomMessageFailure;
+import com.liveflow.core.room.message.exception.RoomMessageRateLimitExceededException;
+import com.liveflow.core.room.message.exception.RoomMessageRateLimitStorageException;
+import com.liveflow.core.room.message.exception.RoomMessageSequenceStorageException;
+import com.liveflow.core.room.message.model.RoomMessage;
+import com.liveflow.core.room.message.service.RoomMessageService;
+import com.liveflow.core.room.policy.RoomIdPolicy;
+import java.util.UUID;
+import org.springframework.context.annotation.Profile;
+import org.springframework.dao.DataAccessException;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.TransactionException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+/** 弹幕入口；写请求在进入接口前由认证过滤器校验登录会话和 CSRF Token。 */
+@RestController
+@RequestMapping("/api/v1/rooms")
+@Profile("mysql & redis")
+public class RoomMessageController {
+    private final RoomMessageService messages;
+
+    /** @param messages 弹幕业务服务 */
+    public RoomMessageController(RoomMessageService messages) {
+        this.messages = messages;
+    }
+
+    /**
+     * 校验弹幕并返回消息标识和房间序号；当前不会保存或广播。
+     * @param session 认证过滤器提供的可信会话
+     * @param roomId 路径中的标准小写 UUID v4 房间标识
+     * @param request 用户提交的正文
+     * @return 仅表示校验通过的结果
+     */
+    @PostMapping(value = "/{roomId}/messages", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<SendRoomMessageResponse> submit(
+            @RequestAttribute(name = "com.liveflow.core.auth.session.model.LoginSession") LoginSession session,
+            @PathVariable("roomId") String roomId, @RequestBody SendRoomMessageRequest request) {
+        UUID parsedRoomId;
+        try {
+            parsedRoomId = RoomIdPolicy.parse(roomId);
+        } catch (IllegalArgumentException failure) {
+            return ResponseEntity.badRequest().header(HttpHeaders.CACHE_CONTROL, "no-store").build();
+        }
+        // 发送者身份只取自服务端会话，不接受客户端自行指定。
+        RoomMessage message = messages.submit(parsedRoomId, session.userId(), request.content());
+        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(new SendRoomMessageResponse("validated", message.messageId(), Long.toString(message.roomSeq())));
+    }
+
+    /** 正文错误与房间不存在分别返回 400 和 404。 */
+    @ExceptionHandler(RoomMessageFailure.class)
+    public ResponseEntity<ErrorResponse> handleMessageFailure(RoomMessageFailure failure) {
+        HttpStatus status = switch (failure.code()) {
+            case INVALID_CONTENT -> HttpStatus.BAD_REQUEST;
+            case ROOM_NOT_FOUND -> HttpStatus.NOT_FOUND;
+        };
+        return error(status, failure.code().name());
+    }
+
+    /** 账号仍在冷却期时返回 429。 */
+    @ExceptionHandler(RoomMessageRateLimitExceededException.class)
+    public ResponseEntity<ErrorResponse> handleRateLimitExceeded() {
+        return error(HttpStatus.TOO_MANY_REQUESTS, "ROOM_MESSAGE_RATE_LIMITED");
+    }
+
+    /** 冷却存储不可用或结果未知时返回 503，不绕过限流。 */
+    @ExceptionHandler(RoomMessageRateLimitStorageException.class)
+    public ResponseEntity<ErrorResponse> handleRateLimitStorageFailure() {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "ROOM_MESSAGE_UNAVAILABLE");
+    }
+
+    /** 序号存储故障或结果未知时返回 503。 */
+    @ExceptionHandler(RoomMessageSequenceStorageException.class)
+    public ResponseEntity<ErrorResponse> handleSequenceStorageFailure() {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "ROOM_MESSAGE_UNAVAILABLE");
+    }
+
+    /** 存储异常不能误报为房间不存在。 */
+    @ExceptionHandler({RoomFailure.class, DataAccessException.class, TransactionException.class})
+    public ResponseEntity<ErrorResponse> handleStorageFailure() {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "ROOM_MESSAGE_UNAVAILABLE");
+    }
+
+    /** 构造不可缓存的业务错误响应。 */
+    private ResponseEntity<ErrorResponse> error(HttpStatus status, String code) {
+        return ResponseEntity.status(status).header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(new ErrorResponse(code));
+    }
+
+    /** @param code 客户端可识别的错误码 */
+    public record ErrorResponse(String code) {}
+}
