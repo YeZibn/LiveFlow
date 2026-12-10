@@ -9,10 +9,10 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class RoomMessageRateLimitRedis {
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public RoomMessageRateLimitRedis(StringRedisTemplate redis) { this.redis = redis; }
+    /** @param stringRedisTemplate 字符串 Redis 客户端 */
+    public RoomMessageRateLimitRedis(StringRedisTemplate stringRedisTemplate) { this.stringRedisTemplate = stringRedisTemplate; }
 
     /**
      * 仅当 Key 不存在时原子写入标记及过期时间；多实例并发时只有一个调用成功。
@@ -22,6 +22,6 @@ public class RoomMessageRateLimitRedis {
      */
     public Boolean setIfAbsent(String key, Duration cooldown) {
         // 值仅作冷却标记，不保存消息 ID。
-        return redis.opsForValue().setIfAbsent(key, "1", cooldown);
+        return stringRedisTemplate.opsForValue().setIfAbsent(key, "1", cooldown);
     }
 }

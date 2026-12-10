@@ -23,11 +23,11 @@ import org.springframework.stereotype.Repository;
 public class SessionRepositoryImpl implements SessionRepository {
     // 账号 ID 用于定位唯一的当前会话，键中不含浏览器持有的凭证。
     private static final String KEY_PREFIX = "liveflow:auth:session:v3:";
-    private final SessionRedis redis;
+    private final SessionRedis sessionRedis;
 
-    /** @param redis 使用字符串序列化的 Redis 客户端 */
-    public SessionRepositoryImpl(SessionRedis redis) {
-        this.redis = redis;
+    /** @param sessionRedis 使用字符串序列化的 Redis 客户端 */
+    public SessionRepositoryImpl(SessionRedis sessionRedis) {
+        this.sessionRedis = sessionRedis;
     }
 
     /**
@@ -38,7 +38,7 @@ public class SessionRepositoryImpl implements SessionRepository {
     @Override
     public void replace(LoginSession session) {
         try {
-            Long result = redis.replace(sessionKey(session.userId()),
+            Long result = sessionRedis.replace(sessionKey(session.userId()),
                     session.sessionId().toString(), session.credentialHash(),
                     Long.toString(session.expiresAt().toEpochMilli()), session.csrfToken());
             // 结果为 0 包括待写会话已过期；空结果也无法证明写入成功。
@@ -59,7 +59,7 @@ public class SessionRepositoryImpl implements SessionRepository {
     @Override
     public Optional<LoginSession> findCurrent(long userId) {
         try {
-            List<Object> values = redis.read(sessionKey(userId),
+            List<Object> values = sessionRedis.read(sessionKey(userId),
                     List.of("sessionId", "credentialHash", "expiresAtMs", "csrfToken"));
             // 全部字段缺失视为会话不存在；部分缺失意味着记录不完整。
             if (values.stream().allMatch(value -> value == null)) {
@@ -92,7 +92,7 @@ public class SessionRepositoryImpl implements SessionRepository {
     @Override
     public boolean revokeIfCurrent(long userId, UUID sessionId, String credentialHash) {
         try {
-            Long result = redis.revoke(sessionKey(userId),
+            Long result = sessionRedis.revoke(sessionKey(userId),
                     sessionId.toString(), credentialHash);
             if (result == null || (result != 0 && result != 1)) {
                 throw new SessionStorageException("无法确认会话删除结果");

@@ -19,11 +19,11 @@ public class RoomTicketRepositoryImpl implements RoomTicketRepository {
     private static final String KEY_PREFIX = "liveflow:room:ticket:";
     /** SHA-256 的小写十六进制摘要为 64 个字符。 */
     private static final Pattern HASH_PATTERN = Pattern.compile("[0-9a-f]{64}");
-    private final RoomTicketRedis ticketRedis;
+    private final RoomTicketRedis roomTicketRedis;
 
-    /** @param ticketRedis 执行 Ticket Redis 命令的组件 */
-    public RoomTicketRepositoryImpl(RoomTicketRedis ticketRedis) {
-        this.ticketRedis = Objects.requireNonNull(ticketRedis, "Ticket Redis 操作组件不能为空");
+    /** @param roomTicketRedis 执行 Ticket Redis 命令的组件 */
+    public RoomTicketRepositoryImpl(RoomTicketRedis roomTicketRedis) {
+        this.roomTicketRedis = Objects.requireNonNull(roomTicketRedis, "Ticket Redis 操作组件不能为空");
     }
 
     /** 保存摘要及绑定，Key 已存在时不覆盖。 */
@@ -36,7 +36,7 @@ public class RoomTicketRepositoryImpl implements RoomTicketRepository {
         String value = binding.userId() + "|" + binding.sessionId() + "|" + binding.roomId();
         Boolean saved;
         try {
-            saved = ticketRedis.setIfAbsent(KEY_PREFIX + ticketHash, value, ttl);
+            saved = roomTicketRedis.setIfAbsent(KEY_PREFIX + ticketHash, value, ttl);
         } catch (DataAccessException failure) {
             // Redis 可能已写入但响应丢失，不能向客户端确认签发成功。
             throw new RoomTicketStorageException("房间 Ticket 存储不可用", failure);
@@ -53,7 +53,7 @@ public class RoomTicketRepositoryImpl implements RoomTicketRepository {
         validateHash(ticketHash);
         String value;
         try {
-            value = ticketRedis.getAndDelete(KEY_PREFIX + ticketHash);
+            value = roomTicketRedis.getAndDelete(KEY_PREFIX + ticketHash);
         } catch (DataAccessException failure) {
             // GETDEL 可能已执行但响应丢失，不能假定原 Ticket 仍可使用。
             throw new RoomTicketStorageException("房间 Ticket 存储不可用", failure);

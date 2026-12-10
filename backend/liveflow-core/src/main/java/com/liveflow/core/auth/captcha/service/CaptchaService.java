@@ -25,11 +25,11 @@ public class CaptchaService {
     /** 接受 0～999 的标准十进制形式，不接受前导零、负号或空白。 */
     private static final Pattern ANSWER_PATTERN = Pattern.compile("0|[1-9][0-9]{0,2}");
     private final SecureRandom random = new SecureRandom();
-    private final CaptchaRepository store;
+    private final CaptchaRepository captchaRepository;
 
-    /** @param store 保存和一次性消费验证码的共享存储 */
-    public CaptchaService(CaptchaRepository store) {
-        this.store = Objects.requireNonNull(store, "验证码存储不能为空");
+    /** @param captchaRepository 保存和一次性消费验证码的共享存储 */
+    public CaptchaService(CaptchaRepository captchaRepository) {
+        this.captchaRepository = Objects.requireNonNull(captchaRepository, "验证码存储不能为空");
     }
 
     /**
@@ -59,7 +59,7 @@ public class CaptchaService {
         }
         UUID captchaId = UUID.randomUUID();
         // 先确认答案写入成功，再交付题目；异常时不能向调用方确认签发成功。
-        store.save(captchaId, purpose, Integer.toString(answer), CAPTCHA_TTL);
+        captchaRepository.save(captchaId, purpose, Integer.toString(answer), CAPTCHA_TTL);
         String expression = left + " " + operator + " " + right + " = ?";
         return new CaptchaChallenge(captchaId, expression);
     }
@@ -84,7 +84,7 @@ public class CaptchaService {
             return false;
         }
         // 存储层原子读取并删除；取出后再次提交不会通过。
-        CaptchaRepository.StoredCaptcha stored = store.consume(captchaId);
+        CaptchaRepository.StoredCaptcha stored = captchaRepository.consume(captchaId);
         if (stored == null) {
             return false;
         }

@@ -23,17 +23,17 @@ class UserRepositoryImpl implements UserRepository {
     private static final Pattern USERNAME_INDEX =
             Pattern.compile("for key '(?:[^']+\\.)?uk_users_username'$");
 
-    private final UserMapper mapper;
+    private final UserMapper userMapper;
 
-    UserRepositoryImpl(UserMapper mapper) {
-        this.mapper = mapper;
+    UserRepositoryImpl(UserMapper userMapper) {
+        this.userMapper = userMapper;
     }
 
     @Override
     public UserAccount insert(Username username, String passwordHash) {
         UserMapper.NewUser row = new UserMapper.NewUser(username.value(), passwordHash);
         try {
-            if (mapper.insert(row) != 1 || row.id() == null) {
+            if (userMapper.insert(row) != 1 || row.id() == null) {
                 throw new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);
             }
         } catch (DuplicateKeyException failure) {
@@ -54,7 +54,7 @@ class UserRepositoryImpl implements UserRepository {
     @Override
     public Optional<Credentials> findCredentials(Username username) {
         try {
-            return Optional.ofNullable(mapper.findCredentials(username.value()))
+            return Optional.ofNullable(userMapper.findCredentials(username.value()))
                     .map(row -> new Credentials(new UserAccount(row.id(), new Username(row.username())), row.passwordHash()));
         } catch (DataAccessException failure) {
             throw new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);

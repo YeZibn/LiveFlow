@@ -21,18 +21,18 @@ import org.springframework.stereotype.Service;
 @Profile("mysql & redis")
 public final class LoginService {
     /** 负责核对用户名和密码。 */
-    private final AccountService accounts;
+    private final AccountService accountService;
     /** 负责签发认证会话。 */
-    private final SessionService sessions;
+    private final SessionService sessionService;
 
     /**
      * 创建登录用例。
-     * @param accounts 用于核对账号和密码的服务
-     * @param sessions 用于签发会话的服务
+     * @param accountService 用于核对账号和密码的服务
+     * @param sessionService 用于签发会话的服务
      */
-    public LoginService(AccountService accounts, SessionService sessions) {
-        this.accounts = Objects.requireNonNull(accounts, "账号服务不能为空");
-        this.sessions = Objects.requireNonNull(sessions, "会话服务不能为空");
+    public LoginService(AccountService accountService, SessionService sessionService) {
+        this.accountService = Objects.requireNonNull(accountService, "账号服务不能为空");
+        this.sessionService = Objects.requireNonNull(sessionService, "会话服务不能为空");
     }
 
     /**
@@ -50,11 +50,11 @@ public final class LoginService {
     public LoginResult login(String username, String password) {
         // AccountService 处理输入边界、原样账号查询和密码核对。
         // 账号不存在时也会执行占位哈希校验，并与密码错误返回相同的凭证错误。
-        UserAccount account = accounts.verifyCredentials(username, password);
+        UserAccount account = accountService.verifyCredentials(username, password);
 
         // 只有密码核对通过才签发会话。签发过程生成随机凭证、会话 ID 和 CSRF Token，
         // 并通过 SessionRepository 替换该账号的当前会话；确认写入成功后才返回结果。
-        SessionService.IssuedSession issuedSession = sessions.issue(account.id());
+        SessionService.IssuedSession issuedSession = sessionService.issue(account.id());
         return new LoginResult(account, issuedSession);
     }
 

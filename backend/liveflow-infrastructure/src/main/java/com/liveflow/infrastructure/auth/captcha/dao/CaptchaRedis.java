@@ -9,20 +9,20 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class CaptchaRedis {
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public CaptchaRedis(StringRedisTemplate redis) {
-        this.redis = redis;
+    /** @param stringRedisTemplate 字符串 Redis 客户端 */
+    public CaptchaRedis(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     /** 原子地在 Key 不存在时写入值和有效期。 */
     public Boolean setIfAbsent(String key, String value, Duration ttl) {
-        return redis.opsForValue().setIfAbsent(key, value, ttl);
+        return stringRedisTemplate.opsForValue().setIfAbsent(key, value, ttl);
     }
 
     /** 原子读取并删除 Key；不存在或过期时返回 null。 */
     public String getAndDelete(String key) {
-        return redis.opsForValue().getAndDelete(key);
+        return stringRedisTemplate.opsForValue().getAndDelete(key);
     }
 }

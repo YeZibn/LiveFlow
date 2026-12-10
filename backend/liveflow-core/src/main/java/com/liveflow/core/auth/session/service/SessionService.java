@@ -25,21 +25,21 @@ public final class SessionService {
     /** 会话从创建起最多有效 7 天，读取不会延长期限。 */
     private static final Duration SESSION_LIFETIME = Duration.ofDays(7);
     private static final SecureRandom RANDOM = new SecureRandom();
-    private final SessionRepository sessions;
+    private final SessionRepository sessionRepository;
     private final Clock clock;
 
-    /** @param sessions 认证会话的共享存储 */
-    public SessionService(SessionRepository sessions) {
-        this(sessions, Clock.systemUTC());
+    /** @param sessionRepository 认证会话的共享存储 */
+    public SessionService(SessionRepository sessionRepository) {
+        this(sessionRepository, Clock.systemUTC());
     }
 
     /**
      * 使用指定时钟，便于验证绝对过期边界。
-     * @param sessions 认证会话的共享存储
+     * @param sessionRepository 认证会话的共享存储
      * @param clock 计算和检查截止时间使用的时钟
      */
-    public SessionService(SessionRepository sessions, Clock clock) {
-        this.sessions = Objects.requireNonNull(sessions);
+    public SessionService(SessionRepository sessionRepository, Clock clock) {
+        this.sessionRepository = Objects.requireNonNull(sessionRepository);
         this.clock = Objects.requireNonNull(clock);
     }
 
@@ -58,7 +58,7 @@ public final class SessionService {
         LoginSession session = new LoginSession(userId, UUID.randomUUID(),
                 credential.digest(), randomToken(), expiresAt);
         try {
-            sessions.replace(session);
+            sessionRepository.replace(session);
         } catch (SessionStorageException failure) {
             // 写入结果不明时，调用方不能取得新凭证。
             throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
@@ -85,7 +85,7 @@ public final class SessionService {
         LoginSession session;
         try {
             // 不存在与存储不可用分别处理。
-            session = sessions.findCurrent(credential.userId())
+            session = sessionRepository.findCurrent(credential.userId())
                     .orElseThrow(() -> new SessionFailure(SessionFailure.Code.AUTH_SESSION_INACTIVE));
         } catch (SessionStorageException failure) {
             throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
@@ -116,7 +116,7 @@ public final class SessionService {
         }
         LoginSession current;
         try {
-            current = sessions.findCurrent(userId).orElse(null);
+            current = sessionRepository.findCurrent(userId).orElse(null);
         } catch (SessionStorageException failure) {
             throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
         }
@@ -136,7 +136,7 @@ public final class SessionService {
         LoginSession session = authenticate(rawCredential);
         try {
             // 若期间另一个设备完成登录，条件删除不会撤销新会话。
-            return sessions.revokeIfCurrent(session.userId(), session.sessionId(), session.credentialHash());
+            return sessionRepository.revokeIfCurrent(session.userId(), session.sessionId(), session.credentialHash());
         } catch (SessionStorageException failure) {
             throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
         }

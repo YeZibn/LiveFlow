@@ -12,15 +12,15 @@ import org.springframework.stereotype.Service;
 @Service
 @Profile("redis")
 public class LoginRateLimitService {
-    private final LoginRateLimitRepository repository;
+    private final LoginRateLimitRepository loginRateLimitRepository;
     private final Duration window;
     private final int maxAttempts;
 
-    /** @param repository 限流仓储 @param windowSeconds 窗口秒数 @param maxAttempts 最大尝试次数 */
-    public LoginRateLimitService(LoginRateLimitRepository repository,
+    /** @param loginRateLimitRepository 限流仓储 @param windowSeconds 窗口秒数 @param maxAttempts 最大尝试次数 */
+    public LoginRateLimitService(LoginRateLimitRepository loginRateLimitRepository,
             @Value("${liveflow.auth.login-limit.window-seconds:60}") int windowSeconds,
             @Value("${liveflow.auth.login-limit.max-attempts:5}") int maxAttempts) {
-        this.repository = Objects.requireNonNull(repository, "登录限流存储不能为空");
+        this.loginRateLimitRepository = Objects.requireNonNull(loginRateLimitRepository, "登录限流存储不能为空");
         if (windowSeconds < 1 || maxAttempts < 1) {
             throw new IllegalArgumentException("登录限流窗口和次数必须大于 0");
         }
@@ -34,7 +34,7 @@ public class LoginRateLimitService {
      * @throws LoginRateLimitExceededException 当前窗口额度耗尽
      */
     public void check(String username) {
-        long waitMillis = repository.tryAcquire(username, window, maxAttempts);
+        long waitMillis = loginRateLimitRepository.tryAcquire(username, window, maxAttempts);
         if (waitMillis > 0) {
             // Retry-After 使用整数秒，向上取整避免客户端等待不足。
             long waitSeconds = Math.ceilDiv(waitMillis, 1000L);

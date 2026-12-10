@@ -12,11 +12,11 @@ import org.springframework.stereotype.Service;
 @Service
 @Profile("mysql")
 public class RoomService {
-    private final RoomRepository rooms;
+    private final RoomRepository roomRepository;
 
-    /** @param rooms 房间持久化仓储 */
-    public RoomService(RoomRepository rooms) {
-        this.rooms = Objects.requireNonNull(rooms, "房间仓储不能为空");
+    /** @param roomRepository 房间持久化仓储 */
+    public RoomService(RoomRepository roomRepository) {
+        this.roomRepository = Objects.requireNonNull(roomRepository, "房间仓储不能为空");
     }
 
     /**
@@ -38,7 +38,7 @@ public class RoomService {
         String title = RoomTitlePolicy.normalize(rawTitle);
         UUID roomId = UUID.randomUUID();
         // UUID 冲突及房主已有房间均由仓储明确报告；当前不自动重试。
-        return rooms.create(roomId, ownerUserId, title);
+        return roomRepository.create(roomId, ownerUserId, title);
     }
 
     /**
@@ -49,6 +49,6 @@ public class RoomService {
      * @throws com.liveflow.core.room.exception.RoomFailure 存储不可用或数据无法还原
      */
     public Room findByRoomId(UUID roomId) {
-        return rooms.findByRoomId(Objects.requireNonNull(roomId, "房间 ID 不能为空"));
+        return roomRepository.findByRoomId(Objects.requireNonNull(roomId, "房间 ID 不能为空"));
     }
 }

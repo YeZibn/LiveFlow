@@ -29,11 +29,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/rooms")
 @Profile("mysql & redis")
 public class RoomController {
-    private final RoomService rooms;
+    private final RoomService roomService;
 
-    /** @param rooms 房间创建与查询用例 */
-    public RoomController(RoomService rooms) {
-        this.rooms = rooms;
+    /** @param roomService 房间创建与查询用例 */
+    public RoomController(RoomService roomService) {
+        this.roomService = roomService;
     }
 
     /**
@@ -46,7 +46,7 @@ public class RoomController {
     public ResponseEntity<RoomResponse> create(
             @RequestAttribute(name = "com.liveflow.core.auth.session.model.LoginSession") LoginSession session,
             @RequestBody CreateRoomRequest request) {
-        Room room = rooms.create(session.userId(), request.title());
+        Room room = roomService.create(session.userId(), request.title());
         return ResponseEntity.status(HttpStatus.CREATED).header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .body(RoomResponse.from(room));
     }
@@ -67,7 +67,7 @@ public class RoomController {
         } catch (IllegalArgumentException failure) {
             return ResponseEntity.badRequest().header(HttpHeaders.CACHE_CONTROL, "no-store").build();
         }
-        Room room = rooms.findByRoomId(parsed);
+        Room room = roomService.findByRoomId(parsed);
         if (room == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).header(HttpHeaders.CACHE_CONTROL, "no-store").build();
         }

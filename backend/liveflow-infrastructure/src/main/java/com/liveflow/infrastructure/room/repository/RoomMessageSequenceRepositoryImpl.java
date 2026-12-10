@@ -14,11 +14,11 @@ import org.springframework.stereotype.Repository;
 @Profile("redis")
 public class RoomMessageSequenceRepositoryImpl implements RoomMessageSequenceRepository {
     private static final String KEY_PREFIX = "liveflow:room:message:sequence:";
-    private final RoomMessageSequenceRedis redis;
+    private final RoomMessageSequenceRedis roomMessageSequenceRedis;
 
-    /** @param redis 房间序号 Redis 操作组件 */
-    public RoomMessageSequenceRepositoryImpl(RoomMessageSequenceRedis redis) {
-        this.redis = Objects.requireNonNull(redis, "房间序号 Redis 组件不能为空");
+    /** @param roomMessageSequenceRedis 房间序号 Redis 操作组件 */
+    public RoomMessageSequenceRepositoryImpl(RoomMessageSequenceRedis roomMessageSequenceRedis) {
+        this.roomMessageSequenceRedis = Objects.requireNonNull(roomMessageSequenceRedis, "房间序号 Redis 组件不能为空");
     }
 
     /** 原子申请序号；存储故障、结果未知和非正数都不能视为成功。 */
@@ -27,7 +27,7 @@ public class RoomMessageSequenceRepositoryImpl implements RoomMessageSequenceRep
         Objects.requireNonNull(roomId, "房间 ID 不能为空");
         Long sequence;
         try {
-            sequence = redis.increment(KEY_PREFIX + roomId);
+            sequence = roomMessageSequenceRedis.increment(KEY_PREFIX + roomId);
         } catch (DataAccessException failure) {
             // 命令可能已经执行但响应丢失；不能回退，因为并发请求可能已继续发号。
             throw new RoomMessageSequenceStorageException("房间弹幕序号存储不可用", failure);

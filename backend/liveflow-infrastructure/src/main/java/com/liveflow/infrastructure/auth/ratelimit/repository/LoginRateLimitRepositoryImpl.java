@@ -13,18 +13,18 @@ import org.springframework.stereotype.Repository;
 @Profile("redis")
 public class LoginRateLimitRepositoryImpl implements LoginRateLimitRepository {
     private static final String KEY_PREFIX = "liveflow:auth:login-limit:account:";
-    private final LoginRateLimitRedis redis;
+    private final LoginRateLimitRedis loginRateLimitRedis;
 
-    /** @param redis 执行 Redis Lua 的组件 */
-    public LoginRateLimitRepositoryImpl(LoginRateLimitRedis redis) {
-        this.redis = redis;
+    /** @param loginRateLimitRedis 执行 Redis Lua 的组件 */
+    public LoginRateLimitRepositoryImpl(LoginRateLimitRedis loginRateLimitRedis) {
+        this.loginRateLimitRedis = loginRateLimitRedis;
     }
 
     @Override
     public long tryAcquire(String username, Duration window, int maxAttempts) {
         Long result;
         try {
-            result = redis.execute(KEY_PREFIX + username, window.toSeconds(), maxAttempts);
+            result = loginRateLimitRedis.execute(KEY_PREFIX + username, window.toSeconds(), maxAttempts);
         } catch (DataAccessException failure) {
             // 脚本可能已经执行但响应丢失，结果未知时不得继续登录。
             throw new LoginRateLimitStorageException("登录限流存储不可用", failure);

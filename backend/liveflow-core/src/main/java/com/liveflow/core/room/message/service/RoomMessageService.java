@@ -19,16 +19,16 @@ import org.springframework.stereotype.Service;
 public class RoomMessageService {
     /** 暂沿用旧版账号发送冷却时间。 */
     private static final Duration SEND_COOLDOWN = Duration.ofSeconds(10);
-    private final RoomService rooms;
-    private final RoomMessageRateLimitRepository rateLimits;
-    private final RoomMessageSequenceRepository sequences;
+    private final RoomService roomService;
+    private final RoomMessageRateLimitRepository roomMessageRateLimitRepository;
+    private final RoomMessageSequenceRepository roomMessageSequenceRepository;
 
-    /** @param rooms 房间服务 @param rateLimits 账号冷却仓储 @param sequences 房间序号仓储 */
-    public RoomMessageService(RoomService rooms, RoomMessageRateLimitRepository rateLimits,
-            RoomMessageSequenceRepository sequences) {
-        this.rooms = Objects.requireNonNull(rooms, "房间服务不能为空");
-        this.rateLimits = Objects.requireNonNull(rateLimits, "弹幕冷却仓储不能为空");
-        this.sequences = Objects.requireNonNull(sequences, "房间序号仓储不能为空");
+    /** @param roomService 房间服务 @param roomMessageRateLimitRepository 账号冷却仓储 @param roomMessageSequenceRepository 房间序号仓储 */
+    public RoomMessageService(RoomService roomService, RoomMessageRateLimitRepository roomMessageRateLimitRepository,
+            RoomMessageSequenceRepository roomMessageSequenceRepository) {
+        this.roomService = Objects.requireNonNull(roomService, "房间服务不能为空");
+        this.roomMessageRateLimitRepository = Objects.requireNonNull(roomMessageRateLimitRepository, "弹幕冷却仓储不能为空");
+        this.roomMessageSequenceRepository = Objects.requireNonNull(roomMessageSequenceRepository, "房间序号仓储不能为空");
     }
 
     /**
@@ -49,15 +49,15 @@ public class RoomMessageService {
         }
         // 先校验正文，再访问存储查询房间，避免非法输入产生数据库查询。
         String content = MessageContentPolicy.normalize(rawContent);
-        if (rooms.findByRoomId(roomId) == null) {
+        if (roomService.findByRoomId(roomId) == null) {
             throw new RoomMessageFailure(RoomMessageFailure.Code.ROOM_NOT_FOUND);
         }
         // 合法请求才消耗冷却；多实例并发由仓储原子裁决。
-        if (!rateLimits.tryAcquire(senderId, SEND_COOLDOWN)) {
+        if (!roomMessageRateLimitRepository.tryAcquire(senderId, SEND_COOLDOWN)) {
             throw new RoomMessageRateLimitExceededException();
         }
         // 发号失败不回滚账号冷却；已分配的序号也不回收，允许出现缺口。
-        long roomSeq = sequences.nextSequence(roomId);
+        long roomSeq = roomMessageSequenceRepository.nextSequence(roomId);
         return new RoomMessage(UUID.randomUUID(), roomId, roomSeq, senderId, content);
     }
 }

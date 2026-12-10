@@ -11,20 +11,20 @@ import java.util.UUID;
 
 /** 编排账号创建和密码核对，供后续注册和登录流程复用。 */
 public final class AccountService {
-    private final UserRepository users;
-    private final PasswordHasher passwords;
+    private final UserRepository userRepository;
+    private final PasswordHasher passwordHasher;
     /** 账号缺失时使用的占位哈希，在创建服务时生成一次。 */
     private final String absentAccountHash;
 
     /**
      * 创建账号用例并准备占位哈希。
-     * @param users 负责保存账号和读取密码哈希的仓储
-     * @param passwords 负责密码编码和比对的实现
+     * @param userRepository 负责保存账号和读取密码哈希的仓储
+     * @param passwordHasher 负责密码编码和比对的实现
      */
-    public AccountService(UserRepository users, PasswordHasher passwords) {
-        this.users = users;
-        this.passwords = passwords;
-        this.absentAccountHash = passwords.hash(UUID.randomUUID().toString());
+    public AccountService(UserRepository userRepository, PasswordHasher passwordHasher) {
+        this.userRepository = userRepository;
+        this.passwordHasher = passwordHasher;
+        this.absentAccountHash = passwordHasher.hash(UUID.randomUUID().toString());
     }
 
     /**
@@ -38,7 +38,7 @@ public final class AccountService {
         var username = new Username(rawUsername);
         PasswordPolicy.validateNewPassword(password);
         // 编码完成后才访问数据库。并发重名由仓储写入时的唯一约束裁决。
-        return users.insert(username, passwords.hash(password));
+        return userRepository.insert(username, passwordHasher.hash(password));
     }
 
     /**
@@ -51,10 +51,10 @@ public final class AccountService {
     public UserAccount verifyCredentials(String rawUsername, String password) {
         var username = new Username(rawUsername);
         PasswordPolicy.validateCredential(password);
-        var credentials = users.findCredentials(username);
+        var credentials = userRepository.findCredentials(username);
         // 账号缺失也执行一次哈希比对，保持凭证失败路径的计算量接近。
         String hash = credentials.map(UserRepository.Credentials::passwordHash).orElse(absentAccountHash);
-        if (!passwords.matches(password, hash) || credentials.isEmpty()) {
+        if (!passwordHasher.matches(password, hash) || credentials.isEmpty()) {
             throw new AccountFailure(AccountFailure.Code.INVALID_CREDENTIALS);
         }
         return credentials.get().account();

@@ -8,10 +8,10 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class RoomMessageSequenceRedis {
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public RoomMessageSequenceRedis(StringRedisTemplate redis) { this.redis = redis; }
+    /** @param stringRedisTemplate 字符串 Redis 客户端 */
+    public RoomMessageSequenceRedis(StringRedisTemplate stringRedisTemplate) { this.stringRedisTemplate = stringRedisTemplate; }
 
     /**
      * 原子递增整数；Key 不存在时从 0 递增，首次返回 1。
@@ -19,5 +19,5 @@ public class RoomMessageSequenceRedis {
      * @param key 房间序号计数器 Key
      * @return 新序号；null 表示当前调用无法确认结果
      */
-    public Long increment(String key) { return redis.opsForValue().increment(key); }
+    public Long increment(String key) { return stringRedisTemplate.opsForValue().increment(key); }
 }

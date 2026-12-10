@@ -16,11 +16,11 @@ import org.springframework.stereotype.Repository;
 public class CaptchaRepositoryImpl implements CaptchaRepository {
     /** 完整 Key 示例：liveflow:auth:captcha:550e8400-e29b-41d4-a716-446655440000。 */
     private static final String KEY_PREFIX = "liveflow:auth:captcha:";
-    private final CaptchaRedis redis;
+    private final CaptchaRedis captchaRedis;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public CaptchaRepositoryImpl(CaptchaRedis redis) {
-        this.redis = redis;
+    /** @param captchaRedis 字符串 Redis 客户端 */
+    public CaptchaRepositoryImpl(CaptchaRedis captchaRedis) {
+        this.captchaRedis = captchaRedis;
     }
 
     /** 使用 SET NX 与有效期参数原子写入，避免覆盖已有题目或写入永久键。 */
@@ -30,7 +30,7 @@ public class CaptchaRepositoryImpl implements CaptchaRepository {
         String value = purpose.name() + ":" + answer;
         Boolean saved;
         try {
-            saved = redis.setIfAbsent(key(captchaId), value, ttl);
+            saved = captchaRedis.setIfAbsent(key(captchaId), value, ttl);
         } catch (DataAccessException failure) {
             // 网络中断时无法保证 Redis 没有执行写入，不能向客户端确认签发成功。
             throw new CaptchaStorageException("验证码存储不可用", failure);
@@ -46,7 +46,7 @@ public class CaptchaRepositoryImpl implements CaptchaRepository {
     public StoredCaptcha consume(UUID captchaId) {
         String value;
         try {
-            value = redis.getAndDelete(key(captchaId));
+            value = captchaRedis.getAndDelete(key(captchaId));
         } catch (DataAccessException failure) {
             // 操作可能已执行但响应丢失，调用方不能假定题目仍可使用。
             throw new CaptchaStorageException("验证码存储不可用", failure);

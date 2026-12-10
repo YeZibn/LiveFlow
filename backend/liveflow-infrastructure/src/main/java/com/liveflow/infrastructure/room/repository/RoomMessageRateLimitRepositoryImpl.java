@@ -15,11 +15,11 @@ import org.springframework.stereotype.Repository;
 public class RoomMessageRateLimitRepositoryImpl implements RoomMessageRateLimitRepository {
     // 不包含 roomId：同一账号切换房间也共享冷却期。
     private static final String KEY_PREFIX = "liveflow:room:message:cooldown:";
-    private final RoomMessageRateLimitRedis redis;
+    private final RoomMessageRateLimitRedis roomMessageRateLimitRedis;
 
-    /** @param redis 弹幕冷却 Redis 操作组件 */
-    public RoomMessageRateLimitRepositoryImpl(RoomMessageRateLimitRedis redis) {
-        this.redis = Objects.requireNonNull(redis, "弹幕冷却 Redis 组件不能为空");
+    /** @param roomMessageRateLimitRedis 弹幕冷却 Redis 操作组件 */
+    public RoomMessageRateLimitRepositoryImpl(RoomMessageRateLimitRedis roomMessageRateLimitRedis) {
+        this.roomMessageRateLimitRedis = Objects.requireNonNull(roomMessageRateLimitRedis, "弹幕冷却 Redis 组件不能为空");
     }
 
     /** 申请账号发送资格；无法确认结果时拒绝放行。 */
@@ -31,7 +31,7 @@ public class RoomMessageRateLimitRepositoryImpl implements RoomMessageRateLimitR
         }
         Boolean acquired;
         try {
-            acquired = redis.setIfAbsent(KEY_PREFIX + userId, cooldown);
+            acquired = roomMessageRateLimitRedis.setIfAbsent(KEY_PREFIX + userId, cooldown);
         } catch (DataAccessException failure) {
             // 命令可能已执行但响应丢失，不能假定冷却申请成功或失败。
             throw new RoomMessageRateLimitStorageException("弹幕冷却存储不可用", failure);

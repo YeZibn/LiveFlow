@@ -32,11 +32,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/rooms")
 @Profile("mysql & redis")
 public class RoomMessageController {
-    private final RoomMessageService messages;
+    private final RoomMessageService roomMessageService;
 
-    /** @param messages 弹幕业务服务 */
-    public RoomMessageController(RoomMessageService messages) {
-        this.messages = messages;
+    /** @param roomMessageService 弹幕业务服务 */
+    public RoomMessageController(RoomMessageService roomMessageService) {
+        this.roomMessageService = roomMessageService;
     }
 
     /**
@@ -57,7 +57,7 @@ public class RoomMessageController {
             return ResponseEntity.badRequest().header(HttpHeaders.CACHE_CONTROL, "no-store").build();
         }
         // 发送者身份只取自服务端会话，不接受客户端自行指定。
-        RoomMessage message = messages.submit(parsedRoomId, session.userId(), request.content());
+        RoomMessage message = roomMessageService.submit(parsedRoomId, session.userId(), request.content());
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .body(new SendRoomMessageResponse("validated", message.messageId(), Long.toString(message.roomSeq())));
     }

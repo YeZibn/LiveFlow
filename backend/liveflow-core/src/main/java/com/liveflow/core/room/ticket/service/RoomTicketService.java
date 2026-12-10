@@ -31,15 +31,15 @@ public class RoomTicketService {
     /** 32 字节无填充 Base64URL 的规范编码，末位仅允许未使用位为零的字符。 */
     private static final Pattern TICKET_FORMAT = Pattern.compile("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]");
     private final SecureRandom random = new SecureRandom();
-    private final RoomTicketRepository tickets;
-    private final RoomService rooms;
-    private final SessionService sessions;
+    private final RoomTicketRepository roomTicketRepository;
+    private final RoomService roomService;
+    private final SessionService sessionService;
 
-    /** @param tickets 票据仓储 @param rooms 房间查询服务 @param sessions 登录会话服务 */
-    public RoomTicketService(RoomTicketRepository tickets, RoomService rooms, SessionService sessions) {
-        this.tickets = Objects.requireNonNull(tickets, "Ticket 仓储不能为空");
-        this.rooms = Objects.requireNonNull(rooms, "房间服务不能为空");
-        this.sessions = Objects.requireNonNull(sessions, "会话服务不能为空");
+    /** @param roomTicketRepository 票据仓储 @param roomService 房间查询服务 @param sessionService 登录会话服务 */
+    public RoomTicketService(RoomTicketRepository roomTicketRepository, RoomService roomService, SessionService sessionService) {
+        this.roomTicketRepository = Objects.requireNonNull(roomTicketRepository, "Ticket 仓储不能为空");
+        this.roomService = Objects.requireNonNull(roomService, "房间服务不能为空");
+        this.sessionService = Objects.requireNonNull(sessionService, "会话服务不能为空");
     }
 
     /**
@@ -60,7 +60,7 @@ public class RoomTicketService {
         for (int attempt = 0; attempt < MAX_ISSUE_ATTEMPTS; attempt++) {
             String ticket = generateTicket();
             // 共享存储只使用摘要；只有确认写入后才交付原文。
-            if (tickets.save(digest(ticket), binding, TICKET_TTL)) {
+            if (roomTicketRepository.save(digest(ticket), binding, TICKET_TTL)) {
                 return new IssuedTicket(ticket, TICKET_TTL.toSeconds());
             }
         }
@@ -78,19 +78,19 @@ public class RoomTicketService {
         if (ticket == null || !TICKET_FORMAT.matcher(ticket).matches()) {
             throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
         }
-        RoomTicketBinding binding = tickets.consume(digest(ticket));
+        RoomTicketBinding binding = roomTicketRepository.consume(digest(ticket));
         if (binding == null) {
             throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
         }
         // 只复查从服务端存储读出的绑定，防止把任意账号和会话 ID 当作凭证。
-        sessions.requireCurrent(binding.userId(), binding.sessionId());
+        sessionService.requireCurrent(binding.userId(), binding.sessionId());
         requireRoom(binding.roomId());
         return binding;
     }
 
     /** 直接查询权威房间数据；读取失败不应当解释为房间不存在。 */
     private void requireRoom(UUID roomId) {
-        Room room = rooms.findByRoomId(roomId);
+        Room room = roomService.findByRoomId(roomId);
         if (room == null) {
             throw new RoomTicketFailure(RoomTicketFailure.Code.ROOM_NOT_FOUND);
         }

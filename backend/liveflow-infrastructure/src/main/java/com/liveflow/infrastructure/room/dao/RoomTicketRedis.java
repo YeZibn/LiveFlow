@@ -9,11 +9,11 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class RoomTicketRedis {
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public RoomTicketRedis(StringRedisTemplate redis) {
-        this.redis = redis;
+    /** @param stringRedisTemplate 字符串 Redis 客户端 */
+    public RoomTicketRedis(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     /**
@@ -24,7 +24,7 @@ public class RoomTicketRedis {
      * @return true 为成功，false 为 Key 已存在，null 为无法确认
      */
     public Boolean setIfAbsent(String key, String value, Duration ttl) {
-        return redis.opsForValue().setIfAbsent(key, value, ttl);
+        return stringRedisTemplate.opsForValue().setIfAbsent(key, value, ttl);
     }
 
     /**
@@ -33,6 +33,6 @@ public class RoomTicketRedis {
      * @return 存储值，不存在或已过期时为 null
      */
     public String getAndDelete(String key) {
-        return redis.opsForValue().getAndDelete(key);
+        return stringRedisTemplate.opsForValue().getAndDelete(key);
     }
 }

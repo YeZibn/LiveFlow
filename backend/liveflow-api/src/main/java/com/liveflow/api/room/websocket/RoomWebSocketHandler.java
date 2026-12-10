@@ -41,7 +41,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     /** 鉴权通过后供后续房间登记读取的可信绑定属性。 */
     public static final String BINDING_ATTRIBUTE = RoomTicketBinding.class.getName();
     /** 兑换一次性 Ticket 并复查会话与房间。 */
-    private final RoomTicketService ticketService;
+    private final RoomTicketService roomTicketService;
     /** 本实例的房间连接集合。 */
     private final RoomConnections roomConnections;
     /** 使用严格读取选项解析客户端认证首帧。 */
@@ -51,9 +51,9 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     /** 应用停止时拒绝新连接，并用于处理建连与停止之间的竞态。 */
     private final AtomicBoolean stopping = new AtomicBoolean(false);
 
-    /** @param ticketService Ticket 服务 @param roomConnections 本机连接表 @param json JSON 映射器 */
-    public RoomWebSocketHandler(RoomTicketService ticketService, RoomConnections roomConnections, JsonMapper json) {
-        this.ticketService = ticketService;
+    /** @param roomTicketService Ticket 服务 @param roomConnections 本机连接表 @param json JSON 映射器 */
+    public RoomWebSocketHandler(RoomTicketService roomTicketService, RoomConnections roomConnections, JsonMapper json) {
+        this.roomTicketService = roomTicketService;
         this.roomConnections = roomConnections;
         // 拒绝重复字段和对象后的第二个 JSON 值。
         this.authReader = json.readerFor(JsonNode.class)
@@ -102,7 +102,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
         try {
             String ticket = readTicket(message.getPayload());
             // 兑换可能访问 Redis 与 MySQL，始终在单连接状态锁外执行。
-            RoomTicketBinding binding = ticketService.redeem(ticket);
+            RoomTicketBinding binding = roomTicketService.redeem(ticket);
             if (!pending.tryCompleteAuthentication()) {
                 // 兑换期间超时或断开，丢弃迟到结果；已消费的 Ticket 不能重用。
                 closeConnection(pending, CloseStatus.POLICY_VIOLATION);

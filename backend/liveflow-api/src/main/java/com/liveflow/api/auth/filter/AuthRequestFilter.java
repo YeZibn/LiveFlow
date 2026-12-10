@@ -38,16 +38,16 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
     /** 这些方法按 HTTP 语义不应修改业务状态；新增接口时须遵守此约定。 */
     private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS", "TRACE");
     /** 每次需要认证时延迟获取服务；未装配仓储时可能返回 null。 */
-    private final Supplier<SessionService> sessions;
+    private final Supplier<SessionService> sessionServiceSupplier;
     /** 生产和本地环境可使用不同 Cookie 名称，签发方也必须采用同一配置。 */
     private final String cookieName;
 
     /**
-     * @param sessions 会话服务的提供者
+     * @param sessionServiceSupplier 会话服务的提供者
      * @param cookieName 承载浏览器会话凭证的 Cookie 名称
      */
-    public AuthRequestFilter(Supplier<SessionService> sessions, String cookieName) {
-        this.sessions = sessions;
+    public AuthRequestFilter(Supplier<SessionService> sessionServiceSupplier, String cookieName) {
+        this.sessionServiceSupplier = sessionServiceSupplier;
         this.cookieName = cookieName;
     }
 
@@ -162,7 +162,7 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
             }
         }
         // 本地默认配置可能没有装配 Redis 会话仓储，此时拒绝受保护请求。
-        SessionService service = sessions.get();
+        SessionService service = sessionServiceSupplier.get();
         if (service == null) {
             error(response, 503, "AUTH_SERVICE_UNAVAILABLE");
             return null;

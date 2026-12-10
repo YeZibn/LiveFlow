@@ -12,16 +12,16 @@ import org.springframework.stereotype.Repository;
 @Profile("redis")
 public class LoginRateLimitRedis {
     private static final DefaultRedisScript<Long> SCRIPT = createScript();
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public LoginRateLimitRedis(StringRedisTemplate redis) {
-        this.redis = redis;
+    /** @param stringRedisTemplate 字符串 Redis 客户端 */
+    public LoginRateLimitRedis(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     /** 原子检查并占用额度，返回脚本结果。 */
     public Long execute(String key, long windowSeconds, int maxAttempts) {
-        return redis.execute(SCRIPT, List.of(key), Long.toString(windowSeconds), Integer.toString(maxAttempts));
+        return stringRedisTemplate.execute(SCRIPT, List.of(key), Long.toString(windowSeconds), Integer.toString(maxAttempts));
     }
 
     private static DefaultRedisScript<Long> createScript() {

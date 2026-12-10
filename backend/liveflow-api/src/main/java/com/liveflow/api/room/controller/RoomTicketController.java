@@ -28,11 +28,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/rooms")
 @Profile("mysql & redis")
 public class RoomTicketController {
-    private final RoomTicketService ticketService;
+    private final RoomTicketService roomTicketService;
 
-    /** @param ticketService 负责签发和兑换 Ticket 的服务 */
-    public RoomTicketController(RoomTicketService ticketService) {
-        this.ticketService = ticketService;
+    /** @param roomTicketService 负责签发和兑换 Ticket 的服务 */
+    public RoomTicketController(RoomTicketService roomTicketService) {
+        this.roomTicketService = roomTicketService;
     }
 
     /**
@@ -53,7 +53,7 @@ public class RoomTicketController {
             throw new InvalidRoomIdException();
         }
         // 身份由过滤器提供，服务会先检查房间，再将绑定写入 Redis。
-        RoomTicketService.IssuedTicket issued = ticketService.issue(session, parsedRoomId);
+        RoomTicketService.IssuedTicket issued = roomTicketService.issue(session, parsedRoomId);
         RoomTicketResponse response = new RoomTicketResponse(issued.ticket(), issued.expiresInSeconds());
         // 响应包含短期凭证，不能被浏览器或中间缓存保存。
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store").body(response);

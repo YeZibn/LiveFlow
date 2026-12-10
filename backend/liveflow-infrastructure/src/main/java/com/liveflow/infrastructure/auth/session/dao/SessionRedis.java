@@ -13,26 +13,26 @@ import org.springframework.stereotype.Repository;
 public class SessionRedis {
     private static final DefaultRedisScript<Long> REPLACE = script("auth/replace-session.lua");
     private static final DefaultRedisScript<Long> REVOKE = script("auth/revoke-session.lua");
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 字符串 Redis 客户端 */
-    public SessionRedis(StringRedisTemplate redis) {
-        this.redis = redis;
+    /** @param stringRedisTemplate 字符串 Redis 客户端 */
+    public SessionRedis(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     /** 原子替换当前会话并设置绝对截止时间。 */
     public Long replace(String key, String sessionId, String hash, String expiresAt, String csrfToken) {
-        return redis.execute(REPLACE, List.of(key), sessionId, hash, expiresAt, csrfToken);
+        return stringRedisTemplate.execute(REPLACE, List.of(key), sessionId, hash, expiresAt, csrfToken);
     }
 
     /** 读取会话字段，不刷新过期时间；顺序由调用方指定。 */
     public List<Object> read(String key, List<Object> fields) {
-        return redis.opsForHash().multiGet(key, fields);
+        return stringRedisTemplate.opsForHash().multiGet(key, fields);
     }
 
     /** 原子比较会话 ID 和摘要，匹配时才删除。 */
     public Long revoke(String key, String sessionId, String hash) {
-        return redis.execute(REVOKE, List.of(key), sessionId, hash);
+        return stringRedisTemplate.execute(REVOKE, List.of(key), sessionId, hash);
     }
 
     /** 加载 classpath 中返回整数的 Lua 脚本。 */
