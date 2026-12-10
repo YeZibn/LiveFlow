@@ -5,6 +5,7 @@ import com.liveflow.api.room.dto.RoomResponse;
 import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.room.exception.RoomFailure;
 import com.liveflow.core.room.model.Room;
+import com.liveflow.core.room.policy.RoomIdPolicy;
 import com.liveflow.core.room.service.RoomService;
 import java.util.UUID;
 import org.springframework.context.annotation.Profile;
@@ -62,10 +63,7 @@ public class RoomController {
             @PathVariable("roomId") String roomId) {
         UUID parsed;
         try {
-            parsed = UUID.fromString(roomId);
-            if (!parsed.toString().equals(roomId) || parsed.version() != 4 || parsed.variant() != 2) {
-                throw new IllegalArgumentException("房间 ID 格式无效");
-            }
+            parsed = RoomIdPolicy.parse(roomId);
         } catch (IllegalArgumentException failure) {
             return ResponseEntity.badRequest().header(HttpHeaders.CACHE_CONTROL, "no-store").build();
         }

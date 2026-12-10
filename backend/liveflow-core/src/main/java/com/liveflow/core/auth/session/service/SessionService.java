@@ -103,6 +103,30 @@ public final class SessionService {
     }
 
     /**
+     * 复查服务端可信来源提供的会话绑定是否仍为当前有效会话。
+     * 此方法不能将客户端自行提交的 userId 和 sessionId 视为身份凭证。
+     * @param userId 从可信绑定取得的账号 ID
+     * @param sessionId 从可信绑定取得的会话 ID
+     * @return 当前有效会话
+     * @throws SessionFailure 会话不存在、过期、已替换或存储不可用
+     */
+    public LoginSession requireCurrent(long userId, UUID sessionId) {
+        if (userId <= 0 || sessionId == null) {
+            throw new SessionFailure(SessionFailure.Code.AUTH_SESSION_INACTIVE);
+        }
+        LoginSession current;
+        try {
+            current = sessions.findCurrent(userId).orElse(null);
+        } catch (SessionStorageException failure) {
+            throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
+        }
+        if (current == null || current.isExpiredAt(clock.instant()) || !current.sessionId().equals(sessionId)) {
+            throw new SessionFailure(SessionFailure.Code.AUTH_SESSION_INACTIVE);
+        }
+        return current;
+    }
+
+    /**
      * 退出凭证对应的会话。存储层再次原子核对会话 ID 和摘要。
      * @param rawCredential 浏览器提交的完整凭证
      * @return 删除成功时为 true，核验后会话已变化时为 false
