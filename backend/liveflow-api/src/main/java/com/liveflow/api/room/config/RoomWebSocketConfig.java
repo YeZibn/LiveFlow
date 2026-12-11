@@ -39,7 +39,7 @@ public class RoomWebSocketConfig implements WebSocketConfigurer {
     }
 
     /**
-     * 注册连接地址；Ticket 后续由客户端在首帧提交，不放入 URL。
+     * 注册连接地址；连接建立后由处理器校验 Ticket 认证首帧。
      * @param registry Spring WebSocket 注册表
      */
     @Override

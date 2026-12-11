@@ -18,7 +18,7 @@ public class RoomConnections {
     /**
      * 登记已鉴权连接。相同房间的加入和移除通过外层 compute 协调，
      * 避免最后一个连接离开时误删刚加入的连接。
-     * @param roomId 服务端 Ticket 绑定的房间 ID
+     * @param roomId 服务端确认的房间 ID
      * @param socket 本实例的 WebSocket 连接
      */
     public void join(UUID roomId, WebSocketSession socket) {

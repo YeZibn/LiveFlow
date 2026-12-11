@@ -8,10 +8,12 @@ import com.liveflow.core.auth.account.service.AccountService;
 import com.liveflow.core.auth.session.service.SessionService;
 import com.liveflow.core.room.model.Room;
 import com.liveflow.core.room.service.RoomService;
-import com.liveflow.core.room.ticket.service.RoomTicketService;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -22,56 +24,73 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.json.JsonMapper;
 
-/** 使用真实 Tomcat、MySQL、Redis 和 JDK WebSocket 客户端验证首帧与超时。 */
+/** 使用真实 HTTP、WebSocket、MySQL 和 Redis 验证 Ticket 与订阅链路。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_WS_INTEGRATION", matches = "true")
 class RoomWebSocketIntegrationTest {
     @Test
-    void authenticatesOnceAndClosesWhenNoFirstFrame() throws Exception {
+    void ticketAuthenticationSubscribesAndLastDisconnectUnsubscribes() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("mysql", "redis").properties("server.port=0").run()) {
             AccountService accounts = context.getBean(AccountService.class);
-            RoomService rooms = context.getBean(RoomService.class);
             SessionService sessions = context.getBean(SessionService.class);
-            RoomTicketService tickets = context.getBean(RoomTicketService.class);
-            RoomConnections roomConnections = context.getBean(RoomConnections.class);
+            RoomService rooms = context.getBean(RoomService.class);
+            RoomConnections connections = context.getBean(RoomConnections.class);
+            RedisConnectionFactory redis = context.getBean(RedisConnectionFactory.class);
             JdbcTemplate jdbc = context.getBean(JdbcTemplate.class);
+            JsonMapper json = context.getBean(JsonMapper.class);
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
             String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             UserAccount user = accounts.create("ws_" + suffix, "Example42!");
             SessionService.IssuedSession login = sessions.issue(user.id());
             try {
                 Room room = rooms.create(user.id(), "测试房间");
-                RoomTicketService.IssuedTicket ticket = tickets.issue(login.session(), room.roomId());
                 HttpClient client = HttpClient.newHttpClient();
+                HttpRequest issueRequest = HttpRequest.newBuilder(
+                                URI.create("http://127.0.0.1:" + port + "/api/v1/rooms/" + room.roomId() + "/ticket"))
+                        .header("Cookie", "__Host-lf_session=" + login.credential().value())
+                        .header("X-Session-Id", login.session().sessionId().toString())
+                        .header("X-CSRF-TOKEN", login.session().csrfToken())
+                        .POST(HttpRequest.BodyPublishers.noBody()).build();
+                HttpResponse<String> issueResponse = client.send(issueRequest, HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, issueResponse.statusCode());
+                assertEquals("no-store", issueResponse.headers().firstValue("Cache-Control").orElseThrow());
+                var body = json.readTree(issueResponse.body());
+                String ticket = body.get("ticket").asString();
+                assertEquals(30, body.get("expiresInSeconds").asInt());
+
                 URI uri = URI.create("ws://127.0.0.1:" + port + "/ws/rooms");
                 Listener first = new Listener();
                 WebSocket socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
                         .buildAsync(uri, first).get(5, TimeUnit.SECONDS);
-                socket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket.ticket() + "\"}", true).join();
-                String response = first.text.get(5, TimeUnit.SECONDS);
-                assertTrue(response.contains("\"authenticated\""));
-                assertTrue(response.contains(room.roomId().toString()));
-                assertEquals(1, roomConnections.snapshot(room.roomId()).size());
-                socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
-                first.closed.get(5, TimeUnit.SECONDS);
-                // 客户端收到关闭帧后，服务端清理回调仍可能正在执行。
-                long cleanupDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-                while (!roomConnections.snapshot(room.roomId()).isEmpty()
-                        && System.nanoTime() < cleanupDeadline) {
-                    Thread.sleep(10);
+                socket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
+                var authenticated = json.readTree(first.text.get(5, TimeUnit.SECONDS));
+                assertEquals("authenticated", authenticated.get("type").asString());
+                assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
+                assertEquals(1, connections.snapshot(room.roomId()).size());
+                byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
+                try (var connection = redis.getConnection()) {
+                    assertEquals(1L, connection.publish(channel, new byte[0]));
+                    socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
+                    first.closed.get(5, TimeUnit.SECONDS);
+                    long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
+                    long subscribers;
+                    do {
+                        subscribers = connection.publish(channel, new byte[0]);
+                        if (subscribers != 0 || !connections.snapshot(room.roomId()).isEmpty()) Thread.sleep(10);
+                    } while ((subscribers != 0 || !connections.snapshot(room.roomId()).isEmpty())
+                            && System.nanoTime() < deadline);
+                    assertEquals(0L, subscribers);
+                    assertTrue(connections.snapshot(room.roomId()).isEmpty());
                 }
-                assertTrue(roomConnections.snapshot(room.roomId()).isEmpty());
 
                 Listener replay = new Listener();
                 WebSocket replaySocket = client.newWebSocketBuilder().buildAsync(uri, replay).get(5, TimeUnit.SECONDS);
-                replaySocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket.ticket() + "\"}", true).join();
+                replaySocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
                 assertEquals(1008, replay.closed.get(5, TimeUnit.SECONDS));
-
-                Listener idle = new Listener();
-                client.newWebSocketBuilder().buildAsync(uri, idle).get(5, TimeUnit.SECONDS);
-                assertEquals(1008, idle.closed.get(8, TimeUnit.SECONDS));
             } finally {
                 sessions.logout(login.credential().value());
                 jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", user.id());

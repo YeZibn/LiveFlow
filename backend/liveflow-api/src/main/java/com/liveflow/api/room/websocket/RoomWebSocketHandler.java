@@ -28,7 +28,7 @@ import tools.jackson.databind.json.JsonMapper;
 /**
  * 房间 WebSocket 入口：首帧 Ticket 鉴权与连接清理。
  *
- * <p>握手成功后等待认证首帧；兑换成功并登记本机连接后返回 authenticated。
+ * <p>握手成功后等待认证首帧；兑换成功、订阅确认并登记本机连接后返回 authenticated。
  * 当前不实现跨实例广播、心跳、在线 Session 复查或连接数量上限。
  */
 @Component
@@ -43,7 +43,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     /** 兑换一次性 Ticket 并复查会话与房间。 */
     private final RoomTicketService roomTicketService;
     /** 本实例的房间连接集合。 */
-    private final RoomConnections roomConnections;
+    private final RoomSubscriptions roomSubscriptions;
     /** 使用严格读取选项解析客户端认证首帧。 */
     private final ObjectReader authReader;
     /** 本机连接状态；连接关闭或失败时按 ID 删除。 */
@@ -51,10 +51,10 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     /** 应用停止时拒绝新连接，并用于处理建连与停止之间的竞态。 */
     private final AtomicBoolean stopping = new AtomicBoolean(false);
 
-    /** @param roomTicketService Ticket 服务 @param roomConnections 本机连接表 @param json JSON 映射器 */
-    public RoomWebSocketHandler(RoomTicketService roomTicketService, RoomConnections roomConnections, JsonMapper json) {
+    /** @param roomTicketService Ticket 服务 @param roomSubscriptions 本机房间订阅 @param json JSON 映射器 */
+    public RoomWebSocketHandler(RoomTicketService roomTicketService, RoomSubscriptions roomSubscriptions, JsonMapper json) {
         this.roomTicketService = roomTicketService;
-        this.roomConnections = roomConnections;
+        this.roomSubscriptions = roomSubscriptions;
         // 拒绝重复字段和对象后的第二个 JSON 值。
         this.authReader = json.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
@@ -112,16 +112,15 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
                 closeConnection(pending, CloseStatus.GOING_AWAY);
                 return;
             }
-            // 登记与关闭由单连接状态锁协调；回调只修改本机内存集合。
-            boolean joined = pending.joinIfAuthenticated(binding.roomId(),
-                    () -> roomConnections.join(binding.roomId(), socket));
+            // 订阅在连接状态锁外等待，登记与关闭仍由单连接状态锁协调。
+            boolean joined = roomSubscriptions.join(binding.roomId(), socket, pending);
             if (!joined) {
                 closeConnection(pending, CloseStatus.GOING_AWAY);
                 return;
             }
             // 绑定来自服务端 Ticket 记录，后续广播可读取此可信属性。
             socket.getAttributes().put(BINDING_ATTRIBUTE, binding);
-            // 本机登记完成；跨实例订阅与广播尚未接入，暂不发送 ready。
+            // 仅在 Redis 订阅确认且本机登记完成后回复。
             String payload = "{\"type\":\"authenticated\",\"roomId\":\"" + binding.roomId() + "\"}";
             socket.sendMessage(new TextMessage(payload));
         } catch (JacksonException | RoomTicketFailure failure) {
@@ -207,7 +206,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     /** 将已登记连接从所属房间移除；登记前断开的连接不需要处理。 */
     private void removeFromRoom(PendingConnection pending) {
         java.util.UUID roomId = pending.roomId();
-        if (roomId != null) roomConnections.leave(roomId, pending.socket().getId());
+        if (roomId != null) roomSubscriptions.leave(roomId, pending.socket().getId());
     }
 
     /**

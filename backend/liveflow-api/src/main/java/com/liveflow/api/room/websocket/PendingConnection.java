@@ -19,9 +19,9 @@ public final class PendingConnection {
     private enum State {
         /** 已握手，等待认证首帧。 */
         WAITING,
-        /** 已开始处理首帧，Ticket 正在兑换。 */
+        /** 已开始处理认证首帧。 */
         AUTHENTICATING,
-        /** Ticket 已通过检查，但不代表已经加入房间广播集合。 */
+        /** 已通过身份检查，但不代表已经加入房间广播集合。 */
         AUTHENTICATED,
         /** 连接已结束，或超时 / 认证失败。 */
         CLOSED
@@ -81,7 +81,7 @@ public final class PendingConnection {
     }
 
     /**
-     * Ticket 兑换成功后尝试完成鉴权。
+     * 身份检查成功后尝试完成鉴权。
      * 即使超时线程尚未调度，也必须检查实际截止时间。
      * @return 仍在期限内且连接未关闭时为 true
      */
