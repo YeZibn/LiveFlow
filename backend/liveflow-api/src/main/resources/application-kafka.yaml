@@ -1,4 +1,4 @@
-# 启用 kafka profile 时加载客户端配置；当前尚未接入弹幕生产者或消费者。
+# 启用 kafka profile 时加载 Kafka 客户端配置。
 spring:
   kafka:
     # 宿主机使用映射端口；Compose 网络中的应用应使用 kafka-rebuild:19092。
@@ -12,6 +12,10 @@ spring:
       properties:
         # 避免同一 Producer 内部重试重复写入；不等于 HTTP 请求幂等。
         enable.idempotence: true
+    consumer:
+      # 字符串序列化与生产者一致；历史组位点策略由专用监听器设置。
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
 
 liveflow:
   room:
@@ -19,3 +23,5 @@ liveflow:
       kafka:
         # 本地显式创建的弹幕主题，后续生产者读取该配置。
         accepted-topic: ${LIVEFLOW_KAFKA_ACCEPTED_TOPIC:liveflow.room-messages.accepted}
+        # 历史组独立于未来的广播消费组。
+        history-group-id: ${LIVEFLOW_KAFKA_HISTORY_GROUP:liveflow-room-message-history}
