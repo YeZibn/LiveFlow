@@ -6,26 +6,25 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
-import org.springframework.web.socket.WebSocketSession;
 
 /** 当前实例的房间连接集合，不包含其他实例的连接，也不代表全局在线人数。 */
 @Component
 @Profile("mysql & redis")
 public class RoomConnections {
     /** 房间 ID →（连接 ID → 本机连接）。 */
-    private final ConcurrentMap<UUID, ConcurrentMap<String, WebSocketSession>> rooms = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, ConcurrentMap<String, WebSocketConnection>> rooms = new ConcurrentHashMap<>();
 
     /**
      * 登记已鉴权连接。相同房间的加入和移除通过外层 compute 协调，
      * 避免最后一个连接离开时误删刚加入的连接。
      * @param roomId 服务端确认的房间 ID
-     * @param socket 本实例的 WebSocket 连接
+     * @param connection 本实例的 WebSocket 连接对象
      */
-    public void join(UUID roomId, WebSocketSession socket) {
+    public void join(UUID roomId, WebSocketConnection connection) {
         rooms.compute(roomId, (key, members) -> {
-            ConcurrentMap<String, WebSocketSession> current = members;
+            ConcurrentMap<String, WebSocketConnection> current = members;
             if (current == null) current = new ConcurrentHashMap<>();
-            current.put(socket.getId(), socket);
+            current.put(connection.connectionId(), connection);
             return current;
         });
     }
@@ -48,8 +47,24 @@ public class RoomConnections {
      * @param roomId 房间 ID
      * @return 本机连接快照，无连接时为空列表
      */
-    public List<WebSocketSession> snapshot(UUID roomId) {
-        ConcurrentMap<String, WebSocketSession> members = rooms.get(roomId);
+    public List<WebSocketConnection> snapshot(UUID roomId) {
+        ConcurrentMap<String, WebSocketConnection> members = rooms.get(roomId);
         return members == null ? List.of() : List.copyOf(members.values());
     }
+
+    /**
+     * 将一条 Redis 房间消息投递给本实例该房间的连接队列。
+     * 未 READY 或已经关闭的连接会自行丢弃；不执行 WebSocket 网络发送。
+     * @param roomId Redis 频道对应的房间 ID
+     * @param payload Redis 中的一条弹幕 JSON
+     */
+    public void offerToRoom(UUID roomId, String payload) {
+        java.util.Objects.requireNonNull(roomId, "房间 ID 不能为空");
+        java.util.Objects.requireNonNull(payload, "房间消息不能为空");
+        for (WebSocketConnection connection : snapshot(roomId)) {
+            // 快照生成后连接仍可能关闭，连接对象会再次检查自身状态。
+            connection.offerMessage(payload);
+        }
+    }
+
 }

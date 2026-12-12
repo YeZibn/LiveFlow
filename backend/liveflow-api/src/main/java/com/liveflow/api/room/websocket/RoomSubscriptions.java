@@ -20,7 +20,6 @@ import org.springframework.data.redis.connection.SubscriptionListener;
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.stereotype.Component;
-import org.springframework.web.socket.WebSocketSession;
 
 /**
  * 本实例的房间 Redis 订阅管理组件。
@@ -125,26 +124,23 @@ public class RoomSubscriptions {
      * 当前连接复用已有监听器。
      *
      * <p>订阅等待期间连接可能已经关闭。
-     * {@link PendingConnection#joinIfAuthenticated(UUID, Runnable)}
+     * {@link WebSocketConnection#joinIfAuthenticated(UUID, Runnable)}
      * 会再次检查连接状态；关闭的连接不会被登记。
      *
      * <p>同一房间的加入和离开使用同一把分段锁协调。
      *
      * @param roomId 服务端 Ticket 绑定的房间 ID
-     * @param socket 当前 WebSocket 连接
-     * @param pending 当前连接的认证和关闭状态
+     * @param connection 当前 WebSocket 连接对象
      * @return 连接成功登记到房间时返回 {@code true}；
      *         连接已经结束或已登记时返回 {@code false}
      * @throws IllegalStateException Redis 订阅失败或等待超时
      */
     public boolean join(
             UUID roomId,
-            WebSocketSession socket,
-            PendingConnection pending
+            WebSocketConnection connection
     ) {
         Objects.requireNonNull(roomId, "房间 ID 不能为空");
-        Objects.requireNonNull(socket, "WebSocket 连接不能为空");
-        Objects.requireNonNull(pending, "连接状态不能为空");
+        Objects.requireNonNull(connection, "WebSocket 连接不能为空");
 
         synchronized (roomLock(roomId)) {
             RoomListener listener = rooms.get(roomId);
@@ -159,12 +155,12 @@ public class RoomSubscriptions {
             }
 
             /*
-             * 登记与连接关闭使用 PendingConnection 自己的锁协调。
+             * 登记与连接关闭使用 WebSocketConnection 自己的锁协调。
              * 回调只修改本机内存集合，不执行 Redis 或网络操作。
              */
-            boolean joined = pending.joinIfAuthenticated(
+            boolean joined = connection.joinIfAuthenticated(
                     roomId,
-                    () -> connections.join(roomId, socket)
+                    () -> connections.join(roomId, connection)
             );
 
             /*
@@ -246,7 +242,9 @@ public class RoomSubscriptions {
         );
 
         RoomListener listener = new RoomListener(
-                topic.getTopic()
+                roomId,
+                topic.getTopic(),
+                connections
         );
 
         /*
@@ -380,14 +378,18 @@ public class RoomSubscriptions {
      *
      * <p>负责接收该房间频道的订阅确认回调。
      *
-     * <p>当前阶段尚未接入弹幕广播，
-     * 因此收到 Redis 消息后暂不向 WebSocket 转发。
+     * <p>收到 Redis 消息后投递到本实例房间连接队列，
+     * 当前阶段不执行 WebSocket 网络发送。
      */
     private static final class RoomListener
             implements MessageListener, SubscriptionListener {
 
+        /** 当前监听器所属的房间 ID。 */
+        private final UUID roomId;
         /** 当前监听器对应的房间频道名称。 */
         private final String channel;
+        /** 本实例的房间连接集合。 */
+        private final RoomConnections connections;
 
         /**
          * Redis 订阅确认信号。
@@ -401,10 +403,14 @@ public class RoomSubscriptions {
         /**
          * 创建房间监听器。
          *
+         * @param roomId 当前房间 ID
          * @param channel 当前房间对应的 Redis 频道名称
+         * @param connections 本实例的房间连接集合
          */
-        private RoomListener(String channel) {
+        private RoomListener(UUID roomId, String channel, RoomConnections connections) {
+            this.roomId = roomId;
             this.channel = channel;
+            this.connections = connections;
         }
 
         /**
@@ -431,8 +437,8 @@ public class RoomSubscriptions {
         /**
          * 接收房间频道的 Redis 消息。
          *
-         * <p>本阶段只建立和维护订阅，
-         * 弹幕转发将在后续广播链路中接入。
+         * <p>消息以 UTF-8 还原并投递到本机房间连接队列；
+         * 未 READY 或已关闭的连接不会入队。
          *
          * @param message Redis 发布的消息
          * @param pattern 匹配的模式；直接频道订阅时通常为空
@@ -442,7 +448,7 @@ public class RoomSubscriptions {
                 Message message,
                 byte[] pattern
         ) {
-            // 当前阶段不向 WebSocket 转发弹幕。
+            connections.offerToRoom(roomId, new String(message.getBody(), StandardCharsets.UTF_8));
         }
     }
 }

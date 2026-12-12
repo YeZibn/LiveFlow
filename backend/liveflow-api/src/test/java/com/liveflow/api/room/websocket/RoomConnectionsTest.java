@@ -12,9 +12,46 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.socket.WebSocketSession;
+import tools.jackson.databind.json.JsonMapper;
 
 /** 验证本机房间集合的并发登记与关闭清理。 */
 class RoomConnectionsTest {
+    @Test
+    void dispatchesOnlyToReadyConnectionsInTargetRoom() throws Exception {
+        RoomConnections rooms = new RoomConnections();
+        UUID firstRoom = UUID.randomUUID();
+        UUID secondRoom = UUID.randomUUID();
+        java.util.concurrent.BlockingQueue<String> sent = new java.util.concurrent.LinkedBlockingQueue<>();
+        WebSocketSession readySocket = (WebSocketSession) Proxy.newProxyInstance(WebSocketSession.class.getClassLoader(),
+                new Class<?>[] {WebSocketSession.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getId")) return "ready";
+                    if (method.getName().equals("isOpen")) return true;
+                    if (method.getName().equals("sendMessage")) { sent.add(((org.springframework.web.socket.TextMessage) args[0]).getPayload()); return null; }
+                    return null;
+                });
+        WebSocketConnection ready = connection(readySocket);
+        WebSocketConnection notReady = connection(socket("not-ready"));
+        WebSocketConnection otherRoom = connection(socket("other"));
+        for (WebSocketConnection connection : java.util.List.of(ready, notReady, otherRoom)) {
+            assertTrue(connection.tryBeginAuthentication());
+            assertTrue(connection.tryCompleteAuthentication());
+        }
+        assertTrue(ready.joinIfAuthenticated(firstRoom, () -> rooms.join(firstRoom, ready)));
+        assertTrue(notReady.joinIfAuthenticated(firstRoom, () -> rooms.join(firstRoom, notReady)));
+        assertTrue(otherRoom.joinIfAuthenticated(secondRoom, () -> rooms.join(secondRoom, otherRoom)));
+        assertTrue(ready.markReady());
+        assertTrue(otherRoom.markReady());
+        rooms.offerToRoom(firstRoom, "{\"content\":\"message\"}");
+        assertEquals("message", JsonMapper.builder().build().readTree(sent.poll(2, TimeUnit.SECONDS)).get("messages").get(0).get("content").asString());
+        assertTrue(notReady.messageSnapshot().isEmpty());
+        assertTrue(otherRoom.messageSnapshot().isEmpty());
+        ready.markClosed();
+        rooms.offerToRoom(firstRoom, "late");
+        assertTrue(ready.messageSnapshot().isEmpty());
+        otherRoom.markClosed();
+        notReady.markClosed();
+    }
+
     @Test
     void groupsConnectionsAndRemovesOnlyTheClosedConnection() {
         RoomConnections rooms = new RoomConnections();
@@ -23,18 +60,20 @@ class RoomConnectionsTest {
         WebSocketSession first = socket("first");
         WebSocketSession second = socket("second");
         WebSocketSession third = socket("third");
-        rooms.join(firstRoom, first);
-        rooms.join(firstRoom, second);
-        rooms.join(secondRoom, third);
+        rooms.join(firstRoom, connection(first));
+        WebSocketConnection secondConnection = connection(second);
+        rooms.join(firstRoom, secondConnection);
+        WebSocketConnection thirdConnection = connection(third);
+        rooms.join(secondRoom, thirdConnection);
         assertEquals(2, rooms.snapshot(firstRoom).size());
         assertEquals(1, rooms.snapshot(secondRoom).size());
         assertThrows(UnsupportedOperationException.class, () -> rooms.snapshot(firstRoom).clear());
         rooms.leave(firstRoom, "first");
         rooms.leave(firstRoom, "first");
-        assertEquals(second, rooms.snapshot(firstRoom).getFirst());
+        assertEquals(secondConnection, rooms.snapshot(firstRoom).getFirst());
         rooms.leave(firstRoom, "second");
         assertTrue(rooms.snapshot(firstRoom).isEmpty());
-        assertEquals(third, rooms.snapshot(secondRoom).getFirst());
+        assertEquals(thirdConnection, rooms.snapshot(secondRoom).getFirst());
     }
 
     @Test
@@ -46,15 +85,15 @@ class RoomConnectionsTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             for (int i = 0; i < 500; i++) {
-                rooms.join(room, oldSocket);
+                rooms.join(room, connection(oldSocket));
                 CountDownLatch start = new CountDownLatch(1);
                 Future<?> leaving = executor.submit(() -> { await(start); rooms.leave(room, "old"); });
-                Future<?> joining = executor.submit(() -> { await(start); rooms.join(room, newSocket); });
+                Future<?> joining = executor.submit(() -> { await(start); rooms.join(room, connection(newSocket)); });
                 start.countDown();
                 leaving.get(2, TimeUnit.SECONDS);
                 joining.get(2, TimeUnit.SECONDS);
                 assertEquals(1, rooms.snapshot(room).size());
-                assertEquals("new", rooms.snapshot(room).getFirst().getId());
+                assertEquals("new", rooms.snapshot(room).getFirst().connectionId());
                 rooms.leave(room, "new");
             }
         } finally {
@@ -70,13 +109,13 @@ class RoomConnectionsTest {
         try {
             for (int i = 0; i < 500; i++) {
                 WebSocketSession socket = socket("connection-" + i);
-                PendingConnection pending = new PendingConnection(socket, Duration.ofSeconds(10), ignored -> {});
+                WebSocketConnection pending = new WebSocketConnection(socket, Duration.ofSeconds(10), 100, JsonMapper.builder().build(), 30, Duration.ofMillis(30), ignored -> {}, ignored -> {});
                 assertTrue(pending.tryBeginAuthentication());
                 assertTrue(pending.tryCompleteAuthentication());
                 CountDownLatch start = new CountDownLatch(1);
                 Future<?> join = executor.submit(() -> {
                     await(start);
-                    pending.joinIfAuthenticated(room, () -> rooms.join(room, socket));
+                    pending.joinIfAuthenticated(room, () -> rooms.join(room, pending));
                 });
                 Future<?> close = executor.submit(() -> {
                     await(start);
@@ -92,6 +131,10 @@ class RoomConnectionsTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    private static WebSocketConnection connection(WebSocketSession socket) {
+        return new WebSocketConnection(socket, Duration.ofSeconds(10), 100, JsonMapper.builder().build(), 30, Duration.ofMillis(30), ignored -> {}, ignored -> {});
     }
 
     private static void await(CountDownLatch latch) {

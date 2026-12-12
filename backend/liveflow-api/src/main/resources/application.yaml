@@ -2,6 +2,13 @@ spring:
   application:
     name: liveflow
 liveflow:
+  room:
+    websocket:
+      # 单连接待发队列容量；满时逐条丢弃最旧消息。
+      queue-capacity: ${LIVEFLOW_WS_QUEUE_CAPACITY:100}
+      # 单帧最多合并的弹幕数和空队列收到第一条后的最长等待时间。
+      batch-max-messages: ${LIVEFLOW_WS_BATCH_MAX_MESSAGES:30}
+      batch-max-wait-ms: ${LIVEFLOW_WS_BATCH_MAX_WAIT_MS:30}
   auth:
     # 多个可信前端来源使用英文逗号分隔；空值表示不允许跨源浏览器访问。
     allowed-origins: ${LIVEFLOW_AUTH_ALLOWED_ORIGINS:}

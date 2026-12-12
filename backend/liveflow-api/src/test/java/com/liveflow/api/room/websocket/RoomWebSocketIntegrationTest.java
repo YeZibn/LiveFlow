@@ -67,13 +67,22 @@ class RoomWebSocketIntegrationTest {
                 WebSocket socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
                         .buildAsync(uri, first).get(5, TimeUnit.SECONDS);
                 socket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
-                var authenticated = json.readTree(first.text.get(5, TimeUnit.SECONDS));
+                var authenticated = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
                 assertEquals("authenticated", authenticated.get("type").asString());
                 assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
                 assertEquals(1, connections.snapshot(room.roomId()).size());
+                WebSocketConnection connectionState = connections.snapshot(room.roomId()).getFirst();
+                long readyDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
+                while (!connectionState.isReady() && System.nanoTime() < readyDeadline) Thread.sleep(10);
+                assertTrue(connectionState.isReady());
                 byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
                 try (var connection = redis.getConnection()) {
-                    assertEquals(1L, connection.publish(channel, new byte[0]));
+                    String message = "{\"messageId\":\"test\",\"content\":\"测试弹幕\"}";
+                    assertEquals(1L, connection.publish(channel, message.getBytes(StandardCharsets.UTF_8)));
+                    var frame = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
+                    assertEquals("messages", frame.get("type").asString());
+                    assertEquals(1, frame.get("messages").size());
+                    assertEquals(json.readTree(message), frame.get("messages").get(0));
                     socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
                     first.closed.get(5, TimeUnit.SECONDS);
                     long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
@@ -85,6 +94,8 @@ class RoomWebSocketIntegrationTest {
                             && System.nanoTime() < deadline);
                     assertEquals(0L, subscribers);
                     assertTrue(connections.snapshot(room.roomId()).isEmpty());
+                    assertTrue(connectionState.messageSnapshot().isEmpty());
+                    assertFalse(connectionState.offerMessage("late"));
                 }
 
                 Listener replay = new Listener();
@@ -100,13 +111,13 @@ class RoomWebSocketIntegrationTest {
     }
 
     private static final class Listener implements WebSocket.Listener {
-        private final CompletableFuture<String> text = new CompletableFuture<>();
+        private final java.util.concurrent.BlockingQueue<String> text = new java.util.concurrent.LinkedBlockingQueue<>();
         private final CompletableFuture<Integer> closed = new CompletableFuture<>();
         private final StringBuilder buffer = new StringBuilder();
         @Override public void onOpen(WebSocket socket) { socket.request(1); }
         @Override public CompletionStage<?> onText(WebSocket socket, CharSequence data, boolean last) {
             buffer.append(data);
-            if (last) text.complete(buffer.toString());
+            if (last) { text.add(buffer.toString()); buffer.setLength(0); }
             socket.request(1);
             return null;
         }
@@ -115,7 +126,6 @@ class RoomWebSocketIntegrationTest {
             return null;
         }
         @Override public void onError(WebSocket socket, Throwable error) {
-            text.completeExceptionally(error);
             closed.completeExceptionally(error);
         }
     }
