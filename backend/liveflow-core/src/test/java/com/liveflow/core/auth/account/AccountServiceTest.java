@@ -1,18 +1,17 @@
 package com.liveflow.core.auth.account;
 
-import com.liveflow.core.auth.account.model.UserAccount;
-import com.liveflow.core.auth.account.model.Username;
-import com.liveflow.core.auth.account.service.AccountService;
-import com.liveflow.core.auth.account.policy.PasswordPolicy;
-import com.liveflow.core.auth.account.persistence.UserRepository;
-import com.liveflow.core.auth.account.security.PasswordHasher;
-import com.liveflow.core.auth.account.exception.AccountFailure;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.util.Optional;
+import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.account.model.UserAccount;
+import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.policy.PasswordPolicy;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.service.AccountService;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
@@ -54,7 +53,7 @@ class AccountServiceTest {
 
     @Test
     void absentAccountStillChecksAPasswordHash() {
-        var unavailable = new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);
+        AccountFailure unavailable = new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);
         UserRepository users = new UserRepository() {
             @Override
             public UserAccount insert(Username username, String passwordHash) {
@@ -62,22 +61,22 @@ class AccountServiceTest {
             }
 
             @Override
-            public Optional<Credentials> findCredentials(Username username) {
+            public Credentials findCredentials(Username username) {
                 return switch (username.value()) {
-                    case "Missing" -> Optional.empty();
+                    case "Missing" -> null;
                     case "Offline" -> throw unavailable;
-                    default -> Optional.of(new Credentials(new UserAccount(42, username), "stored-hash"));
+                    default -> new Credentials(new UserAccount(42, username), "stored-hash");
                 };
             }
         };
-        var passwords = new RecordingHasher();
-        var accounts = new AccountService(users, passwords);
+        RecordingHasher passwords = new RecordingHasher();
+        AccountService accounts = new AccountService(users, passwords);
 
-        var missing = assertThrows(AccountFailure.class, () -> accounts.verifyCredentials("Missing", "attempt"));
+        AccountFailure missing = assertThrows(AccountFailure.class, () -> accounts.verifyCredentials("Missing", "attempt"));
         assertEquals(AccountFailure.Code.INVALID_CREDENTIALS, missing.code());
         assertEquals("placeholder-hash", passwords.checkedHash);
 
-        var wrong = assertThrows(AccountFailure.class, () -> accounts.verifyCredentials("Alice", "attempt"));
+        AccountFailure wrong = assertThrows(AccountFailure.class, () -> accounts.verifyCredentials("Alice", "attempt"));
         assertEquals(missing.code(), wrong.code());
         assertEquals("stored-hash", passwords.checkedHash);
 

@@ -8,6 +8,7 @@ import com.liveflow.core.auth.account.service.AccountService;
 import com.liveflow.core.auth.session.service.SessionService;
 import com.liveflow.core.room.model.Room;
 import com.liveflow.core.room.service.RoomService;
+
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -19,13 +20,16 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 使用真实 HTTP、WebSocket、MySQL 和 Redis 验证 Ticket 与订阅链路。 */
@@ -57,8 +61,8 @@ class RoomWebSocketIntegrationTest {
                         .POST(HttpRequest.BodyPublishers.noBody()).build();
                 HttpResponse<String> issueResponse = client.send(issueRequest, HttpResponse.BodyHandlers.ofString());
                 assertEquals(200, issueResponse.statusCode());
-                assertEquals("no-store", issueResponse.headers().firstValue("Cache-Control").orElseThrow());
-                var body = json.readTree(issueResponse.body());
+                assertEquals(java.util.List.of("no-store"), issueResponse.headers().allValues("Cache-Control"));
+                JsonNode body = json.readTree(issueResponse.body());
                 String ticket = body.get("ticket").asString();
                 assertEquals(30, body.get("expiresInSeconds").asInt());
 
@@ -67,7 +71,7 @@ class RoomWebSocketIntegrationTest {
                 WebSocket socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
                         .buildAsync(uri, first).get(5, TimeUnit.SECONDS);
                 socket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
-                var authenticated = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
+                JsonNode authenticated = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
                 assertEquals("authenticated", authenticated.get("type").asString());
                 assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
                 assertEquals(1, connections.snapshot(room.roomId()).size());
@@ -76,10 +80,10 @@ class RoomWebSocketIntegrationTest {
                 while (!connectionState.isReady() && System.nanoTime() < readyDeadline) Thread.sleep(10);
                 assertTrue(connectionState.isReady());
                 byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
-                try (var connection = redis.getConnection()) {
+                try (RedisConnection connection = redis.getConnection()) {
                     String message = "{\"messageId\":\"test\",\"content\":\"测试弹幕\"}";
                     assertEquals(1L, connection.publish(channel, message.getBytes(StandardCharsets.UTF_8)));
-                    var frame = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
+                    JsonNode frame = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
                     assertEquals("messages", frame.get("type").asString());
                     assertEquals(1, frame.get("messages").size());
                     assertEquals(json.readTree(message), frame.get("messages").get(0));

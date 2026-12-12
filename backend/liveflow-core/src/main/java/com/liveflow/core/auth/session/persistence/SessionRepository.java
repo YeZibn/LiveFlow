@@ -3,7 +3,6 @@ package com.liveflow.core.auth.session.persistence;
 import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.auth.session.exception.SessionStorageException;
 
-import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -28,10 +27,10 @@ public interface SessionRepository {
      * 根据账号 ID 读取当前会话，不延长会话的绝对截止时间。
      *
      * @param userId 正数账号 ID
-     * @return 当前会话不存在时返回空结果
+     * @return 当前会话；不存在时返回 null
      * @throws SessionStorageException 无法读取或解析会话
      */
-    Optional<LoginSession> findCurrent(long userId);
+    LoginSession findCurrent(long userId);
 
     /**
      * 在目标会话仍是当前会话时删除它。

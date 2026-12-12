@@ -4,8 +4,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 
 /** 验证单连接队列的淘汰、合批等待和关闭唤醒。 */
@@ -15,7 +18,7 @@ class WebSocketMessageQueueTest {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
         for (String value : List.of("1", "2", "3", "4", "5")) assertTrue(queue.offer(value));
         assertEquals(List.of("3", "4", "5"), queue.snapshot());
-        try (var executor = Executors.newSingleThreadExecutor()) {
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             assertEquals(List.of("3", "4"), executor.submit(() -> queue.takeBatch(2, Duration.ofSeconds(5))).get(1, TimeUnit.SECONDS));
             assertEquals(List.of("5"), queue.snapshot());
         }
@@ -27,15 +30,15 @@ class WebSocketMessageQueueTest {
     @Test
     void waitsForFirstMessageThenFlushesOnCountOrTimeout() throws Exception {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(10);
-        try (var executor = Executors.newSingleThreadExecutor()) {
-            var fullBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<List<String>> fullBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
             Thread.sleep(40);
             queue.offer("1");
             queue.offer("2");
             assertFalse(fullBatch.isDone());
             queue.offer("3");
             assertEquals(List.of("1", "2", "3"), fullBatch.get(1, TimeUnit.SECONDS));
-            var timeoutBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofMillis(80)));
+            Future<List<String>> timeoutBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofMillis(80)));
             Thread.sleep(40);
             long start = System.nanoTime();
             queue.offer("4");
@@ -47,8 +50,8 @@ class WebSocketMessageQueueTest {
     @Test
     void closeWakesWaitingConsumerAndClearsPendingMessages() throws Exception {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
-        try (var executor = Executors.newSingleThreadExecutor()) {
-            var waiting = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<List<String>> waiting = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
             Thread.sleep(40);
             queue.offer("pending");
             queue.close();

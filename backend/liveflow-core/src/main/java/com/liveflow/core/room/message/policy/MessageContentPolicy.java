@@ -17,9 +17,7 @@ public final class MessageContentPolicy {
      */
     public static String normalize(String rawContent) {
         // 先检查原文，避免清理首尾空白时掩盖换行等控制字符。
-        if (rawContent == null || rawContent.codePoints().anyMatch(point -> Character.isISOControl(point)
-                || point == 0x2028 || point == 0x2029
-                || (point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE))) {
+        if (rawContent == null || containsInvalidCharacter(rawContent)) {
             throw new RoomMessageFailure(RoomMessageFailure.Code.INVALID_CONTENT);
         }
         String content = EDGE_WHITESPACE.matcher(rawContent).replaceAll("");
@@ -29,5 +27,19 @@ public final class MessageContentPolicy {
             throw new RoomMessageFailure(RoomMessageFailure.Code.INVALID_CONTENT);
         }
         return content;
+    }
+
+    /** 按 Unicode 码点检查控制字符、行分隔符和未配对的代理项。 */
+    private static boolean containsInvalidCharacter(String content) {
+        for (int index = 0; index < content.length();) {
+            int codePoint = content.codePointAt(index);
+            if (Character.isISOControl(codePoint)
+                    || codePoint == 0x2028 || codePoint == 0x2029
+                    || (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE)) {
+                return true;
+            }
+            index += Character.charCount(codePoint);
+        }
+        return false;
     }
 }

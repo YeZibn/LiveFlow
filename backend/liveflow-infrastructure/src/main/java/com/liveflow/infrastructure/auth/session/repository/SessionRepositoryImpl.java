@@ -5,7 +5,6 @@ import com.liveflow.core.auth.session.exception.SessionStorageException;
 import com.liveflow.core.auth.session.persistence.SessionRepository;
 import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 import org.springframework.context.annotation.Profile;
 import com.liveflow.infrastructure.auth.session.dao.SessionRedis;
@@ -38,9 +37,12 @@ public class SessionRepositoryImpl implements SessionRepository {
     @Override
     public void replace(LoginSession session) {
         try {
-            Long result = sessionRedis.replace(sessionKey(session.userId()),
-                    session.sessionId().toString(), session.credentialHash(),
-                    Long.toString(session.expiresAt().toEpochMilli()), session.csrfToken());
+            String key = sessionKey(session.userId());
+            String sessionId = session.sessionId().toString();
+            String credentialHash = session.credentialHash();
+            String expiresAtMillis = Long.toString(session.expiresAt().toEpochMilli());
+            String csrfToken = session.csrfToken();
+            Long result = sessionRedis.replace(key, sessionId, credentialHash, expiresAtMillis, csrfToken);
             // 结果为 0 包括待写会话已过期；空结果也无法证明写入成功。
             if (!Long.valueOf(1).equals(result)) {
                 throw new SessionStorageException("无法确认会话写入结果");
@@ -53,26 +55,41 @@ public class SessionRepositoryImpl implements SessionRepository {
     /**
      * 读取当前会话，不刷新 Redis 的过期时间。
      * @param userId 正数账号 ID
-     * @return 所有字段均不存在时返回空结果，否则返回还原的会话
+     * @return 所有字段均不存在时返回 null，否则返回还原的会话
      * @throws SessionStorageException Redis 不可用或会话字段不完整、格式无效
      */
     @Override
-    public Optional<LoginSession> findCurrent(long userId) {
+    public LoginSession findCurrent(long userId) {
         try {
-            List<Object> values = sessionRedis.read(sessionKey(userId),
-                    List.of("sessionId", "credentialHash", "expiresAtMs", "csrfToken"));
+            String key = sessionKey(userId);
+            List<Object> fieldNames = List.of("sessionId", "credentialHash", "expiresAtMs", "csrfToken");
+            List<Object> fieldValues = sessionRedis.read(key, fieldNames);
             // 全部字段缺失视为会话不存在；部分缺失意味着记录不完整。
-            if (values.stream().allMatch(value -> value == null)) {
-                return Optional.empty();
+            boolean allFieldsMissing = true;
+            boolean hasMissingField = false;
+            for (Object fieldValue : fieldValues) {
+                if (fieldValue == null) {
+                    hasMissingField = true;
+                } else {
+                    allFieldsMissing = false;
+                }
             }
-            if (values.stream().anyMatch(value -> value == null)) {
+            if (allFieldsMissing) {
+                return null;
+            }
+            if (hasMissingField) {
                 throw new SessionStorageException("认证会话数据不完整");
             }
             try {
                 // 字段按 multiGet 请求的顺序返回，毫秒时间戳还原为绝对时间。
-                return Optional.of(new LoginSession(userId, UUID.fromString((String) values.get(0)),
-                        (String) values.get(1), (String) values.get(3),
-                        Instant.ofEpochMilli(Long.parseLong((String) values.get(2)))));
+                String sessionIdText = (String) fieldValues.get(0);
+                UUID sessionId = UUID.fromString(sessionIdText);
+                String credentialHash = (String) fieldValues.get(1);
+                String csrfToken = (String) fieldValues.get(3);
+                String expiresAtText = (String) fieldValues.get(2);
+                long expiresAtMillis = Long.parseLong(expiresAtText);
+                Instant expiresAt = Instant.ofEpochMilli(expiresAtMillis);
+                return new LoginSession(userId, sessionId, credentialHash, csrfToken, expiresAt);
             } catch (IllegalArgumentException | ClassCastException failure) {
                 throw new SessionStorageException("认证会话数据格式无效", failure);
             }
@@ -92,8 +109,9 @@ public class SessionRepositoryImpl implements SessionRepository {
     @Override
     public boolean revokeIfCurrent(long userId, UUID sessionId, String credentialHash) {
         try {
-            Long result = sessionRedis.revoke(sessionKey(userId),
-                    sessionId.toString(), credentialHash);
+            String key = sessionKey(userId);
+            String sessionIdText = sessionId.toString();
+            Long result = sessionRedis.revoke(key, sessionIdText, credentialHash);
             if (result == null || (result != 0 && result != 1)) {
                 throw new SessionStorageException("无法确认会话删除结果");
             }

@@ -61,7 +61,9 @@ public final class WebSocketMessageSender {
         try {
             while (true) {
                 List<String> batch = queue.takeBatch(maxBatchMessages, maxBatchWait);
-                if (batch.isEmpty()) return;
+                if (batch.isEmpty()) {
+                    return;
+                }
                 String payload = buildFrame(batch);
                 if (payload == null) continue;
                 if (!socket.isOpen()) throw new IOException("WebSocket 已关闭");
@@ -93,6 +95,9 @@ public final class WebSocketMessageSender {
                 log.warn("跳过格式无效的 WebSocket 弹幕");
             }
         }
-        return messages.isEmpty() ? null : json.writeValueAsString(frame);
+        if (messages.isEmpty()) {
+            return null;
+        }
+        return json.writeValueAsString(frame);
     }
 }

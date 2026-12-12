@@ -33,17 +33,17 @@ public class RoomRepositoryImpl implements RoomRepository {
     @Override
     @Transactional
     public Room create(UUID roomId, long ownerUserId, String title) {
-        RoomMapper.NewRoom row = new RoomMapper.NewRoom(roomId.toString(), ownerUserId, title);
+        RoomMapper.NewRoom newRoom = new RoomMapper.NewRoom(roomId.toString(), ownerUserId, title);
         try {
-            int inserted = roomMapper.insert(row);
-            if (inserted != 1 || row.id() == null) {
+            int insertedRows = roomMapper.insert(newRoom);
+            if (insertedRows != 1 || newRoom.id() == null) {
                 throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
             }
-            RoomMapper.StoredRoom stored = roomMapper.findById(row.id());
-            if (stored == null) {
+            RoomMapper.StoredRoom storedRoom = roomMapper.findById(newRoom.id());
+            if (storedRoom == null) {
                 throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
             }
-            return toRoom(stored);
+            return toRoom(storedRoom);
         } catch (DuplicateKeyException failure) {
             // 仅将明确识别的索引冲突转换为对应业务错误。
             throw translateDuplicateKey(failure);
@@ -56,8 +56,11 @@ public class RoomRepositoryImpl implements RoomRepository {
     @Override
     public Room findByRoomId(UUID roomId) {
         try {
-            RoomMapper.StoredRoom stored = roomMapper.findByRoomId(roomId.toString());
-            return stored == null ? null : toRoom(stored);
+            RoomMapper.StoredRoom storedRoom = roomMapper.findByRoomId(roomId.toString());
+            if (storedRoom == null) {
+                return null;
+            }
+            return toRoom(storedRoom);
         } catch (DataAccessException failure) {
             throw new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
         }
@@ -79,8 +82,12 @@ public class RoomRepositoryImpl implements RoomRepository {
         if (cause instanceof SQLException sqlException && sqlException.getErrorCode() == MYSQL_DUPLICATE_ENTRY
                 && sqlException.getMessage() != null) {
             String message = sqlException.getMessage();
-            if (OWNER_INDEX.matcher(message).find()) return new RoomFailure(RoomFailure.Code.ROOM_ALREADY_EXISTS);
-            if (ROOM_ID_INDEX.matcher(message).find()) return new RoomFailure(RoomFailure.Code.ROOM_ID_CONFLICT);
+            if (OWNER_INDEX.matcher(message).find()) {
+                return new RoomFailure(RoomFailure.Code.ROOM_ALREADY_EXISTS);
+            }
+            if (ROOM_ID_INDEX.matcher(message).find()) {
+                return new RoomFailure(RoomFailure.Code.ROOM_ID_CONFLICT);
+            }
         }
         return new RoomFailure(RoomFailure.Code.STORAGE_UNAVAILABLE);
     }

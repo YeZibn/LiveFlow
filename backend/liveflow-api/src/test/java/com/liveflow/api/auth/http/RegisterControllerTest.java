@@ -1,24 +1,25 @@
 package com.liveflow.api.auth.http;
 
-import com.liveflow.api.auth.controller.RegisterController;
-import com.liveflow.api.auth.filter.AuthRequestFilter;
-
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
+import com.liveflow.api.auth.controller.RegisterController;
+import com.liveflow.api.auth.filter.AuthRequestFilter;
 import com.liveflow.core.auth.account.exception.AccountFailure;
-import com.liveflow.core.auth.captcha.service.CaptchaService;
-import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
-import com.liveflow.core.auth.account.service.AccountService;
-import com.liveflow.core.auth.account.security.PasswordHasher;
 import com.liveflow.core.auth.account.model.UserAccount;
-import com.liveflow.core.auth.account.persistence.UserRepository;
 import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.service.AccountService;
+import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
+import com.liveflow.core.auth.captcha.service.CaptchaService;
+
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Optional;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -32,7 +33,7 @@ class RegisterControllerTest {
 
     @Test
     void createsAccountAndRejectsDuplicate() throws Exception {
-        var created = submit("Alice_01", "ExamplePass1!");
+        MockHttpServletResponse created = submit("Alice_01", "ExamplePass1!");
         assertEquals(201, created.getStatus());
         assertTrue(created.getContentAsString().contains("Alice_01"));
         assertTrue(created.getContentAsString().contains("\"userId\":1"));
@@ -41,26 +42,26 @@ class RegisterControllerTest {
         assertEquals("no-store", created.getHeader(HttpHeaders.CACHE_CONTROL));
         assertEquals("hash:ExamplePass1!", accounts.hashes.get("Alice_01"));
 
-        var duplicate = submit("Alice_01", "ExamplePass1!");
+        MockHttpServletResponse duplicate = submit("Alice_01", "ExamplePass1!");
         assertEquals(409, duplicate.getStatus());
         assertTrue(duplicate.getContentAsString().contains("USERNAME_ALREADY_EXISTS"));
     }
 
     @Test
     void invalidInputAndStorageFailureHaveDistinctResponses() throws Exception {
-        var invalid = submit("ab", "ExamplePass1!");
+        MockHttpServletResponse invalid = submit("ab", "ExamplePass1!");
         assertEquals(400, invalid.getStatus());
         assertTrue(invalid.getContentAsString().contains("INVALID_REQUEST"));
         assertTrue(accounts.hashes.isEmpty());
         accounts.fail = true;
-        var unavailable = submit("Alice_01", "ExamplePass1!");
+        MockHttpServletResponse unavailable = submit("Alice_01", "ExamplePass1!");
         assertEquals(503, unavailable.getStatus());
         assertTrue(unavailable.getContentAsString().contains("STORAGE_UNAVAILABLE"));
     }
 
     @Test
     void rejectsRequestWithoutRequiredHeader() throws Exception {
-        var response = mvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
+        MockHttpServletResponse response = mvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
                 .contentType("application/json")
                 .content("{\"username\":\"Alice_01\",\"password\":\"ExamplePass1!\"}"))
                 .andReturn().getResponse();
@@ -86,7 +87,7 @@ class RegisterControllerTest {
             }
             return new UserAccount(hashes.size(), username);
         }
-        @Override public Optional<Credentials> findCredentials(Username username) { return Optional.empty(); }
+        @Override public Credentials findCredentials(Username username) { return null; }
     }
 
     /** 实际生产密码编码由基础设施层的 Argon2id 实现完成。 */

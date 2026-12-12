@@ -88,14 +88,18 @@ public final class WebSocketConnection {
 
     /** 登记后启动认证超时等待；连接已结束或已经启动时不再启动。 */
     public synchronized void startTimeout() {
-        if (state != State.WAITING || timeoutStarted) return;
+        if (state != State.WAITING || timeoutStarted) {
+            return;
+        }
         timeoutStarted = true;
         timeoutThread.start();
     }
 
     /** @return 首次收到认证首帧且未超时时为 true */
     public synchronized boolean tryBeginAuthentication() {
-        if (state != State.WAITING || isPastDeadline()) return false;
+        if (state != State.WAITING || isPastDeadline()) {
+            return false;
+        }
         state = State.AUTHENTICATING;
         return true;
     }
@@ -105,7 +109,9 @@ public final class WebSocketConnection {
      * @return 仍在期限内且连接未关闭时为 true
      */
     public synchronized boolean tryCompleteAuthentication() {
-        if (state != State.AUTHENTICATING || isPastDeadline()) return false;
+        if (state != State.AUTHENTICATING || isPastDeadline()) {
+            return false;
+        }
         state = State.AUTHENTICATED;
         timeoutThread.interrupt();
         return true;
@@ -121,7 +127,9 @@ public final class WebSocketConnection {
     public synchronized boolean joinIfAuthenticated(UUID roomId, Runnable registration) {
         Objects.requireNonNull(roomId, "房间 ID 不能为空");
         Objects.requireNonNull(registration, "房间登记动作不能为空");
-        if (state != State.AUTHENTICATED || this.roomId != null) return false;
+        if (state != State.AUTHENTICATED || this.roomId != null) {
+            return false;
+        }
         registration.run();
         this.roomId = roomId;
         return true;
@@ -133,7 +141,9 @@ public final class WebSocketConnection {
      * @return 成功进入 READY 为 true，状态不允许或尚未登记房间为 false
      */
     public synchronized boolean markReady() {
-        if (state != State.AUTHENTICATED || roomId == null) return false;
+        if (state != State.AUTHENTICATED || roomId == null) {
+            return false;
+        }
         state = State.READY;
         messageSender.start();
         return true;
@@ -147,7 +157,9 @@ public final class WebSocketConnection {
      */
     public synchronized boolean offerMessage(String payload) {
         Objects.requireNonNull(payload, "弹幕消息不能为空");
-        if (state != State.READY) return false;
+        if (state != State.READY) {
+            return false;
+        }
         return messageQueue.offer(payload);
     }
 
@@ -168,7 +180,9 @@ public final class WebSocketConnection {
      * @return 首次标记关闭为 true；之前已关闭为 false
      */
     public synchronized boolean markClosed() {
-        if (state == State.CLOSED) return false;
+        if (state == State.CLOSED) {
+            return false;
+        }
         state = State.CLOSED;
         messageQueue.close();
         if (Thread.currentThread() != timeoutThread) timeoutThread.interrupt();
@@ -189,7 +203,9 @@ public final class WebSocketConnection {
 
     /** 与认证完成和关闭使用同一把锁裁决；成功超时时清空队列。 */
     private synchronized boolean tryMarkTimedOut() {
-        if (state != State.WAITING && state != State.AUTHENTICATING) return false;
+        if (state != State.WAITING && state != State.AUTHENTICATING) {
+            return false;
+        }
         state = State.CLOSED;
         messageQueue.close();
         return true;

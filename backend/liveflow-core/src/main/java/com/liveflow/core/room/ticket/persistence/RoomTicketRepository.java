@@ -4,7 +4,6 @@ import com.liveflow.core.room.ticket.exception.RoomTicketStorageException;
 import com.liveflow.core.room.ticket.model.RoomTicket;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import java.time.Duration;
-import java.util.Optional;
 
 /**
  * 房间 Ticket 仓储。
@@ -45,8 +44,8 @@ public interface RoomTicketRepository {
      *
      * @param ticket 客户端提交并完成格式校验的 Ticket
      * @return 找到绑定时返回绑定；
-     *         Ticket 不存在、已过期或已消费时返回空
+     *         Ticket 不存在、已过期或已消费时返回 null
      * @throws RoomTicketStorageException 存储不可用、操作结果无法确认或记录损坏
      */
-    Optional<RoomTicketBinding> consume(RoomTicket ticket);
+    RoomTicketBinding consume(RoomTicket ticket);
 }

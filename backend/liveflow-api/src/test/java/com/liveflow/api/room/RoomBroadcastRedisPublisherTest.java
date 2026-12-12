@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.infrastructure.room.broadcast.RoomBroadcastMessage;
 import com.liveflow.infrastructure.room.broadcast.RoomBroadcastRedisPublisher;
+
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -11,8 +12,10 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.dao.DataAccessException;
@@ -60,7 +63,7 @@ class RoomBroadcastRedisPublisherTest {
         factory.afterPropertiesSet();
         factory.start();
         RedisMessageListenerContainer container = new RedisMessageListenerContainer();
-        var executor = Executors.newSingleThreadExecutor();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
         container.setConnectionFactory(factory);
         container.setTaskExecutor(executor);
         container.afterPropertiesSet();

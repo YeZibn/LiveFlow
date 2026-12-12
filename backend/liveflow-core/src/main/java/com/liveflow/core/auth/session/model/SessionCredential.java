@@ -6,6 +6,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** 浏览器持有的认证凭证。账号 ID 用于定位，完整凭证的摘要用于验证归属。 */
@@ -33,10 +34,11 @@ public final class SessionCredential {
         if (userId <= 0) {
             throw new IllegalArgumentException("账号 ID 必须大于 0");
         }
-        byte[] bytes = new byte[32];
-        RANDOM.nextBytes(bytes);
-        String random = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-        return new SessionCredential(userId, "s1." + userId + "." + random);
+        byte[] randomBytes = new byte[32];
+        RANDOM.nextBytes(randomBytes);
+        String randomValue = Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
+        String credentialValue = "s1." + userId + "." + randomValue;
+        return new SessionCredential(userId, credentialValue);
     }
 
     /**
@@ -49,12 +51,14 @@ public final class SessionCredential {
         if (value == null) {
             throw new IllegalArgumentException("凭证不能为空");
         }
-        var matcher = FORMAT.matcher(value);
+        Matcher matcher = FORMAT.matcher(value);
         if (!matcher.matches()) {
             throw new IllegalArgumentException("凭证格式无效");
         }
         try {
-            return new SessionCredential(Long.parseLong(matcher.group(1)), value);
+            String userIdText = matcher.group(1);
+            long userId = Long.parseLong(userIdText);
+            return new SessionCredential(userId, value);
         } catch (NumberFormatException failure) {
             throw new IllegalArgumentException("凭证中的账号 ID 无效", failure);
         }
@@ -63,9 +67,10 @@ public final class SessionCredential {
     /** @return 完整凭证的 SHA-256 小写十六进制摘要 */
     public String digest() {
         try {
-            byte[] bytes = MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.US_ASCII));
-            return HexFormat.of().formatHex(bytes);
+            MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
+            byte[] credentialBytes = value.getBytes(StandardCharsets.US_ASCII);
+            byte[] digestBytes = messageDigest.digest(credentialBytes);
+            return HexFormat.of().formatHex(digestBytes);
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException("当前 JDK 缺少 SHA-256", failure);
         }

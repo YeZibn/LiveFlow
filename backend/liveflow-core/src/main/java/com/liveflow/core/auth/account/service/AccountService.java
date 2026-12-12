@@ -35,7 +35,7 @@ public final class AccountService {
      * @throws AccountFailure 输入无效、用户名重名或持久化失败
      */
     public UserAccount create(String rawUsername, String password) {
-        var username = new Username(rawUsername);
+        Username username = new Username(rawUsername);
         PasswordPolicy.validateNewPassword(password);
         // 编码完成后才访问数据库。并发重名由仓储写入时的唯一约束裁决。
         return userRepository.insert(username, passwordHasher.hash(password));
@@ -49,14 +49,18 @@ public final class AccountService {
      * @throws AccountFailure 输入无效、凭证无效或账号存储不可用
      */
     public UserAccount verifyCredentials(String rawUsername, String password) {
-        var username = new Username(rawUsername);
+        Username username = new Username(rawUsername);
         PasswordPolicy.validateCredential(password);
-        var credentials = userRepository.findCredentials(username);
+        UserRepository.Credentials credentials = userRepository.findCredentials(username);
         // 账号缺失也执行一次哈希比对，保持凭证失败路径的计算量接近。
-        String hash = credentials.map(UserRepository.Credentials::passwordHash).orElse(absentAccountHash);
-        if (!passwordHasher.matches(password, hash) || credentials.isEmpty()) {
+        String hash = absentAccountHash;
+        if (credentials != null && credentials.passwordHash() != null) {
+            hash = credentials.passwordHash();
+        }
+        boolean matches = passwordHasher.matches(password, hash);
+        if (!matches || credentials == null) {
             throw new AccountFailure(AccountFailure.Code.INVALID_CREDENTIALS);
         }
-        return credentials.get().account();
+        return credentials.account();
     }
 }

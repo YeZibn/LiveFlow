@@ -1,34 +1,35 @@
 package com.liveflow.api.auth.http;
 
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+
 import com.liveflow.api.auth.controller.LoginController;
 import com.liveflow.api.auth.exception.CaptchaExceptionHandler;
 import com.liveflow.api.auth.exception.LoginRateLimitExceptionHandler;
 import com.liveflow.api.auth.filter.AuthRequestFilter;
-
-import static org.junit.jupiter.api.Assertions.*;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-
 import com.liveflow.core.auth.account.exception.AccountFailure;
-import com.liveflow.core.auth.account.service.AccountService;
-import com.liveflow.core.auth.account.security.PasswordHasher;
 import com.liveflow.core.auth.account.model.UserAccount;
-import com.liveflow.core.auth.account.persistence.UserRepository;
 import com.liveflow.core.auth.account.model.Username;
-import com.liveflow.core.auth.login.service.LoginService;
-import com.liveflow.core.auth.captcha.service.CaptchaService;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.service.AccountService;
 import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
-import com.liveflow.core.auth.ratelimit.service.LoginRateLimitService;
+import com.liveflow.core.auth.captcha.service.CaptchaService;
+import com.liveflow.core.auth.login.service.LoginService;
 import com.liveflow.core.auth.ratelimit.exception.LoginRateLimitStorageException;
 import com.liveflow.core.auth.ratelimit.persistence.LoginRateLimitRepository;
-import java.time.Duration;
-import com.liveflow.core.auth.session.model.LoginSession;
-import com.liveflow.core.auth.session.service.SessionService;
+import com.liveflow.core.auth.ratelimit.service.LoginRateLimitService;
 import com.liveflow.core.auth.session.exception.SessionStorageException;
+import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.auth.session.persistence.SessionRepository;
-import java.util.Optional;
+import com.liveflow.core.auth.session.service.SessionService;
+
+import java.time.Duration;
 import java.util.UUID;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 /** 验证 HTTP 过滤、登录用例与 Cookie 响应之间的衔接。 */
@@ -114,7 +115,7 @@ class LoginControllerTest {
 
     @Test
     void successfulLoginReturnsCookieAndNonSecretResponse() throws Exception {
-        var response = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        MockHttpServletResponse response = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
@@ -139,7 +140,7 @@ class LoginControllerTest {
 
     @Test
     void rejectsInvalidCredentialsAndUncertainStorageWithoutCookie() throws Exception {
-        var bad = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        MockHttpServletResponse bad = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"bad\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
@@ -147,7 +148,7 @@ class LoginControllerTest {
         assertTrue(bad.getContentAsString().contains("INVALID_CREDENTIALS"));
         assertNull(bad.getHeader(HttpHeaders.SET_COOKIE));
         store.fail = true;
-        var unavailable = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        MockHttpServletResponse unavailable = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
@@ -159,7 +160,7 @@ class LoginControllerTest {
     void validatesCookieSecurityAndLoginPrecondition() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> new LoginController(login, captcha, limiter, "__Host-lf_session", false));
         assertDoesNotThrow(() -> new LoginController(login, captcha, limiter, "lf_session", false));
-        var rejected = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        MockHttpServletResponse rejected = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(403, rejected.getStatus());
@@ -168,9 +169,9 @@ class LoginControllerTest {
 
     private static final class Accounts implements UserRepository {
         @Override public UserAccount insert(Username username, String hash) { throw new UnsupportedOperationException(); }
-        @Override public Optional<Credentials> findCredentials(Username username) {
-            if (!username.value().equals("Alice_01")) return Optional.empty();
-            return Optional.of(new Credentials(new UserAccount(42, username), "hash:correct"));
+        @Override public Credentials findCredentials(Username username) {
+            if (!username.value().equals("Alice_01")) return null;
+            return new Credentials(new UserAccount(42, username), "hash:correct");
         }
     }
     private static final class TestHasher implements PasswordHasher {
@@ -185,8 +186,8 @@ class LoginControllerTest {
             // 模拟写入可能已成功，但调用方未能确认结果。
             if (fail) throw new SessionStorageException("无法确认写入结果");
         }
-        @Override public Optional<LoginSession> findCurrent(long id) {
-            return Optional.ofNullable(current).filter(session -> session.userId() == id);
+        @Override public LoginSession findCurrent(long id) {
+            return current != null && current.userId() == id ? current : null;
         }
         @Override public boolean revokeIfCurrent(long id, UUID sessionId, String hash) {
             throw new UnsupportedOperationException();

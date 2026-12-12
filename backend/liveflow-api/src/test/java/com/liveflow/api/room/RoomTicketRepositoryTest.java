@@ -21,7 +21,7 @@ class RoomTicketRepositoryTest {
         RoomTicket ticket = RoomTicket.issue();
         RoomTicketBinding binding = new RoomTicketBinding(1, UUID.randomUUID(), UUID.randomUUID());
         assertThrows(RoomTicketStorageException.class, () -> repository.save(ticket, binding, Duration.ofSeconds(30)));
-        assertTrue(repository.consume(ticket).isEmpty());
+        assertNull(repository.consume(ticket));
         redis.fail = true;
         assertThrows(RoomTicketStorageException.class, () -> repository.consume(ticket));
     }

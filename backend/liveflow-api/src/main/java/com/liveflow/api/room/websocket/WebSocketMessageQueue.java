@@ -33,7 +33,9 @@ public final class WebSocketMessageQueue {
         Objects.requireNonNull(payload, "弹幕消息不能为空");
         lock.lock();
         try {
-            if (closed) return false;
+            if (closed) {
+                return false;
+            }
             if (messages.size() == capacity) messages.removeFirst();
             messages.addLast(payload);
             changed.signal();
@@ -59,14 +61,18 @@ public final class WebSocketMessageQueue {
         try {
             boolean waitedForFirstMessage = messages.isEmpty();
             while (!closed && messages.isEmpty()) changed.await();
-            if (closed) return List.of();
+            if (closed) {
+                return List.of();
+            }
             if (waitedForFirstMessage) {
                 long remainingNanos = maxWait.toNanos();
                 while (!closed && messages.size() < maxMessages && remainingNanos > 0) {
                     remainingNanos = changed.awaitNanos(remainingNanos);
                 }
             }
-            if (closed) return List.of();
+            if (closed) {
+                return List.of();
+            }
             int count = Math.min(maxMessages, messages.size());
             List<String> batch = new ArrayList<>(count);
             for (int i = 0; i < count; i++) batch.add(messages.removeFirst());

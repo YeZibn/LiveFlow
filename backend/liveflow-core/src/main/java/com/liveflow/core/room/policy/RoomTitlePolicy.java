@@ -40,8 +40,15 @@ public final class RoomTitlePolicy {
      * @return 所有字符均符合单行规则时为 true
      */
     private static boolean isSingleLine(String value) {
-        return value.codePoints().noneMatch(point -> Character.isISOControl(point)
-                || point == 0x2028 || point == 0x2029
-                || (point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE));
+        for (int index = 0; index < value.length();) {
+            int codePoint = value.codePointAt(index);
+            if (Character.isISOControl(codePoint)
+                    || codePoint == 0x2028 || codePoint == 0x2029
+                    || (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE)) {
+                return false;
+            }
+            index += Character.charCount(codePoint);
+        }
+        return true;
     }
 }

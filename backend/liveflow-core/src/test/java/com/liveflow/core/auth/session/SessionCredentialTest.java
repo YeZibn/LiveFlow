@@ -1,16 +1,17 @@
 package com.liveflow.core.auth.session;
 
-import com.liveflow.core.auth.session.model.LoginSession;
-import com.liveflow.core.auth.session.model.SessionCredential;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.model.SessionCredential;
+
 import java.time.Instant;
 import java.util.UUID;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
@@ -20,9 +21,9 @@ class SessionCredentialTest {
 
     @Test
     void issuesIndependentCredentialsAndParsesThem() {
-        var first = SessionCredential.issue(42);
-        var second = SessionCredential.issue(42);
-        var parsed = SessionCredential.parse(first.value());
+        SessionCredential first = SessionCredential.issue(42);
+        SessionCredential second = SessionCredential.issue(42);
+        SessionCredential parsed = SessionCredential.parse(first.value());
 
         assertNotEquals(first.value(), second.value());
         assertNotEquals(first.digest(), second.digest());
@@ -53,8 +54,8 @@ class SessionCredentialTest {
 
     @Test
     void expiresAtTheDeadlineAndRedactsSecrets() {
-        var deadline = Instant.parse("2026-12-09T12:00:00Z");
-        var session = new LoginSession(42, UUID.randomUUID(), "private-hash", "private-token", deadline);
+        Instant deadline = Instant.parse("2026-12-09T12:00:00Z");
+        LoginSession session = new LoginSession(42, UUID.randomUUID(), "private-hash", "private-token", deadline);
 
         assertFalse(session.isExpiredAt(deadline.minusNanos(1)));
         assertTrue(session.isExpiredAt(deadline));

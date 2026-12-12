@@ -4,7 +4,7 @@ import com.liveflow.api.auth.filter.AuthRequestFilter;
 
 import com.liveflow.core.auth.session.service.SessionService;
 import com.liveflow.core.auth.session.persistence.SessionRepository;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.List;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -49,10 +49,17 @@ public class AuthHttpConfiguration {
             @Value("${liveflow.auth.allowed-origins:}") String allowedOrigins) {
         CorsConfiguration cors = new CorsConfiguration();
         // 只允许明确列出的完整来源，不允许通配符或自动信任子域名。
-        List<String> origins = Arrays.stream(allowedOrigins.split(","))
-                .map(String::trim).filter(s -> !s.isEmpty()).toList();
-        if (origins.stream().anyMatch(origin -> origin.contains("*"))) {
-            throw new IllegalArgumentException("认证 CORS 来源不允许通配符");
+        List<String> origins = new ArrayList<>();
+        for (String rawOrigin : allowedOrigins.split(",")) {
+            String origin = rawOrigin.trim();
+            if (!origin.isEmpty()) {
+                origins.add(origin);
+            }
+        }
+        for (String origin : origins) {
+            if (origin.contains("*")) {
+                throw new IllegalArgumentException("认证 CORS 来源不允许通配符");
+            }
         }
         // 来源由协议、主机和端口组成；精确匹配，空列表不会信任任何跨源站点。
         cors.setAllowedOrigins(origins);

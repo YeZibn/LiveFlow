@@ -7,12 +7,16 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.data.redis.connection.MessageListener;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.SubscriptionListener;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
@@ -38,7 +42,7 @@ class RoomSubscriptionsTest {
             WebSocketSession a = socket("a"), b = socket("b");
             assertTrue(subscriptions.join(room, authenticated(a)));
             assertTrue(subscriptions.join(room, authenticated(b)));
-            try (var connection = factory.getConnection()) {
+            try (RedisConnection connection = factory.getConnection()) {
                 assertEquals(1L, connection.publish(channel, new byte[0]));
                 subscriptions.leave(room, "a");
                 assertEquals(1L, connection.publish(channel, new byte[0]));
@@ -97,8 +101,8 @@ class RoomSubscriptionsTest {
         WebSocketSession socket = socket("a");
         WebSocketConnection pending = authenticated(socket);
         UUID room = UUID.randomUUID();
-        try (var executor = Executors.newSingleThreadExecutor()) {
-            var result = executor.submit(() -> subscriptions.join(room, pending));
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<Boolean> result = executor.submit(() -> subscriptions.join(room, pending));
             assertTrue(redis.started.await(1, TimeUnit.SECONDS));
             pending.markClosed();
             redis.proceed.countDown();
@@ -117,11 +121,11 @@ class RoomSubscriptionsTest {
         UUID otherRoom = new UUID(0, 2);
         redis.blockedChannel = "liveflow:room:messages:" + slowRoom;
         WebSocketSession slow = socket("slow"), other = socket("other");
-        try (var executor = Executors.newFixedThreadPool(2)) {
-            var slowJoin = executor.submit(() -> subscriptions.join(slowRoom, authenticated(slow)));
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            Future<Boolean> slowJoin = executor.submit(() -> subscriptions.join(slowRoom, authenticated(slow)));
             try {
                 assertTrue(redis.started.await(1, TimeUnit.SECONDS));
-                var otherJoin = executor.submit(() -> subscriptions.join(otherRoom, authenticated(other)));
+                Future<Boolean> otherJoin = executor.submit(() -> subscriptions.join(otherRoom, authenticated(other)));
                 assertTrue(otherJoin.get(1, TimeUnit.SECONDS));
                 assertFalse(slowJoin.isDone());
             } finally {
@@ -142,11 +146,11 @@ class RoomSubscriptionsTest {
         redis.blockedChannel = "liveflow:room:messages:" + room;
         WebSocketSession first = socket("first"), second = socket("second");
         CountDownLatch secondStarted = new CountDownLatch(1);
-        try (var executor = Executors.newFixedThreadPool(2)) {
-            var firstJoin = executor.submit(() -> subscriptions.join(room, authenticated(first)));
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            Future<Boolean> firstJoin = executor.submit(() -> subscriptions.join(room, authenticated(first)));
             try {
                 assertTrue(redis.started.await(1, TimeUnit.SECONDS));
-                var secondJoin = executor.submit(() -> {
+                Future<Boolean> secondJoin = executor.submit(() -> {
                     secondStarted.countDown();
                     return subscriptions.join(room, authenticated(second));
                 });
@@ -168,13 +172,13 @@ class RoomSubscriptionsTest {
         RoomConnections connections = new RoomConnections();
         RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
         UUID room = UUID.randomUUID();
-        try (var executor = Executors.newFixedThreadPool(2)) {
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             for (int i = 0; i < 200; i++) {
                 WebSocketSession oldSocket = socket("old"), newSocket = socket("new");
                 assertTrue(subscriptions.join(room, authenticated(oldSocket)));
                 CountDownLatch start = new CountDownLatch(1);
-                var leave = executor.submit(() -> { start.await(); subscriptions.leave(room, "old"); return null; });
-                var join = executor.submit(() -> { start.await(); return subscriptions.join(room, authenticated(newSocket)); });
+                Future<Object> leave = executor.submit(() -> { start.await(); subscriptions.leave(room, "old"); return null; });
+                Future<Boolean> join = executor.submit(() -> { start.await(); return subscriptions.join(room, authenticated(newSocket)); });
                 start.countDown();
                 leave.get(2, TimeUnit.SECONDS);
                 assertTrue(join.get(2, TimeUnit.SECONDS));

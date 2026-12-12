@@ -9,9 +9,11 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 验证发送格式、慢连接的队列淘汰与发送失败回调。 */
@@ -29,7 +31,7 @@ class WebSocketMessageSenderTest {
         queue.offer("{\"id\":2}");
         WebSocketMessageSender sender = new WebSocketMessageSender(socket, queue, json, 30, Duration.ofMillis(30), () -> fail("unexpected failure"));
         sender.start();
-        var frame = json.readTree(sent.poll(2, TimeUnit.SECONDS));
+        JsonNode frame = json.readTree(sent.poll(2, TimeUnit.SECONDS));
         assertEquals("messages", frame.get("type").asString());
         assertEquals(2, frame.get("messages").size());
         assertTrue(frame.get("messages").get(0).get("extra").get("key").asBoolean());

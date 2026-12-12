@@ -46,13 +46,13 @@ public class RoomMessageHistoryRepositoryImpl implements RoomMessageHistoryRepos
         // DATETIME 不保存时区；按约定转成 UTC 并截断到表定义的毫秒精度。
         LocalDateTime createdAt = LocalDateTime.ofInstant(
                 roomMessage.createdAt().truncatedTo(ChronoUnit.MILLIS), ZoneOffset.UTC);
-        RoomMessageHistoryMapper.NewRoomMessage row = new RoomMessageHistoryMapper.NewRoomMessage(
+        RoomMessageHistoryMapper.NewRoomMessage newMessage = new RoomMessageHistoryMapper.NewRoomMessage(
                 roomMessage.messageId().toString(), roomMessage.roomId().toString(), roomMessage.roomSeq(),
                 roomMessage.senderId(), roomMessage.content(), createdAt);
         try {
-            int inserted = roomMessageHistoryMapper.insert(row);
-            if (inserted != 1) {
-                throw new IllegalStateException("弹幕历史插入行数异常：" + inserted);
+            int insertedRows = roomMessageHistoryMapper.insert(newMessage);
+            if (insertedRows != 1) {
+                throw new IllegalStateException("弹幕历史插入行数异常：" + insertedRows);
             }
             return SaveResult.INSERTED;
         } catch (DuplicateKeyException failure) {
@@ -67,8 +67,12 @@ public class RoomMessageHistoryRepositoryImpl implements RoomMessageHistoryRepos
         if (cause instanceof SQLException sqlException && sqlException.getErrorCode() == MYSQL_DUPLICATE_ENTRY
                 && sqlException.getMessage() != null) {
             String message = sqlException.getMessage();
-            if (MESSAGE_ID_INDEX.matcher(message).find()) return SaveResult.DUPLICATE_MESSAGE;
-            if (ROOM_SEQUENCE_INDEX.matcher(message).find()) return SaveResult.DUPLICATE_SEQUENCE;
+            if (MESSAGE_ID_INDEX.matcher(message).find()) {
+                return SaveResult.DUPLICATE_MESSAGE;
+            }
+            if (ROOM_SEQUENCE_INDEX.matcher(message).find()) {
+                return SaveResult.DUPLICATE_SEQUENCE;
+            }
         }
         throw failure;
     }

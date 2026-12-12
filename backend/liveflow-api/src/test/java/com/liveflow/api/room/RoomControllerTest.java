@@ -15,7 +15,6 @@ import com.liveflow.core.room.persistence.RoomRepository;
 import com.liveflow.core.room.service.RoomService;
 import jakarta.servlet.http.Cookie;
 import java.time.Instant;
-import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -80,8 +79,8 @@ class RoomControllerTest {
     private static final class MemorySessions implements SessionRepository {
         private LoginSession current;
         @Override public void replace(LoginSession session) { current = session; }
-        @Override public Optional<LoginSession> findCurrent(long userId) {
-            return Optional.ofNullable(current).filter(session -> session.userId() == userId);
+        @Override public LoginSession findCurrent(long userId) {
+            return current != null && current.userId() == userId ? current : null;
         }
         @Override public boolean revokeIfCurrent(long id, UUID sessionId, String hash) { return false; }
     }

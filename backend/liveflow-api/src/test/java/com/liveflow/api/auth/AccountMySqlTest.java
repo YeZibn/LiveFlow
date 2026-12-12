@@ -7,14 +7,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.liveflow.LiveFlowApplication;
 import com.liveflow.core.auth.account.exception.AccountFailure;
+import com.liveflow.core.auth.account.model.UserAccount;
 import com.liveflow.core.auth.account.service.AccountService;
-import java.util.List;
-import java.util.Optional;
+
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.WebApplicationType;
@@ -34,10 +37,10 @@ class AccountMySqlTest {
         long accountId;
 
         // 第一次启动应用迁移，第二次启动验证已持久化的账号仍可核对。
-        try (var context = start()) {
-            var accounts = context.getBean(AccountService.class);
-            var first = accounts.create(upper, "Example42!");
-            var second = accounts.create(lower, "Different42!");
+        try (ConfigurableApplicationContext context = start()) {
+            AccountService accounts = context.getBean(AccountService.class);
+            UserAccount first = accounts.create(upper, "Example42!");
+            UserAccount second = accounts.create(lower, "Different42!");
             accountId = first.id();
             assertNotEquals(first.id(), second.id());
             assertEquals(upper, first.username().value());
@@ -51,7 +54,7 @@ class AccountMySqlTest {
             assertNotEquals("Example42!", stored);
         }
 
-        try (var context = start()) {
+        try (ConfigurableApplicationContext context = start()) {
             assertEquals(accountId, context.getBean(AccountService.class)
                     .verifyCredentials(upper, "Example42!").id());
             assertEquals(1, context.getBean(JdbcTemplate.class).queryForObject("""
@@ -64,26 +67,28 @@ class AccountMySqlTest {
     @Test
     void concurrentCreationUsesTheUsernameUniqueIndex() throws Exception {
         String username = "Race_" + testSuffix();
-        try (var context = start(); var executor = Executors.newFixedThreadPool(2)) {
-            var accounts = context.getBean(AccountService.class);
-            var start = new CountDownLatch(1);
-            Callable<Optional<AccountFailure.Code>> create = () -> {
+        try (ConfigurableApplicationContext context = start(); ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            AccountService accounts = context.getBean(AccountService.class);
+            CountDownLatch start = new CountDownLatch(1);
+            // 成功时返回 null；失败时返回错误码，便于检查两个并发结果。
+            Callable<AccountFailure.Code> create = () -> {
                 start.await();
                 try {
                     accounts.create(username, "Example42!");
-                    return Optional.empty();
+                    return null;
                 } catch (AccountFailure failure) {
-                    return Optional.of(failure.code());
+                    return failure.code();
                 }
             };
-            var one = executor.submit(create);
-            var two = executor.submit(create);
+            Future<AccountFailure.Code> one = executor.submit(create);
+            Future<AccountFailure.Code> two = executor.submit(create);
             // 让两个请求经过同一个起跑点，由 MySQL 唯一索引裁决。
             start.countDown();
-            var results = List.of(one.get(15, TimeUnit.SECONDS), two.get(15, TimeUnit.SECONDS));
-
-            assertEquals(1, results.stream().filter(Optional::isEmpty).count());
-            assertTrue(results.contains(Optional.of(AccountFailure.Code.USERNAME_ALREADY_EXISTS)));
+            AccountFailure.Code first = one.get(15, TimeUnit.SECONDS);
+            AccountFailure.Code second = two.get(15, TimeUnit.SECONDS);
+            assertEquals(1, (first == null ? 1 : 0) + (second == null ? 1 : 0));
+            assertTrue(first == AccountFailure.Code.USERNAME_ALREADY_EXISTS
+                    || second == AccountFailure.Code.USERNAME_ALREADY_EXISTS);
             assertEquals(1, context.getBean(JdbcTemplate.class).queryForObject(
                     "SELECT COUNT(*) FROM users WHERE username = ?", Integer.class, username));
         }

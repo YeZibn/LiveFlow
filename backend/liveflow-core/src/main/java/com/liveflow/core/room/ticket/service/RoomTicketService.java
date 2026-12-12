@@ -168,10 +168,10 @@ public class RoomTicketService {
          * consume 必须原子读取并删除。
          * 同一张 Ticket 被多个实例并发兑换时，最多一个实例取得绑定。
          */
-        RoomTicketBinding binding = ticketRepository.consume(ticket)
-                .orElseThrow(() -> new RoomTicketFailure(
-                        RoomTicketFailure.Code.TICKET_INVALID
-                ));
+        RoomTicketBinding binding = ticketRepository.consume(ticket);
+        if (binding == null) {
+            throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
+        }
 
         /*
          * userId 和 sessionId 来自服务端保存的绑定信息，

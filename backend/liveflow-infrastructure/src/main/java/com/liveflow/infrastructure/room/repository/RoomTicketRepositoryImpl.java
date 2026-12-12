@@ -7,7 +7,6 @@ import com.liveflow.core.room.ticket.persistence.RoomTicketRepository;
 import com.liveflow.infrastructure.room.dao.RoomTicketRedis;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.UUID;
 import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessException;
@@ -105,16 +104,16 @@ public class RoomTicketRepositoryImpl implements RoomTicketRepository {
     /**
      * 原子读取并删除 Ticket 对应的绑定信息。
      *
-     * <p>Ticket 不存在、已过期或已消费时返回空。
+     * <p>Ticket 不存在、已过期或已消费时返回 null。
      * 一旦 Redis 成功执行删除，即使记录解析失败，
      * 或后续业务校验失败，该 Ticket 也不能再次使用。
      *
      * @param ticket 待消费的 Ticket
-     * @return Ticket 对应的绑定信息；不存在时返回空
+     * @return Ticket 对应的绑定信息；不存在时返回 null
      * @throws RoomTicketStorageException Redis 故障或绑定记录损坏
      */
     @Override
-    public Optional<RoomTicketBinding> consume(RoomTicket ticket) {
+    public RoomTicketBinding consume(RoomTicket ticket) {
         Objects.requireNonNull(ticket, "Ticket 不能为空");
         String value;
         try {
@@ -130,10 +129,10 @@ public class RoomTicketRepositoryImpl implements RoomTicketRepository {
             );
         }
         if (value == null) {
-            return Optional.empty();
+            return null;
         }
 
-        return Optional.of(decode(value));
+        return decode(value);
     }
 
     /**

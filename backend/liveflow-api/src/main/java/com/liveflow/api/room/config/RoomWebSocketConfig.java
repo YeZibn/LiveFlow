@@ -1,7 +1,7 @@
 package com.liveflow.api.room.config;
 
 import com.liveflow.api.room.websocket.RoomWebSocketHandler;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
@@ -28,14 +28,20 @@ public class RoomWebSocketConfig implements WebSocketConfigurer {
             @Value("${liveflow.auth.allowed-origins:}") String rawOrigins) {
         this.roomWebSocketHandler = roomWebSocketHandler;
         // 与现有 HTTP CORS 共用可信来源配置。
-        this.allowedOrigins = Arrays.stream(rawOrigins.split(","))
-                .map(String::trim)
-                .filter(origin -> !origin.isEmpty())
-                .toList();
-        // 不用通配符信任任意跨源站点。
-        if (allowedOrigins.stream().anyMatch(origin -> origin.contains("*"))) {
-            throw new IllegalArgumentException("WebSocket 可信来源不允许通配符");
+        List<String> origins = new ArrayList<>();
+        for (String rawOrigin : rawOrigins.split(",")) {
+            String origin = rawOrigin.trim();
+            if (!origin.isEmpty()) {
+                origins.add(origin);
+            }
         }
+        // 不用通配符信任任意跨源站点。
+        for (String origin : origins) {
+            if (origin.contains("*")) {
+                throw new IllegalArgumentException("WebSocket 可信来源不允许通配符");
+            }
+        }
+        this.allowedOrigins = List.copyOf(origins);
     }
 
     /**

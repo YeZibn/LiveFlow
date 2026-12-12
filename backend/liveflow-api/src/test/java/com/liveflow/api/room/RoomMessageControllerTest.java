@@ -26,7 +26,6 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -188,8 +187,8 @@ class RoomMessageControllerTest {
     private static final class MemorySessions implements SessionRepository {
         private LoginSession current;
         @Override public void replace(LoginSession session) { current = session; }
-        @Override public Optional<LoginSession> findCurrent(long userId) {
-            return Optional.ofNullable(current).filter(session -> session.userId() == userId);
+        @Override public LoginSession findCurrent(long userId) {
+            return current != null && current.userId() == userId ? current : null;
         }
         @Override public boolean revokeIfCurrent(long id, UUID sessionId, String hash) { return false; }
     }

@@ -1,24 +1,25 @@
 package com.liveflow.core.auth.session;
 
-import com.liveflow.core.auth.session.model.LoginSession;
-import com.liveflow.core.auth.session.model.SessionCredential;
-import com.liveflow.core.auth.session.service.SessionService;
-import com.liveflow.core.auth.session.persistence.SessionRepository;
-import com.liveflow.core.auth.session.exception.SessionFailure;
-import com.liveflow.core.auth.session.exception.SessionStorageException;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.liveflow.core.auth.session.exception.SessionFailure;
+import com.liveflow.core.auth.session.exception.SessionStorageException;
+import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.session.model.SessionCredential;
+import com.liveflow.core.auth.session.persistence.SessionRepository;
+import com.liveflow.core.auth.session.service.SessionService;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
-import java.util.Optional;
 import java.util.UUID;
+
 import org.junit.jupiter.api.Test;
 
 class SessionServiceTest {
@@ -28,7 +29,7 @@ class SessionServiceTest {
 
     @Test
     void issuesAndAuthenticatesCurrentSession() {
-        var issued = service.issue(42);
+        SessionService.IssuedSession issued = service.issue(42);
         assertEquals(NOW.plus(Duration.ofDays(7)), issued.session().expiresAt());
         assertEquals(issued.credential().digest(), issued.session().credentialHash());
         assertEquals(43, issued.session().csrfToken().length());
@@ -39,8 +40,8 @@ class SessionServiceTest {
 
     @Test
     void newLoginReplacesOldCredentialAndGeneratesIndependentToken() {
-        var first = service.issue(42);
-        var second = service.issue(42);
+        SessionService.IssuedSession first = service.issue(42);
+        SessionService.IssuedSession second = service.issue(42);
         assertNotEquals(first.session().csrfToken(), second.session().csrfToken());
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
                 assertThrows(SessionFailure.class, () -> service.authenticate(first.credential().value())).code());
@@ -53,8 +54,8 @@ class SessionServiceTest {
                 assertThrows(SessionFailure.class, () -> service.authenticate(null)).code());
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
                 assertThrows(SessionFailure.class, () -> service.authenticate("bad")).code());
-        var issued = service.issue(42);
-        var expired = new SessionService(store, Clock.fixed(issued.session().expiresAt(), ZoneOffset.UTC));
+        SessionService.IssuedSession issued = service.issue(42);
+        SessionService expired = new SessionService(store, Clock.fixed(issued.session().expiresAt(), ZoneOffset.UTC));
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
                 assertThrows(SessionFailure.class, () -> expired.authenticate(issued.credential().value())).code());
     }
@@ -71,14 +72,14 @@ class SessionServiceTest {
 
     @Test
     void logoutDoesNotDeleteAReplacementBetweenAuthenticationAndRevoke() {
-        var first = service.issue(42);
-        var replacement = SessionCredential.issue(42);
+        SessionService.IssuedSession first = service.issue(42);
+        SessionCredential replacement = SessionCredential.issue(42);
         store.replaceBeforeRevoke = new LoginSession(42, UUID.randomUUID(), replacement.digest(),
                 "new-token", NOW.plus(Duration.ofDays(7)));
         assertFalse(service.logout(first.credential().value()));
         assertEquals(store.replaceBeforeRevoke, service.authenticate(replacement.value()));
         assertTrue(service.logout(replacement.value()));
-        assertTrue(store.findCurrent(42).isEmpty());
+        assertNull(store.findCurrent(42));
     }
 
     /** 模拟共享存储，允许在核验与条件删除之间插入另一次登录。 */
@@ -94,9 +95,9 @@ class SessionServiceTest {
         }
 
         @Override
-        public Optional<LoginSession> findCurrent(long userId) {
+        public LoginSession findCurrent(long userId) {
             requireAvailable();
-            return Optional.ofNullable(current).filter(session -> session.userId() == userId);
+            return current != null && current.userId() == userId ? current : null;
         }
 
         @Override

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -68,7 +69,9 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
         if (("GET".equals(request.getMethod()) || "HEAD".equals(request.getMethod()))
                 && ("/api/v1/rooms".equals(path) || path.startsWith("/api/v1/rooms/"))) {
             LoginSession session = authenticate(request, response);
-            if (session == null) return;
+            if (session == null) {
+                return;
+            }
             request.setAttribute(LoginSession.class.getName(), session);
             chain.doFilter(request, response);
             return;
@@ -91,7 +94,9 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
 
         // 其余写请求先从 Cookie 找到当前会话；认证失败时方法已写入错误响应。
         LoginSession session = authenticate(request, response);
-        if (session == null) return;
+        if (session == null) {
+            return;
+        }
         // 页面携带自己认为的 Session ID，避免其他标签页切换账号后误用新 Cookie 写入。
         String requestedSession = singleHeader(request, "X-Session-Id");
         try {
@@ -133,7 +138,9 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
             return;
         }
         LoginSession session = authenticate(request, response);
-        if (session == null) return;
+        if (session == null) {
+            return;
+        }
         // 响应包含敏感 Token，不允许浏览器或中间缓存保存。
         response.setHeader("Cache-Control", "no-store");
         response.setContentType("application/json");
@@ -172,22 +179,30 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
             return service.authenticate(credential);
         } catch (SessionFailure failure) {
             // 凭证缺失或失效返回 401；存储故障返回 503，不能混同为用户未登录。
-            error(response, failure.code() == SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE ? 503 : 401,
-                    failure.code().name());
+            int status = 401;
+            if (failure.code() == SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE) {
+                status = 503;
+            }
+            error(response, status, failure.code().name());
             return null;
         }
     }
 
     /** 安全相关请求头必须恰好出现一次，缺失或多值时返回 null。 */
     private static String singleHeader(HttpServletRequest request, String name) {
-        var values = Collections.list(request.getHeaders(name));
-        return values.size() == 1 ? values.getFirst() : null;
+        List<String> headerValues = Collections.list(request.getHeaders(name));
+        if (headerValues.size() != 1) {
+            return null;
+        }
+        return headerValues.getFirst();
     }
 
     /** 接受 application/json 及其合法参数，例如 charset=UTF-8；不接受 text/plain。 */
     private static boolean isJson(HttpServletRequest request) {
         String contentType = singleHeader(request, "Content-Type");
-        if (contentType == null) return false;
+        if (contentType == null) {
+            return false;
+        }
         try {
             MediaType type = MediaType.parseMediaType(contentType);
             return "application".equalsIgnoreCase(type.getType()) && "json".equalsIgnoreCase(type.getSubtype());

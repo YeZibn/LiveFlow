@@ -85,10 +85,12 @@ public final class SessionService {
         LoginSession session;
         try {
             // 不存在与存储不可用分别处理。
-            session = sessionRepository.findCurrent(credential.userId())
-                    .orElseThrow(() -> new SessionFailure(SessionFailure.Code.AUTH_SESSION_INACTIVE));
+            session = sessionRepository.findCurrent(credential.userId());
         } catch (SessionStorageException failure) {
             throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
+        }
+        if (session == null) {
+            throw new SessionFailure(SessionFailure.Code.AUTH_SESSION_INACTIVE);
         }
         // 即使 Redis 尚未清理键，到期会话也不能通过认证。
         if (session.isExpiredAt(clock.instant())) {
@@ -116,7 +118,7 @@ public final class SessionService {
         }
         LoginSession current;
         try {
-            current = sessionRepository.findCurrent(userId).orElse(null);
+            current = sessionRepository.findCurrent(userId);
         } catch (SessionStorageException failure) {
             throw new SessionFailure(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE, failure);
         }

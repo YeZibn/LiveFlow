@@ -166,8 +166,10 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
             // 首帧格式错误、Ticket 不可用或房间不存在，均终止本次认证。
             closeConnection(pending, CloseStatus.POLICY_VIOLATION);
         } catch (SessionFailure failure) {
-            CloseStatus status = failure.code() == SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE
-                    ? CloseStatus.SERVER_ERROR : CloseStatus.POLICY_VIOLATION;
+            CloseStatus status = CloseStatus.POLICY_VIOLATION;
+            if (failure.code() == SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE) {
+                status = CloseStatus.SERVER_ERROR;
+            }
             closeConnection(pending, status);
         } catch (RoomTicketStorageException | RoomFailure failure) {
             closeConnection(pending, CloseStatus.SERVER_ERROR);
@@ -266,7 +268,9 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      * @param status WebSocket 关闭状态
      */
     private void closeConnection(WebSocketConnection pending, CloseStatus status) {
-        if (!pending.markClosed()) return;
+        if (!pending.markClosed()) {
+            return;
+        }
         connections.remove(pending.socket().getId(), pending);
         removeFromRoom(pending);
         closeAsync(pending.socket(), status);

@@ -37,7 +37,10 @@ public class RoomConnections {
     public void leave(UUID roomId, String connectionId) {
         rooms.computeIfPresent(roomId, (key, members) -> {
             members.remove(connectionId);
-            return members.isEmpty() ? null : members;
+            if (members.isEmpty()) {
+                return null;
+            }
+            return members;
         });
     }
 
@@ -49,7 +52,10 @@ public class RoomConnections {
      */
     public List<WebSocketConnection> snapshot(UUID roomId) {
         ConcurrentMap<String, WebSocketConnection> members = rooms.get(roomId);
-        return members == null ? List.of() : List.copyOf(members.values());
+        if (members == null) {
+            return List.of();
+        }
+        return List.copyOf(members.values());
     }
 
     /**

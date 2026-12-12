@@ -7,8 +7,11 @@ import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.json.JsonMapper;
@@ -39,7 +42,7 @@ class WebSocketConnectionTest {
 
     @Test
     void concurrentCloseAndOfferLeaveNoQueuedMessages() throws Exception {
-        try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+        try (ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
             for (int i = 0; i < 300; i++) {
                 WebSocketConnection connection = new WebSocketConnection(socket, Duration.ofSeconds(5), 3, JsonMapper.builder().build(), 30, Duration.ofMillis(30), ignored -> {}, ignored -> {});
                 assertTrue(connection.tryBeginAuthentication());
@@ -47,8 +50,8 @@ class WebSocketConnectionTest {
                 assertTrue(connection.joinIfAuthenticated(UUID.randomUUID(), () -> {}));
                 assertTrue(connection.markReady());
                 CountDownLatch start = new CountDownLatch(1);
-                var offer = executor.submit(() -> { start.await(); return connection.offerMessage("message"); });
-                var close = executor.submit(() -> { start.await(); return connection.markClosed(); });
+                Future<Boolean> offer = executor.submit(() -> { start.await(); return connection.offerMessage("message"); });
+                Future<Boolean> close = executor.submit(() -> { start.await(); return connection.markClosed(); });
                 start.countDown();
                 offer.get(2, TimeUnit.SECONDS);
                 assertTrue(close.get(2, TimeUnit.SECONDS));

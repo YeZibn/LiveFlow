@@ -1,25 +1,25 @@
 package com.liveflow.core.auth.login;
 
-import com.liveflow.core.auth.login.service.LoginService;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.liveflow.core.auth.account.exception.AccountFailure;
-import com.liveflow.core.auth.account.service.AccountService;
-import com.liveflow.core.auth.account.security.PasswordHasher;
 import com.liveflow.core.auth.account.model.UserAccount;
-import com.liveflow.core.auth.account.persistence.UserRepository;
 import com.liveflow.core.auth.account.model.Username;
-import com.liveflow.core.auth.session.model.LoginSession;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.core.auth.account.security.PasswordHasher;
+import com.liveflow.core.auth.account.service.AccountService;
+import com.liveflow.core.auth.login.service.LoginService;
 import com.liveflow.core.auth.session.exception.SessionFailure;
-import com.liveflow.core.auth.session.service.SessionService;
 import com.liveflow.core.auth.session.exception.SessionStorageException;
+import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.auth.session.persistence.SessionRepository;
-import java.util.Optional;
+import com.liveflow.core.auth.session.service.SessionService;
+
 import java.util.UUID;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
@@ -36,7 +36,7 @@ class LoginServiceTest {
         for (String[] profiles : new String[][] {
                 {}, {"mysql"}, {"redis"}, {"mysql", "redis"}
         }) {
-            try (var context = new AnnotationConfigApplicationContext()) {
+            try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
                 context.getEnvironment().setActiveProfiles(profiles);
                 context.registerBean(AccountService.class, () -> new AccountService(accounts, new TestHasher()));
                 context.registerBean(SessionService.class, () -> sessionService);
@@ -53,7 +53,7 @@ class LoginServiceTest {
 
     @Test
     void loginIssuesCurrentSessionWithoutExposingSecretsInString() {
-        var result = service.login("Alice_01", "correct");
+        LoginService.LoginResult result = service.login("Alice_01", "correct");
         assertEquals(42, result.account().id());
         assertEquals(result.issuedSession().session(),
                 sessionService.authenticate(result.issuedSession().credential().value()));
@@ -63,7 +63,7 @@ class LoginServiceTest {
 
     @Test
     void invalidPasswordOrMissingAccountDoesNotReplaceExistingSession() {
-        var old = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession old = service.login("Alice_01", "correct").issuedSession();
         int previousWrites = sessions.writes;
         assertEquals(AccountFailure.Code.INVALID_CREDENTIALS,
                 assertThrows(AccountFailure.class, () -> service.login("Alice_01", "wrong")).code());
@@ -84,7 +84,7 @@ class LoginServiceTest {
     @Test
     void uncertainSessionWriteReturnsFailureEvenWhenStoreHasChanged() {
         // 模拟 Redis 已执行写入，但响应丢失：调用方无法取得新凭证，也不能假设旧会话仍有效。
-        var old = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession old = service.login("Alice_01", "correct").issuedSession();
         sessions.failAfterWrite = true;
         assertEquals(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE,
                 assertThrows(SessionFailure.class, () -> service.login("Alice_01", "correct")).code());
@@ -95,8 +95,8 @@ class LoginServiceTest {
 
     @Test
     void successfulLoginReplacesOldSession() {
-        var old = service.login("Alice_01", "correct").issuedSession();
-        var current = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession old = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession current = service.login("Alice_01", "correct").issuedSession();
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
                 assertThrows(SessionFailure.class, () -> sessionService.authenticate(old.credential().value())).code());
         assertEquals(current.session(), sessionService.authenticate(current.credential().value()));
@@ -108,10 +108,10 @@ class LoginServiceTest {
         @Override public UserAccount insert(Username username, String passwordHash) {
             throw new UnsupportedOperationException();
         }
-        @Override public Optional<Credentials> findCredentials(Username username) {
+        @Override public Credentials findCredentials(Username username) {
             if (fail) throw new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);
-            if (!username.value().equals("Alice_01")) return Optional.empty();
-            return Optional.of(new Credentials(new UserAccount(42, username), "hash:correct"));
+            if (!username.value().equals("Alice_01")) return null;
+            return new Credentials(new UserAccount(42, username), "hash:correct");
         }
     }
 
@@ -131,8 +131,8 @@ class LoginServiceTest {
             current = session;
             if (failAfterWrite) throw new SessionStorageException("无法确认写入结果");
         }
-        @Override public Optional<LoginSession> findCurrent(long userId) {
-            return Optional.ofNullable(current).filter(session -> session.userId() == userId);
+        @Override public LoginSession findCurrent(long userId) {
+            return current != null && current.userId() == userId ? current : null;
         }
         @Override public boolean revokeIfCurrent(long userId, UUID sessionId, String credentialHash) {
             throw new UnsupportedOperationException();

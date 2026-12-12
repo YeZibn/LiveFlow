@@ -1,17 +1,18 @@
 package com.liveflow.infrastructure.auth.account;
 
-import com.liveflow.infrastructure.auth.account.dao.UserMapper;
-import com.liveflow.infrastructure.auth.account.security.Argon2idPasswordHasher;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.liveflow.core.auth.account.model.UserAccount;
-import com.liveflow.core.auth.account.persistence.UserRepository;
 import com.liveflow.core.auth.account.model.Username;
+import com.liveflow.core.auth.account.persistence.UserRepository;
+import com.liveflow.infrastructure.auth.account.dao.UserMapper;
+import com.liveflow.infrastructure.auth.account.security.Argon2idPasswordHasher;
+
 import java.util.Base64;
+
 import org.junit.jupiter.api.Test;
 
 /** 核对旧版 Argon2id 参数、盐独立性和凭证字符串的脱敏行为。 */
@@ -19,7 +20,7 @@ class Argon2idPasswordHasherTest {
 
     @Test
     void encodesWithLegacyParametersAndIndependentSalts() {
-        var hasher = new Argon2idPasswordHasher();
+        Argon2idPasswordHasher hasher = new Argon2idPasswordHasher();
         String first = hasher.hash("Example42!");
         String second = hasher.hash("Example42!");
         String[] parts = first.split("\\$");
@@ -36,9 +37,9 @@ class Argon2idPasswordHasherTest {
     @Test
     void credentialRepresentationsOmitPasswordHashes() {
         String hash = "sensitive-hash";
-        var account = new UserAccount(7, new Username("Alice"));
-        var credentials = new UserRepository.Credentials(account, hash);
-        var stored = new UserMapper.StoredUser(account.id(), account.username().value(), hash);
+        UserAccount account = new UserAccount(7, new Username("Alice"));
+        UserRepository.Credentials credentials = new UserRepository.Credentials(account, hash);
+        UserMapper.StoredUser stored = new UserMapper.StoredUser(account.id(), account.username().value(), hash);
 
         assertFalse(credentials.toString().contains(hash));
         assertFalse(stored.toString().contains(hash));

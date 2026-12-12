@@ -4,8 +4,6 @@ import com.liveflow.core.auth.account.model.UserAccount;
 import com.liveflow.core.auth.account.model.Username;
 import com.liveflow.core.auth.account.exception.AccountFailure;
 
-import java.util.Optional;
-
 /** 账号用例依赖的持久化契约。 */
 public interface UserRepository {
     /**
@@ -20,10 +18,10 @@ public interface UserRepository {
     /**
      * 按原始拼写读取密码核对所需的数据。
      * @param username 已校验的原样用户名
-     * @return 账号存在时返回凭证数据，否则返回空结果
+     * @return 账号存在时返回凭证数据，否则返回 null
      * @throws AccountFailure 账号存储不可用
      */
-    Optional<Credentials> findCredentials(Username username);
+    Credentials findCredentials(Username username);
 
     /**
      * 仅在凭证核对路径中使用的数据，字符串表示隐藏密码哈希。

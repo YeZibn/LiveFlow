@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.liveflow.LiveFlowApplication;
 import com.liveflow.infrastructure.room.broadcast.RoomBroadcastMessage;
 import com.liveflow.infrastructure.room.broadcast.RoomBroadcastRedisPublisher;
+
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -14,6 +16,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
@@ -96,7 +99,7 @@ class RoomMessageBroadcastConsumerIntegrationTest {
         long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
         while (System.nanoTime() < deadline) {
             for (MessageListenerContainer container : registry.getListenerContainers()) {
-                var assigned = container.getAssignedPartitions();
+                Collection<TopicPartition> assigned = container.getAssignedPartitions();
                 if (assigned != null && assigned.contains(partition)) return;
             }
             Thread.sleep(50);
