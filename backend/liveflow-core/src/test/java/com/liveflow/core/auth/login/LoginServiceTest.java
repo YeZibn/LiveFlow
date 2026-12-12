@@ -38,10 +38,16 @@ class LoginServiceTest {
         }) {
             try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
                 context.getEnvironment().setActiveProfiles(profiles);
-                context.registerBean(AccountService.class, () -> new AccountService(accounts, new TestHasher()));
-                context.registerBean(SessionService.class, () -> sessionService);
-                context.scan("com.liveflow.core.auth.login");
+                context.registerBean(UserRepository.class, () -> accounts);
+                context.registerBean(PasswordHasher.class, TestHasher::new);
+                context.registerBean(SessionRepository.class, () -> sessions);
+                context.scan("com.liveflow.core.auth.account.service",
+                        "com.liveflow.core.auth.session.service", "com.liveflow.core.auth.login.service");
                 context.refresh();
+                boolean mysqlEnabled = java.util.Arrays.asList(profiles).contains("mysql");
+                boolean redisEnabled = java.util.Arrays.asList(profiles).contains("redis");
+                assertEquals(mysqlEnabled, context.getBeansOfType(AccountService.class).size() == 1);
+                assertEquals(redisEnabled, context.getBeansOfType(SessionService.class).size() == 1);
                 boolean expected = profiles.length == 2;
                 assertEquals(expected, context.getBeansOfType(LoginService.class).size() == 1);
                 if (expected) {

@@ -16,12 +16,17 @@ import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Objects;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Profile;
+import org.springframework.stereotype.Service;
 
 /**
  * 认证会话用例，负责签发凭证、核验当前会话以及退出会话。
  * 多个应用实例通过 SessionRepository 共享当前会话。
  */
-public final class SessionService {
+@Service
+@Profile("redis")
+public class SessionService {
     /** 会话从创建起最多有效 7 天，读取不会延长期限。 */
     private static final Duration SESSION_LIFETIME = Duration.ofDays(7);
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -29,6 +34,7 @@ public final class SessionService {
     private final Clock clock;
 
     /** @param sessionRepository 认证会话的共享存储 */
+    @Autowired
     public SessionService(SessionRepository sessionRepository) {
         this(sessionRepository, Clock.systemUTC());
     }

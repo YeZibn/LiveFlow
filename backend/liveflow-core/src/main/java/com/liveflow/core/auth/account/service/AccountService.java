@@ -8,9 +8,13 @@ import com.liveflow.core.auth.account.security.PasswordHasher;
 import com.liveflow.core.auth.account.exception.AccountFailure;
 
 import java.util.UUID;
+import org.springframework.context.annotation.Profile;
+import org.springframework.stereotype.Service;
 
 /** 编排账号创建和密码核对，供后续注册和登录流程复用。 */
-public final class AccountService {
+@Service
+@Profile("mysql")
+public class AccountService {
     private final UserRepository userRepository;
     private final PasswordHasher passwordHasher;
     /** 账号缺失时使用的占位哈希，在创建服务时生成一次。 */

@@ -19,7 +19,7 @@ import org.springframework.stereotype.Service;
  */
 @Service
 @Profile("mysql & redis")
-public final class LoginService {
+public class LoginService {
     /** 负责核对用户名和密码。 */
     private final AccountService accountService;
     /** 负责签发认证会话。 */

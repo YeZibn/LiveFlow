@@ -3,12 +3,10 @@ package com.liveflow.api.auth.config;
 import com.liveflow.api.auth.filter.AuthRequestFilter;
 
 import com.liveflow.core.auth.session.service.SessionService;
-import com.liveflow.core.auth.session.persistence.SessionRepository;
 import java.util.ArrayList;
 import java.util.List;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -25,19 +23,6 @@ import org.springframework.web.filter.CorsFilter;
  */
 @Configuration(proxyBeanMethods = false)
 public class AuthHttpConfiguration {
-    /**
-     * 只有实际装配了会话仓储时才提供会话用例。
-     * 仓储接口位于 core，Redis 实现位于 infrastructure；这里负责把两者组装起来。
-     *
-     * @param store 当前启用的会话存储实现
-     * @return 使用该存储的会话服务
-     */
-    @Bean
-    @ConditionalOnBean(SessionRepository.class)
-    SessionService sessionService(SessionRepository store) {
-        return new SessionService(store);
-    }
-
     /**
      * 配置浏览器跨源访问规则，处理可信来源的请求和 OPTIONS 预检。
      * CORS 约束浏览器的跨源访问，不是对调用方的身份认证。
