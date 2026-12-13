@@ -1,23 +1,34 @@
 package com.liveflow.infrastructure.room.dao;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
 
-/** 历史弹幕 SQL 映射；业务转换和重复键处理由仓储负责。 */
+/** 历史弹幕 SQL 映射；重复键保留原行，其他数据库错误向上抛出。 */
 @Mapper
 public interface RoomMessageHistoryMapper {
     /**
-     * 使用普通 INSERT 插入一条历史弹幕。
-     * 唯一键重复时数据库抛出异常，不使用可能掩盖其他错误的 INSERT IGNORE。
-     * @param row 已转换为数据库字段类型的弹幕
-     * @return 插入的行数，正常为 1
+     * 将非空列表展开为一条多行 INSERT。重复行保留已有正文，其他行继续插入。
+     * content = content 取原行的值，不引用待插入的新正文。
+     * 避免对自增 id 自赋值，同批重复时可能与本次分配的自增值冲突。
+     * 两个唯一索引都走同一分支，不再按受影响行数推断哪种键发生冲突。
+     *
+     * @param rows 已转换为数据库字段类型的历史弹幕
      */
     @Insert("""
+            <script>
             INSERT INTO room_messages (message_id, room_uuid, room_seq, sender_user_id, content, created_at)
-            VALUES (#{messageId}, #{roomUuid}, #{roomSeq}, #{senderUserId}, #{content}, #{createdAt})
+            VALUES
+            <foreach collection="rows" item="row" separator=",">
+                (#{row.messageId}, #{row.roomUuid}, #{row.roomSeq},
+                 #{row.senderUserId}, #{row.content}, #{row.createdAt})
+            </foreach>
+            ON DUPLICATE KEY UPDATE content = content
+            </script>
             """)
-    int insert(NewRoomMessage row);
+    void insertBatch(@Param("rows") List<NewRoomMessage> rows);
 
     /**
      * 历史弹幕插入参数；时间已转换为 UTC 日期时间并截断到毫秒。

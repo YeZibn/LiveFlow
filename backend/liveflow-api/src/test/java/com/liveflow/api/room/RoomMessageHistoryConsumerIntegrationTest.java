@@ -28,6 +28,7 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -47,6 +48,7 @@ class RoomMessageHistoryConsumerIntegrationTest {
                     .profiles("mysql", "kafka", "history-consumer-test").web(WebApplicationType.NONE)
                     .run("--liveflow.room.message.kafka.accepted-topic=" + topic,
                             "--liveflow.room.message.kafka.history-group-id=" + group,
+                            "--spring.kafka.listener.auto-startup=false",
                             "--spring.kafka.bootstrap-servers=" + bootstrapServers)) {
                 KafkaTemplate<String, String> kafkaTemplate = context.getBean(KafkaTemplate.class);
                 JsonMapper jsonMapper = context.getBean(JsonMapper.class);
@@ -60,6 +62,8 @@ class RoomMessageHistoryConsumerIntegrationTest {
                     send(kafkaTemplate, topic, roomId, message(jsonMapper, roomId, UUID.randomUUID(), 1, "序号冲突"));
                     send(kafkaTemplate, topic, roomId, message(jsonMapper, roomId, UUID.randomUUID(), 2, "模拟数据库故障"));
                     send(kafkaTemplate, topic, roomId, message(jsonMapper, roomId, UUID.randomUUID(), 3, "后续正常"));
+                    // 先写满测试数据，再启动监听器，覆盖同批中坏消息与数据库故障并存的情形。
+                    context.getBean(KafkaListenerEndpointRegistry.class).start();
                     TopicPartition partition = new TopicPartition(topic, 0);
                     long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
                     long committed = -1;
@@ -73,8 +77,9 @@ class RoomMessageHistoryConsumerIntegrationTest {
                     }
                     assertEquals(6, committed, "所有记录应按约定处理并推进位点");
                     assertEquals(3, failures.get(), "首次调用加两次重试");
-                    assertEquals(2, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM room_messages WHERE room_uuid = ?",
-                            Integer.class, roomId.toString()));
+                    assertEquals(List.of("正常", "后续正常"), jdbcTemplate.queryForList(
+                            "SELECT content FROM room_messages WHERE room_uuid = ? ORDER BY room_seq",
+                            String.class, roomId.toString()));
                 } finally {
                     jdbcTemplate.update("DELETE FROM room_messages WHERE room_uuid = ?", roomId.toString());
                 }
@@ -107,12 +112,17 @@ class RoomMessageHistoryConsumerIntegrationTest {
         RoomMessageHistoryRepository historyTestRepository(
                 @Qualifier("roomMessageHistoryRepositoryImpl") RoomMessageHistoryRepository delegate,
                 AtomicInteger historyFailureCount) {
-            return roomMessage -> {
-                if ("模拟数据库故障".equals(roomMessage.content())) {
-                    historyFailureCount.incrementAndGet();
-                    throw new DataAccessResourceFailureException("测试数据库异常");
+            return messages -> {
+                for (RoomMessage message : messages) {
+                    if ("模拟数据库故障".equals(message.content())) {
+                        // 仅统计定位到单条后的尝试次数，批量探测次数取决于 poll 边界。
+                        if (messages.size() == 1) {
+                            historyFailureCount.incrementAndGet();
+                        }
+                        throw new DataAccessResourceFailureException("测试数据库异常");
+                    }
                 }
-                return delegate.save(roomMessage);
+                delegate.saveBatch(messages);
             };
         }
     }

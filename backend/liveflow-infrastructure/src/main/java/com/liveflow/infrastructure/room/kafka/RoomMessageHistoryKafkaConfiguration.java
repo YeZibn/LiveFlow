@@ -14,15 +14,15 @@ import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.FixedBackOff;
 
-/** 历史组专用监听容器；广播组以后可独立指定自己的容器和错误策略。 */
+/** 历史组专用监听容器；与广播组的批量大小和重试策略相互独立。 */
 @Configuration
 @Profile("mysql & kafka")
 public class RoomMessageHistoryKafkaConfiguration {
     private static final Logger LOGGER = LoggerFactory.getLogger(RoomMessageHistoryKafkaConfiguration.class);
 
     /**
-     * 创建历史组专用工厂：单条消费、手动立即确认和同步位点提交。
-     * 未处理异常最多重试两次，耗尽后记录元信息并按约定跳过。
+     * 创建历史组专用工厂：批量消费、手动立即确认和同步位点提交。
+     * 监听器报告具体失败记录后，最多重试两次，耗尽后跳过该条并继续处理后续记录。
      * @param configurer Spring Boot 提供的 Kafka 配置器
      * @param consumerFactory 已配置字符串反序列化的消费者工厂
      * @return 历史监听容器工厂
@@ -32,7 +32,7 @@ public class RoomMessageHistoryKafkaConfiguration {
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer, ConsumerFactory<Object, Object> consumerFactory) {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
-        factory.setBatchListener(false);
+        factory.setBatchListener(true);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         factory.getContainerProperties().setSyncCommits(true);
 

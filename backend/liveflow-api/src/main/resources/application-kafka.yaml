@@ -32,8 +32,10 @@ liveflow:
       kafka:
         # 本地显式创建的弹幕主题，后续生产者读取该配置。
         accepted-topic: ${LIVEFLOW_KAFKA_ACCEPTED_TOPIC:liveflow.room-messages.accepted}
-        # 历史组独立于未来的广播消费组。
+        # 历史组独立提交消费位点。
         history-group-id: ${LIVEFLOW_KAFKA_HISTORY_GROUP:liveflow-room-message-history}
+        # 历史组每次最多拉取 100 条，不足一批直接写入。
+        history-max-poll-records: 100
         # 广播消费组：负责将弹幕发布到 Redis 房间频道。
         broadcast:
           # 多个应用实例使用同一个组 ID，共同消费广播任务。
