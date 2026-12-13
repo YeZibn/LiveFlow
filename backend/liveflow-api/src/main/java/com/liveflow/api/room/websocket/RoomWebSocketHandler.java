@@ -39,11 +39,11 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     private static final Duration AUTH_TIMEOUT = Duration.ofSeconds(5);
     /** 认证文本消息的最大载荷大小，单位为字节。 */
     private static final int AUTH_FRAME_MAX_BYTES = 1024;
-    /** 鉴权通过后供后续房间登记读取的可信绑定属性。 */
+    /** 房间登记成功后写入 Socket 属性的服务端 Ticket 绑定。 */
     public static final String BINDING_ATTRIBUTE = RoomTicketBinding.class.getName();
     /** 兑换一次性 Ticket 并复查会话与房间。 */
     private final RoomTicketService roomTicketService;
-    /** 本实例的房间连接集合。 */
+    /** 协调本实例的 Redis 订阅和房间成员登记。 */
     private final RoomSubscriptions roomSubscriptions;
     /** 使用严格读取选项解析客户端认证首帧。 */
     private final ObjectReader authReader;
@@ -51,9 +51,11 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     private final JsonMapper json;
     /** 每条连接的待发弹幕队列容量。 */
     private final int messageQueueCapacity;
+    /** 每次从单连接队列取出的最大弹幕条数。 */
     private final int batchMaxMessages;
+    /** 空队列等到首条弹幕后允许继续合批的时间。 */
     private final Duration batchMaxWait;
-    /** 本机连接状态；连接关闭或失败时按 ID 删除。 */
+    /** 按连接 ID 跟踪所有本机连接，包含尚未加入 RoomConnections 的待认证连接。 */
     private final Map<String, WebSocketConnection> connections = new ConcurrentHashMap<>();
     /** 应用停止时拒绝新连接，并用于处理建连与停止之间的竞态。 */
     private final AtomicBoolean stopping = new AtomicBoolean(false);
@@ -75,10 +77,16 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
             @Value("${liveflow.room.websocket.batch-max-wait-ms:30}") long batchMaxWaitMillis) {
         this.roomTicketService = roomTicketService;
         this.roomSubscriptions = roomSubscriptions;
-        if (messageQueueCapacity <= 0) throw new IllegalArgumentException("WebSocket 弹幕队列容量必须大于 0");
+        if (messageQueueCapacity <= 0) {
+            throw new IllegalArgumentException("WebSocket 弹幕队列容量必须大于 0");
+        }
         this.messageQueueCapacity = messageQueueCapacity;
-        if (batchMaxMessages <= 0) throw new IllegalArgumentException("单批弹幕数量必须大于 0");
-        if (batchMaxWaitMillis < 0) throw new IllegalArgumentException("微批等待时间不能小于 0");
+        if (batchMaxMessages <= 0) {
+            throw new IllegalArgumentException("单批弹幕数量必须大于 0");
+        }
+        if (batchMaxWaitMillis < 0) {
+            throw new IllegalArgumentException("微批等待时间不能小于 0");
+        }
         this.batchMaxMessages = batchMaxMessages;
         this.batchMaxWait = Duration.ofMillis(batchMaxWaitMillis);
         this.json = json;
@@ -110,8 +118,11 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
             closeConnection(pending, CloseStatus.GOING_AWAY);
             return;
         }
+        // 启动后再次检查停止标记，覆盖服务在登记连接期间开始关闭的情况。
         pending.startTimeout();
-        if (stopping.get()) closeConnection(pending, CloseStatus.GOING_AWAY);
+        if (stopping.get()) {
+            closeConnection(pending, CloseStatus.GOING_AWAY);
+        }
     }
 
     /**
@@ -155,13 +166,16 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
                 closeConnection(pending, CloseStatus.GOING_AWAY);
                 return;
             }
-            // 绑定来自服务端 Ticket 记录，后续广播可读取此可信属性。
+            // 保存服务端确认的身份和房间信息。广播通过 RoomConnections 查找连接。
             socket.getAttributes().put(BINDING_ATTRIBUTE, binding);
             // 仅在 Redis 订阅确认且本机登记完成后回复。
             String payload = "{\"type\":\"authenticated\",\"roomId\":\"" + binding.roomId() + "\"}";
             socket.sendMessage(new TextMessage(payload));
             // 认证消息写出成功后才允许弹幕进入该连接队列。
-            if (!pending.markReady()) closeConnection(pending, CloseStatus.GOING_AWAY);
+            // 写出期间可能收到关闭事件，只有仍处于已认证状态的连接才能启动发送线程。
+            if (!pending.markReady()) {
+                closeConnection(pending, CloseStatus.GOING_AWAY);
+            }
         } catch (JacksonException | RoomTicketFailure failure) {
             // 首帧格式错误、Ticket 不可用或房间不存在，均终止本次认证。
             closeConnection(pending, CloseStatus.POLICY_VIOLATION);
@@ -208,7 +222,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      */
     @Override
     public void afterConnectionClosed(WebSocketSession socket, CloseStatus status) {
-        // 客户端关闭、服务端主动关闭及传输故障可能同时触发清理。
+        // 此时底层连接已经关闭，只清理本地状态。主动关闭路径可能已先移除了连接。
         WebSocketConnection pending = connections.remove(socket.getId());
         if (pending != null) {
             pending.markClosed();
@@ -239,7 +253,7 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      * @param pending 已超时的连接对象
      */
     private void onAuthenticationTimeout(WebSocketConnection pending) {
-        // 条件移除确保只删除与该回调匹配的状态，不误删其他状态对象。
+        // 超时线程已将状态改为 CLOSED，不能再走依赖 markClosed 成功的关闭路径。
         connections.remove(pending.socket().getId(), pending);
         removeFromRoom(pending);
         closeQuietly(pending.socket(), CloseStatus.POLICY_VIOLATION);
@@ -257,8 +271,11 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      */
     private void closeFromEvent(WebSocketSession socket, CloseStatus status) {
         WebSocketConnection pending = connections.get(socket.getId());
-        if (pending == null) closeAsync(socket, status);
-        else closeConnection(pending, status);
+        if (pending == null) {
+            closeAsync(socket, status);
+        } else {
+            closeConnection(pending, status);
+        }
     }
 
     /**
@@ -268,11 +285,13 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      * @param status WebSocket 关闭状态
      */
     private void closeConnection(WebSocketConnection pending, CloseStatus status) {
+        // 认证失败、发送故障和服务停止可能同时到达，只有首次关闭的调用方继续。
         if (!pending.markClosed()) {
             return;
         }
         connections.remove(pending.socket().getId(), pending);
         removeFromRoom(pending);
+        // 先完成本地清理，再异步关闭网络连接，避免关闭回调重复处理房间登记。
         closeAsync(pending.socket(), status);
     }
 
@@ -282,7 +301,9 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      */
     private void removeFromRoom(WebSocketConnection pending) {
         java.util.UUID roomId = pending.roomId();
-        if (roomId != null) roomSubscriptions.leave(roomId, pending.socket().getId());
+        if (roomId != null) {
+            roomSubscriptions.leave(roomId, pending.socket().getId());
+        }
     }
 
     /**
@@ -302,7 +323,9 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
      */
     private void closeQuietly(WebSocketSession socket, CloseStatus status) {
         try {
-            if (socket.isOpen()) socket.close(status);
+            if (socket.isOpen()) {
+                socket.close(status);
+            }
         } catch (IOException ignored) {
             // 不输出消息正文或 Ticket，避免泄漏认证凭证。
         }

@@ -9,18 +9,29 @@ import java.util.Objects;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
-/** 单条 WebSocket 连接的待发弹幕队列；满时每加入一条便丢弃一条最旧弹幕。 */
+/**
+ * 单条 WebSocket 连接的有界待发队列。Redis 回调向队尾追加，发送线程从队头取出。
+ *
+ * <p>每条弹幕独立保存，队满时可以只淘汰最旧的一条。取出的批次交给发送器，
+ * 不再占用队列容量。慢连接只会淘汰自己队列中的消息。
+ */
 public final class WebSocketMessageQueue {
+    /** 最多保留的待发条数，不包含发送器已经取出的批次。 */
     private final int capacity;
+    /** 按入队顺序保存单条弹幕的原始 JSON。 */
     private final Deque<String> messages = new ArrayDeque<>();
-    /** 保护队列及关闭状态，并唤醒等待弹幕的发送线程。 */
+    /** 仅保护本连接的队列和关闭状态，发送器在释放锁后才组帧和写网络。 */
     private final ReentrantLock lock = new ReentrantLock();
+    /** 发送线程用同一个条件等待首条消息、后续消息或关闭通知。 */
     private final Condition changed = lock.newCondition();
+    /** 关闭后拒绝入队，等待中的取批操作返回空列表。 */
     private boolean closed;
 
     /** @param capacity 最多保留的待发弹幕条数，必须大于零 */
     public WebSocketMessageQueue(int capacity) {
-        if (capacity <= 0) throw new IllegalArgumentException("WebSocket 弹幕队列容量必须大于 0");
+        if (capacity <= 0) {
+            throw new IllegalArgumentException("WebSocket 弹幕队列容量必须大于 0");
+        }
         this.capacity = capacity;
     }
 
@@ -36,8 +47,12 @@ public final class WebSocketMessageQueue {
             if (closed) {
                 return false;
             }
-            if (messages.size() == capacity) messages.removeFirst();
+            // 先移除队头再追加，队满时无需等待慢客户端发送完成。
+            if (messages.size() == capacity) {
+                messages.removeFirst();
+            }
             messages.addLast(payload);
+            // 每条连接只有一个发送线程。唤醒后由它判断是否已经满足取批条件。
             changed.signal();
             return true;
         } finally {
@@ -54,28 +69,41 @@ public final class WebSocketMessageQueue {
      * @throws InterruptedException 等待期间线程被中断
      */
     public List<String> takeBatch(int maxMessages, Duration maxWait) throws InterruptedException {
-        if (maxMessages <= 0) throw new IllegalArgumentException("单批弹幕数量必须大于 0");
+        if (maxMessages <= 0) {
+            throw new IllegalArgumentException("单批弹幕数量必须大于 0");
+        }
         Objects.requireNonNull(maxWait, "微批等待时间不能为空");
-        if (maxWait.isNegative()) throw new IllegalArgumentException("微批等待时间不能小于 0");
+        if (maxWait.isNegative()) {
+            throw new IllegalArgumentException("微批等待时间不能小于 0");
+        }
         lock.lockInterruptibly();
         try {
+            // 取批时已有积压就立即发送，即使还没凑满一批也不再额外等待。
             boolean waitedForFirstMessage = messages.isEmpty();
-            while (!closed && messages.isEmpty()) changed.await();
+            // await 会释放队列锁，醒来后重新取得锁。循环检查条件以处理虚假唤醒。
+            while (!closed && messages.isEmpty()) {
+                changed.await();
+            }
             if (closed) {
                 return List.of();
             }
             if (waitedForFirstMessage) {
+                // 等到第一条消息后才开始合批，空闲时间不占用合批时间。
                 long remainingNanos = maxWait.toNanos();
                 while (!closed && messages.size() < maxMessages && remainingNanos > 0) {
+                    // 沿用上次等待剩余的时间，后续每条消息都不会重新开启完整窗口。
                     remainingNanos = changed.awaitNanos(remainingNanos);
                 }
             }
             if (closed) {
                 return List.of();
             }
+            // 合批等待期间可能有多条消息入队，超出单批上限的部分留给下一轮。
             int count = Math.min(maxMessages, messages.size());
             List<String> batch = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) batch.add(messages.removeFirst());
+            for (int i = 0; i < count; i++) {
+                batch.add(messages.removeFirst());
+            }
             return batch;
         } finally {
             lock.unlock();
@@ -85,13 +113,21 @@ public final class WebSocketMessageQueue {
     /** @return 按入队顺序排列的不可修改快照 */
     public List<String> snapshot() {
         lock.lock();
-        try { return List.copyOf(messages); } finally { lock.unlock(); }
+        try {
+            return List.copyOf(messages);
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** @return 队列是否已经关闭 */
     public boolean isClosed() {
         lock.lock();
-        try { return closed; } finally { lock.unlock(); }
+        try {
+            return closed;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** 关闭队列、清除待发消息，并唤醒等待中的发送线程；允许重复调用。 */
@@ -100,7 +136,10 @@ public final class WebSocketMessageQueue {
         try {
             closed = true;
             messages.clear();
+            // 无论发送线程在等首条消息还是等合批，都要让它醒来检查关闭状态。
             changed.signalAll();
-        } finally { lock.unlock(); }
+        } finally {
+            lock.unlock();
+        }
     }
 }

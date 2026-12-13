@@ -7,7 +7,12 @@ import java.util.concurrent.ConcurrentMap;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
-/** 当前实例的房间连接集合，不包含其他实例的连接，也不代表全局在线人数。 */
+/**
+ * 按房间查找本实例中已登记的连接，供 Redis 消息回调批量投递。
+ *
+ * <p>Handler 按连接 ID 管理从握手到关闭的整个生命周期。这里仅索引已加入房间的连接，
+ * 两处引用同一个 WebSocketConnection，共用状态和队列。房间成员数不代表全局在线人数。
+ */
 @Component
 @Profile("mysql & redis")
 public class RoomConnections {
@@ -21,9 +26,12 @@ public class RoomConnections {
      * @param connection 本实例的 WebSocket 连接对象
      */
     public void join(UUID roomId, WebSocketConnection connection) {
+        // 将创建成员表和加入连接放在一次更新中，与同房间的离开操作互斥。
         rooms.compute(roomId, (key, members) -> {
             ConcurrentMap<String, WebSocketConnection> current = members;
-            if (current == null) current = new ConcurrentHashMap<>();
+            if (current == null) {
+                current = new ConcurrentHashMap<>();
+            }
             current.put(connection.connectionId(), connection);
             return current;
         });
@@ -38,6 +46,7 @@ public class RoomConnections {
         rooms.computeIfPresent(roomId, (key, members) -> {
             members.remove(connectionId);
             if (members.isEmpty()) {
+                // computeIfPresent 收到 null 会删除外层房间条目，避免保留空成员表。
                 return null;
             }
             return members;
@@ -55,6 +64,7 @@ public class RoomConnections {
         if (members == null) {
             return List.of();
         }
+        // 只复制连接引用，后续广播仍能看到每条连接最新的状态。
         return List.copyOf(members.values());
     }
 
@@ -72,5 +82,4 @@ public class RoomConnections {
             connection.offerMessage(payload);
         }
     }
-
 }

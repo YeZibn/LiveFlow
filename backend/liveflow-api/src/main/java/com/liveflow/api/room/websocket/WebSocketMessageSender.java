@@ -16,16 +16,30 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
-/** 一条连接独占的虚拟线程发送器；同步发送上一批后，再从队列取下一批。 */
+/**
+ * 每条连接由一个虚拟线程串行发送弹幕，保证同一连接不会并发写入两个批次。
+ *
+ * <p>同步发送期间，Redis 回调仍可以向本连接的队列追加消息。
+ * 发送返回后再取下一批。关闭队列能唤醒等待取批的线程，无法中断正在进行的网络写入。
+ */
 public final class WebSocketMessageSender {
+    /** 仅记录故障类型和定位连接所需的信息。 */
     private static final Logger log = LoggerFactory.getLogger(WebSocketMessageSender.class);
+    /** 写出 authenticated 后交给当前发送线程使用的连接。 */
     private final WebSocketSession socket;
+    /** 与连接共享的待发队列，关闭时通知发送循环退出。 */
     private final WebSocketMessageQueue queue;
+    /** 构造批量消息并序列化为 WebSocket 文本。 */
     private final JsonMapper json;
+    /** 拒绝重复字段和尾随内容，确保每条输入只有一个 JSON 值。 */
     private final ObjectReader messageReader;
+    /** 一条 WebSocket 消息最多包含的弹幕数。 */
     private final int maxBatchMessages;
+    /** 从空队列等到首条弹幕后，允许继续合批的最长时间。 */
     private final Duration maxBatchWait;
+    /** 通知 Handler 清理异常连接及其房间登记。 */
     private final Runnable failureAction;
+    /** 认证响应写出成功后才启动，避免弹幕抢在认证响应之前写出。 */
     private final Thread senderThread;
 
     /**
@@ -42,10 +56,14 @@ public final class WebSocketMessageSender {
         this.socket = Objects.requireNonNull(socket, "WebSocket 连接不能为空");
         this.queue = Objects.requireNonNull(queue, "弹幕队列不能为空");
         this.json = Objects.requireNonNull(json, "JSON 映射器不能为空");
-        if (maxBatchMessages <= 0) throw new IllegalArgumentException("单批弹幕数量必须大于 0");
+        if (maxBatchMessages <= 0) {
+            throw new IllegalArgumentException("单批弹幕数量必须大于 0");
+        }
         this.maxBatchMessages = maxBatchMessages;
         this.maxBatchWait = Objects.requireNonNull(maxBatchWait, "微批等待时间不能为空");
-        if (maxBatchWait.isNegative()) throw new IllegalArgumentException("微批等待时间不能小于 0");
+        if (maxBatchWait.isNegative()) {
+            throw new IllegalArgumentException("微批等待时间不能小于 0");
+        }
         this.failureAction = Objects.requireNonNull(failureAction, "发送失败处理动作不能为空");
         this.messageReader = json.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
@@ -54,31 +72,50 @@ public final class WebSocketMessageSender {
     }
 
     /** 启动当前连接唯一的发送线程，只能调用一次。 */
-    public void start() { senderThread.start(); }
+    public void start() {
+        senderThread.start();
+    }
 
     /** 在队列锁外构建和发送帧，避免网络阻塞影响入队。 */
     private void sendLoop() {
         try {
             while (true) {
                 List<String> batch = queue.takeBatch(maxBatchMessages, maxBatchWait);
+                // 队列关闭是正常退出路径，不触发发送失败回调。
                 if (batch.isEmpty()) {
                     return;
                 }
                 String payload = buildFrame(batch);
-                if (payload == null) continue;
-                if (!socket.isOpen()) throw new IOException("WebSocket 已关闭");
+                // 整批都被过滤时继续取下一批，不发送空数组。
+                if (payload == null) {
+                    continue;
+                }
+                // 组帧期间连接可能已关闭。检查通过后仍可能断开，由下方异常分支处理。
+                if (!socket.isOpen()) {
+                    throw new IOException("WebSocket 已关闭");
+                }
+                // 同步写出完成后才进入下一轮，发送失败的批次不重新入队。
                 socket.sendMessage(new TextMessage(payload));
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            if (!queue.isClosed()) failureAction.run();
+            // 队列已关闭说明清理已经开始，只有意外中断才需要通知 Handler。
+            if (!queue.isClosed()) {
+                failureAction.run();
+            }
         } catch (IOException | RuntimeException failure) {
             log.warn("WebSocket 弹幕发送失败，连接 ID：{}，异常类型：{}", socket.getId(), failure.getClass().getSimpleName());
             failureAction.run();
         }
     }
 
-    /** 将单条 JSON 对象合成一帧；无效消息单独跳过，不输出消息正文。 */
+    /**
+     * 将有效的弹幕对象按原顺序放入 messages 数组，保留对象中的全部字段。
+     * 单条解析失败只跳过该条，日志中不记录消息正文。
+     *
+     * @param batch 已从队列取出的单条弹幕 JSON 列表
+     * @return 合并后的文本消息，整批都无效时返回 null
+     */
     private String buildFrame(List<String> batch) {
         ObjectNode frame = json.createObjectNode();
         frame.put("type", "messages");

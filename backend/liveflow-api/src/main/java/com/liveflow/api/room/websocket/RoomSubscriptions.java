@@ -33,6 +33,10 @@ import org.springframework.stereotype.Component;
  *
  * <p>本类只管理当前应用实例的房间和连接，
  * 不记录其他实例的连接，也不表示全局在线人数。
+ *
+ * <p>加入时先取房间分段锁，订阅确认后才短暂获取连接锁登记成员。
+ * 关闭时先在连接锁内标记关闭，释放连接锁后再调用 leave，避免反向持锁等待。
+ * 消息回调直接读取成员快照，无需等待房间分段锁。
  */
 @Component
 @Profile("mysql & redis")
@@ -346,6 +350,7 @@ public class RoomSubscriptions {
             RoomListener listener,
             ChannelTopic topic
     ) {
+        // 即使等待方已经超时，也要等注册调用结束再移除该监听器，避免迟到的注册残留。
         registration.whenComplete((ignored, failure) -> {
             container.removeMessageListener(
                     listener,
@@ -430,6 +435,7 @@ public class RoomSubscriptions {
             );
 
             if (this.channel.equals(subscribedChannel)) {
+                // 只放行等待当前频道的加入流程，其他频道的确认不能代替本次确认。
                 confirmed.countDown();
             }
         }
@@ -448,7 +454,11 @@ public class RoomSubscriptions {
                 Message message,
                 byte[] pattern
         ) {
-            connections.offerToRoom(roomId, new String(message.getBody(), StandardCharsets.UTF_8));
+            // 每条 Redis 消息只解码一次。各连接共享这份字符串，分别决定是否入队。
+            connections.offerToRoom(
+                    roomId,
+                    new String(message.getBody(), StandardCharsets.UTF_8)
+            );
         }
     }
 }

@@ -14,7 +14,14 @@ import tools.jackson.databind.json.JsonMapper;
  *
  * <p>管理 Ticket 认证、超时、房间登记、ready、关闭和单连接待发弹幕队列。
  * 正常状态流转：WAITING → AUTHENTICATING → AUTHENTICATED → READY → CLOSED。
- * authenticated 写出成功后启动单连接发送线程，按批发送待发弹幕。
+ *
+ * <p>Handler 收到首帧时调用 tryBeginAuthentication，兑换 Ticket 后调用
+ * tryCompleteAuthentication。此时只确认了连接资格，订阅和房间登记仍可能失败。
+ * 登记后 Redis 回调就可能找到这条连接，因此要等 Handler 写出 authenticated，
+ * 再由 markReady 启动发送线程并允许弹幕入队。此前到达的弹幕直接丢弃。
+ *
+ * <p>任何未关闭状态都可能因断开或异常进入 CLOSED。关闭后，迟到的认证结果、
+ * 订阅确认或写出回调都不能让连接重新进入 READY。
  * 状态锁只保护短暂的内存操作，不在锁内执行 Redis、MySQL 或 WebSocket 网络 I/O。
  */
 public final class WebSocketConnection {
@@ -52,7 +59,7 @@ public final class WebSocketConnection {
     private UUID roomId;
 
     /**
-     * 创建连接状态；调用方应先放入 Handler 的连接表，再启动超时线程。
+     * 创建连接及两个尚未启动的虚拟线程。先登记到 Handler 的连接表，再启动超时线程。
      * @param socket 当前 WebSocket
      * @param authTimeout 完成 Ticket 鉴权的最长时间
      * @param queueCapacity 待发弹幕队列容量
@@ -61,7 +68,7 @@ public final class WebSocketConnection {
      * @param batchMaxWait 等待微批的最长时间
      * @param timeoutAction 认证超时后的清理动作
      * @param sendFailureAction 弹幕发送失败后的清理动作
-     * @throws IllegalArgumentException 认证超时或队列容量不合法
+     * @throws IllegalArgumentException 认证超时、队列容量或微批参数不合法
      */
     public WebSocketConnection(WebSocketSession socket, Duration authTimeout, int queueCapacity,
             JsonMapper json, int batchMaxMessages, Duration batchMaxWait,
@@ -73,18 +80,24 @@ public final class WebSocketConnection {
         }
         this.messageQueue = new WebSocketMessageQueue(queueCapacity);
         Objects.requireNonNull(sendFailureAction, "发送失败处理动作不能为空");
+        // 发送器只回报失败，连接表和房间登记统一由 Handler 清理。
         this.messageSender = new WebSocketMessageSender(socket, messageQueue, json, batchMaxMessages,
                 batchMaxWait, () -> sendFailureAction.accept(this));
         this.timeoutAction = Objects.requireNonNull(timeoutAction, "认证超时处理动作不能为空");
+        // 从创建连接开始计时，虚拟线程等待调度的时间也计入认证期限。
         this.authDeadlineNanos = System.nanoTime() + authTimeout.toNanos();
         this.timeoutThread = Thread.ofVirtual().name("room-auth-timeout").unstarted(this::waitForTimeout);
     }
 
     /** @return 当前连接的底层 WebSocketSession */
-    public WebSocketSession socket() { return socket; }
+    public WebSocketSession socket() {
+        return socket;
+    }
 
     /** @return WebSocket 连接 ID */
-    public String connectionId() { return socket.getId(); }
+    public String connectionId() {
+        return socket.getId();
+    }
 
     /** 登记后启动认证超时等待；连接已结束或已经启动时不再启动。 */
     public synchronized void startTimeout() {
@@ -109,9 +122,11 @@ public final class WebSocketConnection {
      * @return 仍在期限内且连接未关闭时为 true
      */
     public synchronized boolean tryCompleteAuthentication() {
+        // 兑换 Ticket 时没有持锁。期间连接可能已断开，也可能已到期但超时线程尚未执行。
         if (state != State.AUTHENTICATING || isPastDeadline()) {
             return false;
         }
+        // 认证期限到此结束，唤醒超时线程退出。后续订阅由 RoomSubscriptions 单独计时。
         state = State.AUTHENTICATED;
         timeoutThread.interrupt();
         return true;
@@ -130,6 +145,7 @@ public final class WebSocketConnection {
         if (state != State.AUTHENTICATED || this.roomId != null) {
             return false;
         }
+        // 在同一临界区完成登记和记录房间 ID，避免关闭方看到已登记却找不到房间的连接。
         registration.run();
         this.roomId = roomId;
         return true;
@@ -145,6 +161,7 @@ public final class WebSocketConnection {
             return false;
         }
         state = State.READY;
+        // 启动和关闭由同一把锁协调，重复调用 markReady 不会再次启动线程。
         messageSender.start();
         return true;
     }
@@ -160,6 +177,7 @@ public final class WebSocketConnection {
         if (state != State.READY) {
             return false;
         }
+        // 保持连接锁直到入队结束，避免通过状态检查后与关闭清空队列交错。
         return messageQueue.offer(payload);
     }
 
@@ -167,13 +185,19 @@ public final class WebSocketConnection {
      * 获取尚未被发送线程取出的待发队列快照，用于测试和观察。
      * @return 按入队顺序排列的不可修改快照
      */
-    public synchronized List<String> messageSnapshot() { return messageQueue.snapshot(); }
+    public synchronized List<String> messageSnapshot() {
+        return messageQueue.snapshot();
+    }
 
     /** @return 已登记的房间 ID；未登记时返回 null */
-    public synchronized UUID roomId() { return roomId; }
+    public synchronized UUID roomId() {
+        return roomId;
+    }
 
     /** @return 处于 READY 状态时为 true */
-    public synchronized boolean isReady() { return state == State.READY; }
+    public synchronized boolean isReady() {
+        return state == State.READY;
+    }
 
     /**
      * 首次标记连接关闭并清空队列；底层 Socket 和房间清理由调用方在锁外负责。
@@ -185,20 +209,30 @@ public final class WebSocketConnection {
         }
         state = State.CLOSED;
         messageQueue.close();
-        if (Thread.currentThread() != timeoutThread) timeoutThread.interrupt();
+        // 外部关闭要唤醒仍在等待的超时线程。发送线程由队列关闭唤醒。
+        if (Thread.currentThread() != timeoutThread) {
+            timeoutThread.interrupt();
+        }
         return true;
     }
 
     /** 等待认证截止时间；确定超时后在状态锁外调用 Handler 清理动作。 */
     private void waitForTimeout() {
         try {
+            // 只等待截止时间之前剩余的时长，避免把调度延迟再加到超时时间上。
             long remaining = authDeadlineNanos - System.nanoTime();
-            if (remaining > 0) TimeUnit.NANOSECONDS.sleep(remaining);
+            if (remaining > 0) {
+                TimeUnit.NANOSECONDS.sleep(remaining);
+            }
         } catch (InterruptedException interrupted) {
+            // 认证完成或连接关闭都会打断等待。恢复中断标记后退出，不再触发超时回调。
             Thread.currentThread().interrupt();
             return;
         }
-        if (tryMarkTimedOut()) timeoutAction.accept(this);
+        // 先在锁内确认超时并切换状态，再在锁外让 Handler 移除连接并关闭网络通道。
+        if (tryMarkTimedOut()) {
+            timeoutAction.accept(this);
+        }
     }
 
     /** 与认证完成和关闭使用同一把锁裁决；成功超时时清空队列。 */
@@ -211,6 +245,8 @@ public final class WebSocketConnection {
         return true;
     }
 
-    /** 调用方必须持有当前连接对象的状态锁。 */
-    private boolean isPastDeadline() { return System.nanoTime() - authDeadlineNanos >= 0; }
+    /** 使用单调时钟比较时间差，避免系统时间调整影响超时判断。调用方须持有连接锁。 */
+    private boolean isPastDeadline() {
+        return System.nanoTime() - authDeadlineNanos >= 0;
+    }
 }
