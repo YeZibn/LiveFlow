@@ -36,7 +36,7 @@ liveflow:
         history-group-id: ${LIVEFLOW_KAFKA_HISTORY_GROUP:liveflow-room-message-history}
         # 历史组每次最多拉取 100 条，不足一批直接写入。
         history-max-poll-records: 100
-        # 广播消费组：负责将弹幕发布到 Redis 房间频道。
+        # 广播消费组：同步提交本批位点后发布到 Redis，发布失败不重试。
         broadcast:
           # 多个应用实例使用同一个组 ID，共同消费广播任务。
           group-id: ${LIVEFLOW_KAFKA_BROADCAST_GROUP:liveflow-room-message-broadcast}
@@ -44,7 +44,3 @@ liveflow:
           max-poll-records: 100
           # 没有可用的已提交位点时，从最新位置开始消费。
           auto-offset-reset: latest
-          # Redis 发布失败后的等待时间，单位毫秒。
-          retry-interval-ms: 1000
-          # 首次失败后最多重试一次；即最多执行两次。
-          max-retries: 1

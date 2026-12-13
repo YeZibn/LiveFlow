@@ -14,7 +14,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.kafka.clients.admin.Admin;
@@ -44,11 +43,11 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.MessageListenerContainer;
 import tools.jackson.databind.json.JsonMapper;
 
-/** 真实 Kafka、Redis 验证失败批次只重试一次、提交位点并继续消费。 */
+/** 真实 Kafka、Redis 验证发布前提交位点、发布失败不重试并继续消费。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_BROADCAST_KAFKA_TEST", matches = "true")
 class RoomMessageBroadcastConsumerIntegrationTest {
     @Test
-    void failedBatchRetriesOnceThenCommitsAndProcessesLaterMessage() throws Exception {
+    void commitsBeforePublishingAndSkipsFailedBroadcastWithoutRetry() throws Exception {
         String bootstrap = System.getenv().getOrDefault("LIVEFLOW_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:19092");
         String topic = "broadcast-test-" + UUID.randomUUID();
         String group = "broadcast-test-" + UUID.randomUUID();
@@ -59,12 +58,10 @@ class RoomMessageBroadcastConsumerIntegrationTest {
                     .profiles("redis", "kafka", "broadcast-consumer-test").web(WebApplicationType.NONE)
                     .run("--liveflow.room.message.kafka.accepted-topic=" + topic,
                             "--liveflow.room.message.kafka.broadcast.group-id=" + group,
-                            "--liveflow.room.message.kafka.broadcast.retry-interval-ms=100",
                             "--spring.kafka.bootstrap-servers=" + bootstrap)) {
                 KafkaTemplate<String, String> kafka = context.getBean(KafkaTemplate.class);
                 JsonMapper json = context.getBean(JsonMapper.class);
-                AtomicInteger attempts = context.getBean(AtomicInteger.class);
-                AtomicBoolean broken = context.getBean(AtomicBoolean.class);
+                PublishProbe probe = context.getBean(PublishProbe.class);
                 TopicPartition partition = new TopicPartition(topic, 0);
                 KafkaListenerEndpointRegistry registry = context.getBean(KafkaListenerEndpointRegistry.class);
                 waitForAssignment(registry, partition);
@@ -78,15 +75,21 @@ class RoomMessageBroadcastConsumerIntegrationTest {
                     listener.addMessageListener(receiver, new ChannelTopic("liveflow:room:messages:" + roomId));
                     assertTrue(receiver.subscribed.await(5, TimeUnit.SECONDS));
                     send(kafka, topic, roomId, message(json, roomId, 1, "失败批次"));
-                    assertEquals(1, awaitOffset(admin, group, partition, 1));
-                    assertEquals(2, attempts.get(), "首次发布加一次重试");
-                    broken.set(false);
+                    // 发布线程停在第一次 Pipeline 调用之前。此时独立查询 Broker，排除事后提交。
+                    assertTrue(probe.entered.await(10, TimeUnit.SECONDS));
+                    OffsetAndMetadata committed = admin.listConsumerGroupOffsets(group)
+                            .partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS).get(partition);
+                    assertNotNull(committed);
+                    assertEquals(1, committed.offset());
+                    probe.proceed.countDown();
+                    assertTrue(probe.failed.await(10, TimeUnit.SECONDS), "首次 Redis 发布必须实际失败");
                     send(kafka, topic, roomId, message(json, roomId, 2, "后续消息"));
                     String received = receiver.payload.get(10, TimeUnit.SECONDS);
                     assertEquals("后续消息", json.readTree(received).get("content").asString());
                     assertEquals(2, awaitOffset(admin, group, partition, 2));
-                    assertEquals(2, attempts.get(), "后续正常消息不应增加失败次数");
+                    assertEquals(2, probe.attempts.get(), "失败和正常批次各发布一次");
                 } finally {
+                    probe.proceed.countDown();
                     listener.destroy();
                 }
             } finally {
@@ -139,27 +142,45 @@ class RoomMessageBroadcastConsumerIntegrationTest {
         }
     }
 
+    /** 在发布入口和实际 Redis 故障处设置观察点，不依赖固定睡眠判断提交先后。 */
+    static class PublishProbe {
+        final AtomicInteger attempts = new AtomicInteger();
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch proceed = new CountDownLatch(1);
+        final CountDownLatch failed = new CountDownLatch(1);
+    }
+
     /** 故障阶段实际连接不可用的 Redis 端口，恢复阶段委托真实 Redis 发布器。 */
     @Configuration(proxyBeanMethods = false)
     @Profile("broadcast-consumer-test")
     static class Overrides {
-        @Bean AtomicInteger broadcastAttempts() { return new AtomicInteger(); }
-        @Bean AtomicBoolean broadcastBroken() { return new AtomicBoolean(true); }
+        @Bean PublishProbe publishProbe() { return new PublishProbe(); }
         @Bean(destroyMethod = "close") BrokenRedis brokenRedis() { return new BrokenRedis(); }
         @Bean @Primary RoomBroadcastPublisher testBroadcastPublisher(
                 StringRedisTemplate redis,
                 BrokenRedis brokenRedis,
-                AtomicInteger broadcastAttempts,
-                AtomicBoolean broadcastBroken) {
+                PublishProbe probe) {
             RedisRoomBroadcastPublisher failing = new RedisRoomBroadcastPublisher(new StringRedisTemplate(brokenRedis.factory));
             RedisRoomBroadcastPublisher healthy = new RedisRoomBroadcastPublisher(redis);
             return messages -> {
-                if (broadcastBroken.get()) {
-                    broadcastAttempts.incrementAndGet();
-                    failing.publishBatch(messages);
+                // 从第二次调用起连接正常 Redis。若错误地重试，订阅者将先收到“失败批次”。
+                if (probe.attempts.incrementAndGet() > 1) {
+                    healthy.publishBatch(messages);
                     return;
                 }
-                healthy.publishBatch(messages);
+                probe.entered.countDown();
+                try {
+                    if (!probe.proceed.await(15, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("等待位点检查超时");
+                    }
+                    failing.publishBatch(messages);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                } catch (org.springframework.dao.DataAccessException failure) {
+                    probe.failed.countDown();
+                    throw failure;
+                }
             };
         }
     }

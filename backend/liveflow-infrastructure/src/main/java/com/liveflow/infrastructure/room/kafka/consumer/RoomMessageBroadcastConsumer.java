@@ -10,27 +10,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Profile;
 import org.springframework.kafka.annotation.KafkaListener;
-import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
 /**
- * 房间弹幕广播消费组。
+ * 实时广播组优先保证时效性。每批先提交 Kafka 位点，再向房间频道发布一次。
  *
- * <p>从 Kafka 批量读取弹幕，将有效消息发布到对应的 Redis 房间频道。
- *
- * <p>Kafka 每次返回多少条消息，就立即处理多少条，
- * 不额外等待批次凑满。
- *
- * <p>所有有效消息的 Redis 发布命令确认完成后，
- * 才由消费方法确认本批 Kafka 位点。
- *
- * <p>广播消费组与历史消费组相互独立。
- * 本类负责实时广播，不负责将弹幕保存到 MySQL。
+ * <p>提交成功后若应用退出或 Redis 不可用，尚未发出的弹幕不会由本组补发。
+ * 历史组使用独立的消费位点，仍然在写入 MySQL 后确认。
  */
 @Component
 @Profile("redis & kafka")
@@ -68,27 +61,14 @@ public class RoomMessageBroadcastConsumer {
     }
 
     /**
-     * 批量消费 Kafka 弹幕，并发布到 Redis 房间频道。
+     * 在 Kafka 监听线程同步提交本批各分区的下一消费位置。
      *
-     * <p>处理顺序：
-     * <ol>
-     *     <li>逐条解析和校验 Kafka 消息；</li>
-     *     <li>记录并跳过格式无效的消息；</li>
-     *     <li>将有效消息放入同一个 Redis Pipeline；</li>
-     *     <li>Pipeline 确认成功后，确认本批 Kafka 位点。</li>
-     * </ol>
+     * <p>直接使用客户端提交，避免容器在再平衡期间延后确认。提交抛异常时立即退出，
+     * 不解析、不发布。若未提交的消息在重启后再次拉取，此前也没有对它们执行广播。
      *
-     * <p>对于有效消息，Redis 发布内容沿用已经通过校验的 Kafka 原始 JSON。
-     * 房间 ID 从解析后的消息中取得。
-     *
-     * <p>如果整批都是无效消息，不执行 Redis 命令，
-     * 直接确认本批位点。
-     *
-     * <p>如果 Redis 发布失败或结果无法确认，异常向外传播，
-     * 由广播组监听容器按配置重试或跳过该批次。
-     *
-     * @param records Kafka 本次返回的消息批次
-     * @param acknowledgment 手动确认 Kafka 位点的对象
+     * @param records 本次 poll 返回的完整批次，包含各分区的下一位点
+     * @param consumer 当前监听线程持有的 Kafka 消费者，不交给其他线程使用
+     * @throws org.apache.kafka.common.KafkaException Kafka 无法确认位点提交
      */
     @KafkaListener(
             topics = "${liveflow.room.message.kafka.accepted-topic}",
@@ -100,65 +80,34 @@ public class RoomMessageBroadcastConsumer {
                     "max.poll.records=${liveflow.room.message.kafka.broadcast.max-poll-records}"
             }
     )
-    public void consume(
-            List<ConsumerRecord<String, String>> records,
-            Acknowledgment acknowledgment
-    ) {
-        /*
-         * 预分配 Kafka 批次大小。
-         * 无效消息会被跳过，因此待发布列表可能更小。
-         */
-        List<RoomBroadcastMessage> messages =
-                new ArrayList<>(records.size());
+    public void consume(ConsumerRecords<String, String> records, Consumer<String, String> consumer) {
+        // 只提交本批涉及的分区。同步调用返回前不能执行任何 Redis 发布命令。
+        consumer.commitSync(records.nextOffsets());
 
+        List<RoomBroadcastMessage> messages = new ArrayList<>(records.count());
         for (ConsumerRecord<String, String> record : records) {
-            RoomMessage roomMessage;
-
             try {
-                /*
-                 * 复用项目已有的 Kafka 消息解析器。
-                 * 目标房间 ID 从校验后的消息中取得。
-                 */
-                roomMessage = codec.decode(record.value());
-
+                // 按已校验的房间 ID 路由，正文使用原始 JSON，避免重新编码或丢失扩展字段。
+                RoomMessage message = codec.decode(record.value());
+                messages.add(new RoomBroadcastMessage(message.roomId(), record.value()));
             } catch (InvalidRoomMessageException failure) {
-                /*
-                 * 坏消息记录 Kafka 定位信息和错误原因，
-                 * 不输出原始消息正文。
-                 */
-                LOGGER.warn(
-                        "跳过无效广播弹幕：topic={}, partition={}, offset={}, reason={}",
-                        record.topic(),
-                        record.partition(),
-                        record.offset(),
-                        failure.getMessage()
-                );
-
-                continue;
+                // 坏消息的位点也已提交，跳过本条，继续处理同批其他弹幕。
+                LOGGER.warn("跳过无效广播弹幕，topic={}, partition={}, offset={}, reason={}",
+                        record.topic(), record.partition(), record.offset(), failure.getMessage());
             }
-
-            /*
-             * Redis 消息沿用通过校验的 Kafka 原始 JSON，
-             * 避免在广播组再次转换消息字段。
-             */
-            messages.add(
-                    new RoomBroadcastMessage(
-                            roomMessage.roomId(),
-                            record.value()
-                    )
-            );
         }
 
-        /*
-         * 空列表会由发布器直接返回，不访问 Redis。
-         * 发布失败时异常向外传播，不执行后面的主动确认。
-         */
-        broadcastPublisher.publishBatch(messages);
+        if (messages.isEmpty()) {
+            return;
+        }
 
-        /*
-         * 所有有效消息发布成功后，
-         * 在 Kafka 监听线程确认本批位点。
-         */
-        acknowledgment.acknowledge();
+        try {
+            broadcastPublisher.publishBatch(messages);
+        } catch (RuntimeException failure) {
+            // Pipeline 可能只执行了部分命令。重发整批会让已收到弹幕的观众看到重复内容。
+            // 位点已经提交，记录一次故障后直接返回，让监听线程继续拉取下一批。
+            LOGGER.error("广播位点已提交，Redis 发布失败，本批不重试，消息数={}，异常类型={}",
+                    messages.size(), failure.getClass().getSimpleName());
+        }
     }
 }
