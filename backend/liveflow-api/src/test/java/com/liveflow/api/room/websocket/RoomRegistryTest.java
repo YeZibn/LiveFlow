@@ -1,10 +1,13 @@
-package com.liveflow.api.room.websocket.room;
+package com.liveflow.api.room.websocket;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.api.room.websocket.connection.WebSocketConnection;
-import com.liveflow.api.room.websocket.subscription.RedisRoomSubscriptionManager;
+import com.liveflow.core.room.audience.RoomRegistry;
+import com.liveflow.core.room.audience.RoomSubscribeException;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
+import com.liveflow.infrastructure.room.broadcast.RedisRoomSubscriptionManager;
+import com.liveflow.infrastructure.room.broadcast.RoomMessageChannel;
 
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
@@ -52,7 +55,7 @@ class RoomRegistryTest {
         RoomRegistry registry = new RoomRegistry(subscriber, Duration.ofMillis(100));
         try {
             UUID room = UUID.randomUUID();
-            byte[] channel = (RedisRoomSubscriptionManager.CHANNEL_PREFIX + room).getBytes(StandardCharsets.UTF_8);
+            byte[] channel = (RoomMessageChannel.of(room)).getBytes(StandardCharsets.UTF_8);
             try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
                 CountDownLatch start = new CountDownLatch(1);
                 Future<Boolean> first = executor.submit(() -> {
@@ -126,7 +129,7 @@ class RoomRegistryTest {
         FakeContainer redis = new FakeContainer();
         UUID slowRoom = new UUID(0, 1);
         UUID fastRoom = new UUID(0, 2);
-        redis.blockedChannel = RedisRoomSubscriptionManager.CHANNEL_PREFIX + slowRoom;
+        redis.blockedChannel = RoomMessageChannel.of(slowRoom);
         redis.holdSubscribe = new CountDownLatch(1);
         RoomRegistry registry = createRegistry(redis, Duration.ZERO);
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
@@ -295,7 +298,7 @@ class RoomRegistryTest {
             awaitUntil(() -> redis.adds.get() == 2, Duration.ofSeconds(2));
 
             // 旧监听器发来迟到确认，不能把新订阅误标为就绪。
-            String channel = RedisRoomSubscriptionManager.CHANNEL_PREFIX + room;
+            String channel = RoomMessageChannel.of(room);
             ((SubscriptionListener) oldListener).onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
             Thread.sleep(60);
             assertFalse(secondJoin.isDone());
@@ -325,7 +328,7 @@ class RoomRegistryTest {
         assertTrue(redis.roomThread.isVirtual());
         assertFalse(redis.roomThread.isAlive());
         assertEquals(2, redis.removes.get());
-        assertTrue(redis.listenersByChannel.get(RedisRoomSubscriptionManager.CHANNEL_PREFIX + room).isEmpty());
+        assertTrue(redis.listenersByChannel.get(RoomMessageChannel.of(room)).isEmpty());
     }
 
     @Test
@@ -347,7 +350,7 @@ class RoomRegistryTest {
             assertFalse(secondJoin.isDone());
 
             // 模拟重连后容器重新确认该频道。
-            String channel = RedisRoomSubscriptionManager.CHANNEL_PREFIX + room;
+            String channel = RoomMessageChannel.of(room);
             ((SubscriptionListener) listener).onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
             assertTrue(secondJoin.get(2, TimeUnit.SECONDS));
             assertEquals(1, redis.adds.get());
@@ -496,7 +499,7 @@ class RoomRegistryTest {
         }
 
         void publish(UUID roomId, String payload) {
-            String channel = RedisRoomSubscriptionManager.CHANNEL_PREFIX + roomId;
+            String channel = RoomMessageChannel.of(roomId);
             List<MessageListener> list = listenersByChannel.getOrDefault(channel, List.of());
             byte[] channelBytes = channel.getBytes(StandardCharsets.UTF_8);
             byte[] bodyBytes = payload.getBytes(StandardCharsets.UTF_8);

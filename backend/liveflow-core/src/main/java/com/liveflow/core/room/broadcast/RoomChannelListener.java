@@ -1,4 +1,4 @@
-package com.liveflow.api.room.websocket.subscription;
+package com.liveflow.core.room.broadcast;
 
 /**
  * 单个房间订阅周期对应的回调接口。

@@ -2,12 +2,12 @@ package com.liveflow.api.room.websocket;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.liveflow.api.room.websocket.connection.WebSocketConnection;
-import com.liveflow.api.room.websocket.room.RoomRegistry;
 import com.liveflow.LiveFlowApplication;
+import com.liveflow.api.room.websocket.connection.WebSocketConnection;
 import com.liveflow.core.auth.account.model.UserAccount;
 import com.liveflow.core.auth.account.service.AccountService;
 import com.liveflow.core.auth.session.service.SessionService;
+import com.liveflow.core.room.audience.RoomRegistry;
 import com.liveflow.core.room.model.Room;
 import com.liveflow.core.room.service.RoomService;
 
@@ -19,8 +19,6 @@ import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -72,7 +70,7 @@ class RoomWebSocketIntegrationTest {
 
                 URI uri = URI.create("ws://127.0.0.1:" + port + "/ws/rooms");
                 // 握手后始终不提交首帧，等待服务端触发 5 秒认证超时。
-                Listener idle = new Listener();
+                RoomSocketProbe idle = new RoomSocketProbe();
                 long started = System.nanoTime();
                 WebSocket idleSocket = client.newWebSocketBuilder().buildAsync(uri, idle).get(5, TimeUnit.SECONDS);
                 try {
@@ -85,7 +83,7 @@ class RoomWebSocketIntegrationTest {
                 }
 
                 // 非法首帧不能消费有效 Ticket。随后使用同一 Ticket 正常认证。
-                Listener malformed = new Listener();
+                RoomSocketProbe malformed = new RoomSocketProbe();
                 WebSocket invalidSocket = client.newWebSocketBuilder()
                         .buildAsync(uri, malformed).get(5, TimeUnit.SECONDS);
                 invalidSocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket
@@ -93,7 +91,7 @@ class RoomWebSocketIntegrationTest {
                 assertEquals(1008, malformed.closed.get(5, TimeUnit.SECONDS));
                 assertTrue(connections.isEmpty(room.roomId()));
 
-                Listener first = new Listener();
+                RoomSocketProbe first = new RoomSocketProbe();
                 WebSocket socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
                         .buildAsync(uri, first).get(5, TimeUnit.SECONDS);
                 socket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
@@ -101,7 +99,8 @@ class RoomWebSocketIntegrationTest {
                 assertEquals("authenticated", authenticated.get("type").asString());
                 assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
                 assertEquals(1, connections.getConnectionCount(room.roomId()));
-                WebSocketConnection connectionState = connections.snapshot(room.roomId()).getFirst();
+                WebSocketConnection connectionState = assertInstanceOf(WebSocketConnection.class,
+                        connections.snapshot(room.roomId()).getFirst());
                 long readyDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
                 while (!connectionState.isReady() && System.nanoTime() < readyDeadline) Thread.sleep(10);
                 assertTrue(connectionState.isReady());
@@ -132,7 +131,7 @@ class RoomWebSocketIntegrationTest {
                     assertFalse(connectionState.offerMessage("late"));
                 }
 
-                Listener replay = new Listener();
+                RoomSocketProbe replay = new RoomSocketProbe();
                 WebSocket replaySocket = client.newWebSocketBuilder().buildAsync(uri, replay).get(5, TimeUnit.SECONDS);
                 replaySocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
                 assertEquals(1008, replay.closed.get(5, TimeUnit.SECONDS));
@@ -141,26 +140,6 @@ class RoomWebSocketIntegrationTest {
                 jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", user.id());
                 jdbc.update("DELETE FROM users WHERE id = ?", user.id());
             }
-        }
-    }
-
-    private static final class Listener implements WebSocket.Listener {
-        private final java.util.concurrent.BlockingQueue<String> text = new java.util.concurrent.LinkedBlockingQueue<>();
-        private final CompletableFuture<Integer> closed = new CompletableFuture<>();
-        private final StringBuilder buffer = new StringBuilder();
-        @Override public void onOpen(WebSocket socket) { socket.request(1); }
-        @Override public CompletionStage<?> onText(WebSocket socket, CharSequence data, boolean last) {
-            buffer.append(data);
-            if (last) { text.add(buffer.toString()); buffer.setLength(0); }
-            socket.request(1);
-            return null;
-        }
-        @Override public CompletionStage<?> onClose(WebSocket socket, int code, String reason) {
-            closed.complete(code);
-            return null;
-        }
-        @Override public void onError(WebSocket socket, Throwable error) {
-            closed.completeExceptionally(error);
         }
     }
 }

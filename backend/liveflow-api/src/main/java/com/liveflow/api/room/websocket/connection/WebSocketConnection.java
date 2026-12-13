@@ -1,6 +1,7 @@
 package com.liveflow.api.room.websocket.connection;
 
 import com.liveflow.api.room.websocket.message.WebSocketMessageQueue;
+import com.liveflow.core.room.audience.RoomMember;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 
 import java.time.Duration;
@@ -23,7 +24,7 @@ import org.springframework.web.socket.WebSocketSession;
  * <p>同一连接的状态变更由 synchronized 串行处理。需要同时操作房间和连接时，先取得房间锁，
  * 再调用连接的同步方法。关闭连接后先释放连接锁，再由工作线程离房。
  */
-public final class WebSocketConnection {
+public final class WebSocketConnection implements RoomMember {
     /**
      * 正常顺序为等待首帧、开始鉴权、登记入房、允许接收弹幕。任一阶段均可进入 CLOSED。
      *
@@ -126,6 +127,7 @@ public final class WebSocketConnection {
      * @param binding 兑换 Ticket 得到的用户、登录会话及房间信息
      * @return 仍处于鉴权阶段且未超时时绑定成功，其他情况不改变原状态
      */
+    @Override
     public synchronized boolean tryJoin(RoomTicketBinding binding) {
         if (!canJoin()) {
             return false;
@@ -156,6 +158,7 @@ public final class WebSocketConnection {
      * @param payload Redis 收到的单条弹幕 JSON
      * @return 成功入队时返回 true。队满会先淘汰最旧的一条，未就绪或队列关闭时返回 false
      */
+    @Override
     public synchronized boolean offerMessage(String payload) {
         return state == State.READY && queue.offer(payload);
     }
@@ -167,6 +170,7 @@ public final class WebSocketConnection {
      *
      * <p>此方法不取得房间锁，也不直接移除成员，避免由房间线程代替连接线程执行离房流程。
      */
+    @Override
     public void stopSending() {
         queue.close();
     }
@@ -207,6 +211,7 @@ public final class WebSocketConnection {
     }
 
     /** 返回本次 WebSocket 连接的 ID。同一登录会话可对应多个连接。 */
+    @Override
     public String connectionId() {
         return socket.getId();
     }
@@ -232,6 +237,7 @@ public final class WebSocketConnection {
     }
 
     /** 仅已提交首帧、尚未绑定房间且未超时的连接可以尝试登记。 */
+    @Override
     public synchronized boolean canJoin() {
         return state == State.AUTHENTICATING && !authenticationExpired();
     }
@@ -242,6 +248,7 @@ public final class WebSocketConnection {
     }
 
     /** 判断是否已经发起关闭。工作线程可能仍在离房和释放资源。 */
+    @Override
     public synchronized boolean isClosed() {
         return state == State.CLOSED;
     }

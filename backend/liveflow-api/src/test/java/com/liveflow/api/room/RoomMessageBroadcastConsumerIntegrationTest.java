@@ -3,8 +3,8 @@ package com.liveflow.api.room;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.LiveFlowApplication;
-import com.liveflow.infrastructure.room.broadcast.RoomBroadcastMessage;
-import com.liveflow.infrastructure.room.broadcast.RoomBroadcastRedisPublisher;
+import com.liveflow.core.room.broadcast.RoomBroadcastPublisher;
+import com.liveflow.infrastructure.room.broadcast.RedisRoomBroadcastPublisher;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -146,21 +146,20 @@ class RoomMessageBroadcastConsumerIntegrationTest {
         @Bean AtomicInteger broadcastAttempts() { return new AtomicInteger(); }
         @Bean AtomicBoolean broadcastBroken() { return new AtomicBoolean(true); }
         @Bean(destroyMethod = "close") BrokenRedis brokenRedis() { return new BrokenRedis(); }
-        @Bean @Primary RoomBroadcastRedisPublisher testBroadcastPublisher(
+        @Bean @Primary RoomBroadcastPublisher testBroadcastPublisher(
                 StringRedisTemplate redis,
                 BrokenRedis brokenRedis,
                 AtomicInteger broadcastAttempts,
                 AtomicBoolean broadcastBroken) {
-            RoomBroadcastRedisPublisher failing = new RoomBroadcastRedisPublisher(new StringRedisTemplate(brokenRedis.factory));
-            return new RoomBroadcastRedisPublisher(redis) {
-                @Override public void publishBatch(List<RoomBroadcastMessage> messages) {
-                    if (broadcastBroken.get()) {
-                        broadcastAttempts.incrementAndGet();
-                        failing.publishBatch(messages);
-                        return;
-                    }
-                    super.publishBatch(messages);
+            RedisRoomBroadcastPublisher failing = new RedisRoomBroadcastPublisher(new StringRedisTemplate(brokenRedis.factory));
+            RedisRoomBroadcastPublisher healthy = new RedisRoomBroadcastPublisher(redis);
+            return messages -> {
+                if (broadcastBroken.get()) {
+                    broadcastAttempts.incrementAndGet();
+                    failing.publishBatch(messages);
+                    return;
                 }
+                healthy.publishBatch(messages);
             };
         }
     }

@@ -1,9 +1,9 @@
 package com.liveflow.api.room.websocket.connection;
 
 import com.liveflow.api.room.websocket.message.WebSocketMessageSender;
-import com.liveflow.api.room.websocket.room.RoomRegistry;
-import com.liveflow.api.room.websocket.room.RoomSubscribeException;
 import com.liveflow.core.auth.session.exception.SessionFailure;
+import com.liveflow.core.room.audience.RoomRegistry;
+import com.liveflow.core.room.audience.RoomSubscribeException;
 import com.liveflow.core.room.ticket.exception.RoomTicketFailure;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import com.liveflow.core.room.ticket.service.RoomTicketService;

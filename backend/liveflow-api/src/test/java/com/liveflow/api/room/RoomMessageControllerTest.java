@@ -9,13 +9,13 @@ import com.liveflow.api.room.controller.RoomMessageController;
 import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.auth.session.persistence.SessionRepository;
 import com.liveflow.core.auth.session.service.SessionService;
-import com.liveflow.core.room.message.model.RoomMessage;
+import com.liveflow.core.room.message.exception.RoomMessagePublishException;
 import com.liveflow.core.room.message.exception.RoomMessageRateLimitStorageException;
 import com.liveflow.core.room.message.exception.RoomMessageSequenceStorageException;
-import com.liveflow.core.room.message.exception.RoomMessagePublishException;
-import com.liveflow.core.room.message.persistence.RoomMessagePublisher;
+import com.liveflow.core.room.message.model.RoomMessage;
 import com.liveflow.core.room.message.persistence.RoomMessageRateLimitRepository;
 import com.liveflow.core.room.message.persistence.RoomMessageSequenceRepository;
+import com.liveflow.core.room.message.producer.RoomMessageProducer;
 import com.liveflow.core.room.message.service.RoomMessageService;
 import com.liveflow.core.room.model.Room;
 import com.liveflow.core.room.persistence.RoomRepository;
@@ -220,7 +220,7 @@ class RoomMessageControllerTest {
         }
     }
 
-    private static final class FakePublisher implements RoomMessagePublisher {
+    private static final class FakePublisher implements RoomMessageProducer {
         private CompletableFuture<Void> confirmation = CompletableFuture.completedFuture(null);
         @Override public CompletableFuture<Void> publish(RoomMessage roomMessage) { return confirmation; }
     }

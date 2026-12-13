@@ -1,5 +1,7 @@
-package com.liveflow.api.room.websocket.subscription;
+package com.liveflow.infrastructure.room.broadcast;
 
+import com.liveflow.core.room.broadcast.RoomChannelListener;
+import com.liveflow.core.room.broadcast.RoomSubscriptionManager;
 import io.lettuce.core.AbstractRedisClient;
 import io.lettuce.core.RedisChannelHandler;
 import io.lettuce.core.RedisConnectionStateListener;
@@ -35,11 +37,8 @@ import org.springframework.stereotype.Component;
  */
 @Component
 @Profile("mysql & redis")
-public class RedisRoomSubscriptionManager {
+public class RedisRoomSubscriptionManager implements RoomSubscriptionManager {
     private static final Logger log = LoggerFactory.getLogger(RedisRoomSubscriptionManager.class);
-
-    /** 房间 Redis 频道名称前缀。 */
-    public static final String CHANNEL_PREFIX = "liveflow:room:messages:";
 
     private final RedisMessageListenerContainer listenerContainer;
     /** 记录每个回调对象对应的 Spring 适配器，供退订时精准移除。 */
@@ -86,6 +85,7 @@ public class RedisRoomSubscriptionManager {
      *
      * @param callback 由房间注册表提供的通知方法，后一次设置会覆盖前一次
      */
+    @Override
     public void setConnectionLostCallback(Runnable callback) {
         this.connectionLostCallback = callback;
     }
@@ -106,11 +106,12 @@ public class RedisRoomSubscriptionManager {
      * @param roomId 房间 ID
      * @param listener 本次订阅对应的回调对象
      */
+    @Override
     public void subscribe(UUID roomId, RoomChannelListener listener) {
         Objects.requireNonNull(roomId, "房间 ID 不能为空");
         Objects.requireNonNull(listener, "房间频道监听器不能为空");
 
-        String channelName = CHANNEL_PREFIX + roomId;
+        String channelName = RoomMessageChannel.of(roomId);
         ChannelTopic topic = new ChannelTopic(channelName);
         ChannelAdapter adapter = new ChannelAdapter(channelName, listener);
         adapters.put(listener, adapter);
@@ -127,6 +128,7 @@ public class RedisRoomSubscriptionManager {
      * @param roomId 房间 ID
      * @param listener 订阅时传入的回调对象
      */
+    @Override
     public void unsubscribe(UUID roomId, RoomChannelListener listener) {
         Objects.requireNonNull(roomId, "房间 ID 不能为空");
         Objects.requireNonNull(listener, "房间频道监听器不能为空");

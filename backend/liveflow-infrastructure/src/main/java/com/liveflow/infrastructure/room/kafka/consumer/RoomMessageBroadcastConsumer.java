@@ -1,8 +1,10 @@
-package com.liveflow.infrastructure.room.kafka;
+package com.liveflow.infrastructure.room.kafka.consumer;
 
+import com.liveflow.core.room.broadcast.RoomBroadcastMessage;
+import com.liveflow.core.room.broadcast.RoomBroadcastPublisher;
 import com.liveflow.core.room.message.model.RoomMessage;
-import com.liveflow.infrastructure.room.broadcast.RoomBroadcastMessage;
-import com.liveflow.infrastructure.room.broadcast.RoomBroadcastRedisPublisher;
+import com.liveflow.infrastructure.room.kafka.codec.InvalidRoomMessageException;
+import com.liveflow.infrastructure.room.kafka.codec.RoomMessageCodec;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,28 +41,28 @@ public class RoomMessageBroadcastConsumer {
             LoggerFactory.getLogger(RoomMessageBroadcastConsumer.class);
 
     /** 解析并校验 Kafka 弹幕消息。 */
-    private final RoomMessageKafkaDecoder decoder;
+    private final RoomMessageCodec codec;
 
     /** 使用 Redis Pipeline 发布房间消息。 */
-    private final RoomBroadcastRedisPublisher redisPublisher;
+    private final RoomBroadcastPublisher broadcastPublisher;
 
     /**
      * 创建房间弹幕广播消费组。
      *
-     * @param decoder Kafka 弹幕消息解析器
-     * @param redisPublisher Redis 房间广播发布器
+     * @param codec Kafka 弹幕消息解析器
+     * @param broadcastPublisher Redis 房间广播发布器
      */
     public RoomMessageBroadcastConsumer(
-            RoomMessageKafkaDecoder decoder,
-            RoomBroadcastRedisPublisher redisPublisher
+            RoomMessageCodec codec,
+            RoomBroadcastPublisher broadcastPublisher
     ) {
-        this.decoder = Objects.requireNonNull(
-                decoder,
+        this.codec = Objects.requireNonNull(
+                codec,
                 "Kafka 弹幕解析器不能为空"
         );
 
-        this.redisPublisher = Objects.requireNonNull(
-                redisPublisher,
+        this.broadcastPublisher = Objects.requireNonNull(
+                broadcastPublisher,
                 "Redis 房间广播发布器不能为空"
         );
     }
@@ -117,7 +119,7 @@ public class RoomMessageBroadcastConsumer {
                  * 复用项目已有的 Kafka 消息解析器。
                  * 目标房间 ID 从校验后的消息中取得。
                  */
-                roomMessage = decoder.decode(record.value());
+                roomMessage = codec.decode(record.value());
 
             } catch (InvalidRoomMessageException failure) {
                 /*
@@ -151,7 +153,7 @@ public class RoomMessageBroadcastConsumer {
          * 空列表会由发布器直接返回，不访问 Redis。
          * 发布失败时异常向外传播，不执行后面的主动确认。
          */
-        redisPublisher.publishBatch(messages);
+        broadcastPublisher.publishBatch(messages);
 
         /*
          * 所有有效消息发布成功后，

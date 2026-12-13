@@ -1,4 +1,4 @@
-package com.liveflow.api.room.websocket.room;
+package com.liveflow.core.room.audience;
 
 /**
  * 房间 Redis 订阅失败或等待订阅确认超时。

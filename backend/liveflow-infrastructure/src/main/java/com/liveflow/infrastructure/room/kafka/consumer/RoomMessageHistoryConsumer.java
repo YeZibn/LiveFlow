@@ -1,7 +1,9 @@
-package com.liveflow.infrastructure.room.kafka;
+package com.liveflow.infrastructure.room.kafka.consumer;
 
 import com.liveflow.core.room.message.model.RoomMessage;
 import com.liveflow.core.room.message.persistence.RoomMessageHistoryRepository;
+import com.liveflow.infrastructure.room.kafka.codec.InvalidRoomMessageException;
+import com.liveflow.infrastructure.room.kafka.codec.RoomMessageCodec;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -19,16 +21,16 @@ import org.springframework.stereotype.Component;
 @Profile("mysql & kafka")
 public class RoomMessageHistoryConsumer {
     private static final Logger LOGGER = LoggerFactory.getLogger(RoomMessageHistoryConsumer.class);
-    private final RoomMessageKafkaDecoder roomMessageKafkaDecoder;
+    private final RoomMessageCodec codec;
     private final RoomMessageHistoryRepository roomMessageHistoryRepository;
 
     /**
-     * @param roomMessageKafkaDecoder 弹幕消息解析器
+     * @param codec 弹幕消息解析器
      * @param roomMessageHistoryRepository 历史仓储
      */
-    public RoomMessageHistoryConsumer(RoomMessageKafkaDecoder roomMessageKafkaDecoder,
+    public RoomMessageHistoryConsumer(RoomMessageCodec codec,
             RoomMessageHistoryRepository roomMessageHistoryRepository) {
-        this.roomMessageKafkaDecoder = Objects.requireNonNull(roomMessageKafkaDecoder, "弹幕 Kafka 解析器不能为空");
+        this.codec = Objects.requireNonNull(codec, "弹幕 Kafka 解析器不能为空");
         this.roomMessageHistoryRepository = Objects.requireNonNull(roomMessageHistoryRepository, "弹幕历史仓储不能为空");
     }
 
@@ -50,30 +52,33 @@ public class RoomMessageHistoryConsumer {
             }
     )
     public void consume(List<ConsumerRecord<String, String>> records, Acknowledgment acknowledgment) {
-        List<RoomMessage> messages = new ArrayList<>(records.size());
-        // 过滤后下标会变化，保留对应的原始记录，便于精确报告失败位点。
-        List<ConsumerRecord<String, String>> validRecords = new ArrayList<>(records.size());
+        List<DecodedMessage> validMessages = new ArrayList<>(records.size());
         for (ConsumerRecord<String, String> record : records) {
             try {
-                messages.add(roomMessageKafkaDecoder.decode(record.value()));
-                validRecords.add(record);
+                RoomMessage message = codec.decode(record.value());
+                validMessages.add(new DecodedMessage(record, message));
             } catch (InvalidRoomMessageException failure) {
                 LOGGER.warn("跳过无效历史弹幕：topic={}, partition={}, offset={}, reason={}",
                         record.topic(), record.partition(), record.offset(), failure.getMessage());
             }
         }
 
-        if (!messages.isEmpty()) {
+        if (!validMessages.isEmpty()) {
+            // 仓储只接收业务弹幕，Kafka 位点由消费组保留。
+            List<RoomMessage> messages = new ArrayList<>(validMessages.size());
+            for (DecodedMessage validMessage : validMessages) {
+                messages.add(validMessage.message());
+            }
             try {
                 roomMessageHistoryRepository.saveBatch(messages);
             } catch (RuntimeException failure) {
                 // 唯一键冲突已由 SQL 处理。其他错误不能直接按整批跳过。
-                if (messages.size() == 1) {
-                    throw new BatchListenerFailedException("历史弹幕写入失败", failure, validRecords.getFirst());
+                if (validMessages.size() == 1) {
+                    throw new BatchListenerFailedException("历史弹幕写入失败", failure, validMessages.getFirst().record());
                 }
                 LOGGER.warn("历史批量写入失败，按原顺序逐条定位，数量={}，异常类型={}",
                         messages.size(), failure.getClass().getSimpleName());
-                saveIndividually(messages, validRecords);
+                saveIndividually(validMessages);
             }
         }
         acknowledgment.acknowledge();
@@ -83,16 +88,23 @@ public class RoomMessageHistoryConsumer {
      * 仅在批量写入出错时执行。定位到第一条失败记录就停止，后面的记录由容器重新投递。
      * 此前已写入的记录即使再次投递，也会被数据库唯一索引去重。
      *
-     * @param messages 已通过解析的弹幕
-     * @param validRecords 与弹幕按下标一一对应的 Kafka 记录
+     * @param validMessages 已通过校验的弹幕及各自对应的原始记录
      */
-    private void saveIndividually(List<RoomMessage> messages, List<ConsumerRecord<String, String>> validRecords) {
-        for (int index = 0; index < messages.size(); index++) {
+    private void saveIndividually(List<DecodedMessage> validMessages) {
+        for (DecodedMessage validMessage : validMessages) {
             try {
-                roomMessageHistoryRepository.saveBatch(List.of(messages.get(index)));
+                roomMessageHistoryRepository.saveBatch(List.of(validMessage.message()));
             } catch (RuntimeException failure) {
-                throw new BatchListenerFailedException("历史弹幕写入失败", failure, validRecords.get(index));
+                throw new BatchListenerFailedException("历史弹幕写入失败", failure, validMessage.record());
             }
         }
     }
+
+    /**
+     * 解析时绑定原始记录，避免过滤坏消息后用列表下标推算错误的消费位点。
+     *
+     * @param record 用于报告失败分区和位点的原始记录
+     * @param message 交给历史仓储的业务弹幕
+     */
+    private record DecodedMessage(ConsumerRecord<String, String> record, RoomMessage message) {}
 }

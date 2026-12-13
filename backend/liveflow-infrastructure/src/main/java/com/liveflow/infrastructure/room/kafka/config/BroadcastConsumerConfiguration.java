@@ -1,4 +1,4 @@
-package com.liveflow.infrastructure.room.kafka;
+package com.liveflow.infrastructure.room.kafka.config;
 
 import java.util.Map;
 
@@ -24,12 +24,12 @@ import org.springframework.util.backoff.FixedBackOff;
  */
 @Configuration(proxyBeanMethods = false)
 @Profile("redis & kafka")
-public class RoomMessageBroadcastKafkaConfiguration {
+public class BroadcastConsumerConfiguration {
 
     /** 记录重试耗尽后被跳过的 Kafka 消息元信息。 */
     private static final Logger LOGGER =
             LoggerFactory.getLogger(
-                    RoomMessageBroadcastKafkaConfiguration.class
+                    BroadcastConsumerConfiguration.class
             );
 
     /**

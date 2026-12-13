@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.LiveFlowApplication;
 import com.liveflow.core.room.message.model.RoomMessage;
-import com.liveflow.core.room.message.persistence.RoomMessagePublisher;
+import com.liveflow.core.room.message.producer.RoomMessageProducer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -27,7 +27,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 /** 连接独立 Kafka，验证发布确认、房间键及 JSON 消息契约。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_KAFKA_INTEGRATION", matches = "true")
-class RoomMessageKafkaPublisherIntegrationTest {
+class KafkaRoomMessageProducerIntegrationTest {
     @Test
     void publishesRoomMessageWithRoomKey() throws Exception {
         String bootstrapServers = System.getenv().getOrDefault("LIVEFLOW_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:19092");
@@ -40,7 +40,7 @@ class RoomMessageKafkaPublisherIntegrationTest {
                     // 命令行参数优先于 profile 配置，确保不会写入已有业务 Topic。
                     .run("--liveflow.room.message.kafka.accepted-topic=" + topic,
                             "--spring.kafka.bootstrap-servers=" + bootstrapServers)) {
-                RoomMessagePublisher publisher = context.getBean(RoomMessagePublisher.class);
+                RoomMessageProducer publisher = context.getBean(RoomMessageProducer.class);
                 UUID roomId = UUID.randomUUID();
                 UUID messageId = UUID.randomUUID();
                 Instant createdAt = Instant.parse("2026-01-01T00:00:00Z");

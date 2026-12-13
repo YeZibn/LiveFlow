@@ -1,8 +1,7 @@
-package com.liveflow.api.room.websocket.room;
+package com.liveflow.core.room.audience;
 
-import com.liveflow.api.room.websocket.connection.WebSocketConnection;
-import com.liveflow.api.room.websocket.subscription.RedisRoomSubscriptionManager;
-import com.liveflow.api.room.websocket.subscription.RoomChannelListener;
+import com.liveflow.core.room.broadcast.RoomChannelListener;
+import com.liveflow.core.room.broadcast.RoomSubscriptionManager;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 
 import java.time.Duration;
@@ -36,13 +35,13 @@ final class LocalRoom implements RoomChannelListener {
     /** 首次订阅和断线重连各自等待确认的时长，单位为纳秒，所有成员共用本轮期限。 */
     private static final long CONFIRM_TIMEOUT = Duration.ofSeconds(5).toNanos();
     private final UUID roomId;
-    private final RedisRoomSubscriptionManager subscriber;
+    private final RoomSubscriptionManager subscriber;
     /** 最后一个成员离开后，已确认的订阅可以继续保留的时长。 */
     private final long emptyDelayNanos;
     /** 本实例的房间索引。清理时同时匹配房间 ID 和当前对象，避免误删同名的新房间。 */
     private final Map<UUID, LocalRoom> rooms;
     /** 按连接 ID 保存已登记成员。Redis 回调可并发遍历，能否入队由各连接的状态决定。 */
-    private final Map<String, WebSocketConnection> members = new ConcurrentHashMap<>();
+    private final Map<String, RoomMember> members = new ConcurrentHashMap<>();
     /** 每个房间独立加锁，保证成员变化和是否开始退订的判断在同一把锁下完成。 */
     private final ReentrantLock lock = new ReentrantLock();
     /** 进房线程等待订阅确认或旧房间退出，房间线程等待成员变化。被唤醒后各自重新检查条件。 */
@@ -65,7 +64,7 @@ final class LocalRoom implements RoomChannelListener {
      * @param delay 已确认订阅在空房后继续保留的时长
      * @param rooms 当前实例共享的房间索引，退订结束时从中移除自身
      */
-    LocalRoom(UUID roomId, RedisRoomSubscriptionManager subscriber, Duration delay, Map<UUID, LocalRoom> rooms) {
+    LocalRoom(UUID roomId, RoomSubscriptionManager subscriber, Duration delay, Map<UUID, LocalRoom> rooms) {
         this.roomId = roomId;
         this.subscriber = subscriber;
         this.emptyDelayNanos = delay.toNanos();
@@ -85,7 +84,7 @@ final class LocalRoom implements RoomChannelListener {
      * @throws InterruptedException 等待旧房间退出时被中断
      * @throws RoomSubscribeException 等待旧房间退出超过本次进房期限
      */
-    boolean register(RoomTicketBinding binding, WebSocketConnection connection, long deadline)
+    boolean register(RoomTicketBinding binding, RoomMember connection, long deadline)
             throws InterruptedException {
         lock.lock();
         try {
@@ -126,7 +125,7 @@ final class LocalRoom implements RoomChannelListener {
      * @throws InterruptedException 获取房间锁或等待确认时被中断
      * @throws RoomSubscribeException 等待超时，或房间在确认之前开始退出
      */
-    boolean awaitReady(WebSocketConnection connection, long deadline) throws InterruptedException {
+    boolean awaitReady(RoomMember connection, long deadline) throws InterruptedException {
         lock.lockInterruptibly();
         try {
             while (state == State.SUBSCRIBING && !connection.isClosed()) {
@@ -207,7 +206,7 @@ final class LocalRoom implements RoomChannelListener {
                 lock.unlock();
             }
             // 断线后持续无法重新确认时，结束旧连接，避免保留无法接收弹幕的观众。
-            for (WebSocketConnection member : members.values()) {
+            for (RoomMember member : members.values()) {
                 member.stopSending();
             }
             Thread.interrupted(); // 清除停机中断标记，以便 Redis 客户端能完成清理。
@@ -307,7 +306,7 @@ final class LocalRoom implements RoomChannelListener {
     @Override
     public void onMessage(String payload) {
         if (isActive()) {
-            for (WebSocketConnection member : members.values()) {
+            for (RoomMember member : members.values()) {
                 member.offerMessage(payload);
             }
         }
@@ -363,7 +362,7 @@ final class LocalRoom implements RoomChannelListener {
     }
 
     /** 复制成员列表供调用方查看，后续成员增删不会修改已返回的列表。 */
-    List<WebSocketConnection> snapshot() {
+    List<RoomMember> snapshot() {
         return List.copyOf(members.values());
     }
 }

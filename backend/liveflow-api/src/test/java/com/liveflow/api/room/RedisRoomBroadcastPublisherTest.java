@@ -2,8 +2,8 @@ package com.liveflow.api.room;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.liveflow.infrastructure.room.broadcast.RoomBroadcastMessage;
-import com.liveflow.infrastructure.room.broadcast.RoomBroadcastRedisPublisher;
+import com.liveflow.core.room.broadcast.RoomBroadcastMessage;
+import com.liveflow.infrastructure.room.broadcast.RedisRoomBroadcastPublisher;
 
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -30,10 +30,10 @@ import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 
 /** 验证 Pipeline 的频道路由、消息顺序和失败行为。 */
-class RoomBroadcastRedisPublisherTest {
+class RedisRoomBroadcastPublisherTest {
     @Test
     void emptyBatchDoesNotRequireRedisConnection() {
-        RoomBroadcastRedisPublisher publisher = new RoomBroadcastRedisPublisher(new StringRedisTemplate());
+        RedisRoomBroadcastPublisher publisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate());
         assertDoesNotThrow(() -> publisher.publishBatch(List.of()));
     }
 
@@ -47,7 +47,7 @@ class RoomBroadcastRedisPublisherTest {
         factory.afterPropertiesSet();
         factory.start();
         try {
-            RoomBroadcastRedisPublisher publisher = new RoomBroadcastRedisPublisher(new StringRedisTemplate(factory));
+            RedisRoomBroadcastPublisher publisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(factory));
             assertThrows(DataAccessException.class, () -> publisher.publishBatch(
                     List.of(new RoomBroadcastMessage(UUID.randomUUID(), "{}"))));
         } finally {
@@ -75,7 +75,7 @@ class RoomBroadcastRedisPublisherTest {
             container.addMessageListener(b, new ChannelTopic("liveflow:room:messages:" + roomB));
             assertTrue(a.subscribed.await(3, TimeUnit.SECONDS));
             assertTrue(b.subscribed.await(3, TimeUnit.SECONDS));
-            RoomBroadcastRedisPublisher publisher = new RoomBroadcastRedisPublisher(new StringRedisTemplate(factory));
+            RedisRoomBroadcastPublisher publisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(factory));
             publisher.publishBatch(List.of(
                     new RoomBroadcastMessage(roomA, "第一条"),
                     new RoomBroadcastMessage(roomB, "房间B"),

@@ -5,8 +5,8 @@ import com.liveflow.core.room.message.exception.RoomMessageRateLimitExceededExce
 import com.liveflow.core.room.message.model.RoomMessage;
 import com.liveflow.core.room.message.persistence.RoomMessageRateLimitRepository;
 import com.liveflow.core.room.message.persistence.RoomMessageSequenceRepository;
-import com.liveflow.core.room.message.persistence.RoomMessagePublisher;
 import com.liveflow.core.room.message.policy.MessageContentPolicy;
+import com.liveflow.core.room.message.producer.RoomMessageProducer;
 import com.liveflow.core.room.service.RoomService;
 import java.time.Duration;
 import java.time.Instant;
@@ -25,16 +25,20 @@ public class RoomMessageService {
     private final RoomService roomService;
     private final RoomMessageRateLimitRepository roomMessageRateLimitRepository;
     private final RoomMessageSequenceRepository roomMessageSequenceRepository;
-    private final RoomMessagePublisher roomMessagePublisher;
+    private final RoomMessageProducer roomMessageProducer;
 
-    /** @param roomService 房间服务 @param roomMessageRateLimitRepository 账号冷却仓储
-     * @param roomMessageSequenceRepository 房间序号仓储 @param roomMessagePublisher 弹幕发布器 */
+    /**
+     * @param roomService 查询目标房间是否存在
+     * @param roomMessageRateLimitRepository 对发送者执行账号冷却检查
+     * @param roomMessageSequenceRepository 在房间内分配递增序号
+     * @param roomMessageProducer 将通过校验的弹幕交给消息队列，后续由两个消费组独立处理
+     */
     public RoomMessageService(RoomService roomService, RoomMessageRateLimitRepository roomMessageRateLimitRepository,
-            RoomMessageSequenceRepository roomMessageSequenceRepository, RoomMessagePublisher roomMessagePublisher) {
+            RoomMessageSequenceRepository roomMessageSequenceRepository, RoomMessageProducer roomMessageProducer) {
         this.roomService = Objects.requireNonNull(roomService, "房间服务不能为空");
         this.roomMessageRateLimitRepository = Objects.requireNonNull(roomMessageRateLimitRepository, "弹幕冷却仓储不能为空");
         this.roomMessageSequenceRepository = Objects.requireNonNull(roomMessageSequenceRepository, "房间序号仓储不能为空");
-        this.roomMessagePublisher = Objects.requireNonNull(roomMessagePublisher, "弹幕发布器不能为空");
+        this.roomMessageProducer = Objects.requireNonNull(roomMessageProducer, "弹幕发布器不能为空");
     }
 
     /**
@@ -69,6 +73,6 @@ public class RoomMessageService {
         Instant createdAt = Instant.now();
         RoomMessage roomMessage = new RoomMessage(messageId, roomId, roomSeq, senderId, content, createdAt);
         // 只有发布 Future 正常完成才返回弹幕；不等待历史落库或实时广播。
-        return roomMessagePublisher.publish(roomMessage).thenApply(ignored -> roomMessage);
+        return roomMessageProducer.publish(roomMessage).thenApply(ignored -> roomMessage);
     }
 }

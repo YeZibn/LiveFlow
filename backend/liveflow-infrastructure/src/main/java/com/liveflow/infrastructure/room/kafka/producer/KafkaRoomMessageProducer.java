@@ -1,8 +1,9 @@
-package com.liveflow.infrastructure.room.kafka;
+package com.liveflow.infrastructure.room.kafka.producer;
 
 import com.liveflow.core.room.message.exception.RoomMessagePublishException;
 import com.liveflow.core.room.message.model.RoomMessage;
-import com.liveflow.core.room.message.persistence.RoomMessagePublisher;
+import com.liveflow.core.room.message.producer.RoomMessageProducer;
+import com.liveflow.infrastructure.room.kafka.codec.RoomMessageCodec;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -10,26 +11,24 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
-import tools.jackson.databind.json.JsonMapper;
 
 /** 使用 Spring Kafka 向 accepted 主题发布弹幕。 */
 @Component
 @Profile("kafka")
-public class RoomMessageKafkaPublisher implements RoomMessagePublisher {
-    private static final int SCHEMA_VERSION = 1;
+public class KafkaRoomMessageProducer implements RoomMessageProducer {
     private final KafkaTemplate<String, String> kafkaTemplate;
-    private final JsonMapper jsonMapper;
+    private final RoomMessageCodec codec;
     private final String acceptedTopic;
 
     /**
      * @param kafkaTemplate Spring Boot 装配的 Kafka 生产者模板
-     * @param jsonMapper 应用配置的 JSON 映射器
+     * @param codec 生产和消费共用的弹幕编解码器
      * @param acceptedTopic 已创建的弹幕主题名称
      */
-    public RoomMessageKafkaPublisher(KafkaTemplate<String, String> kafkaTemplate, JsonMapper jsonMapper,
+    public KafkaRoomMessageProducer(KafkaTemplate<String, String> kafkaTemplate, RoomMessageCodec codec,
             @Value("${liveflow.room.message.kafka.accepted-topic}") String acceptedTopic) {
         this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "Kafka 模板不能为空");
-        this.jsonMapper = Objects.requireNonNull(jsonMapper, "JSON 映射器不能为空");
+        this.codec = Objects.requireNonNull(codec, "弹幕编解码器不能为空");
         if (acceptedTopic == null || acceptedTopic.isBlank()) {
             throw new IllegalArgumentException("弹幕 Kafka 主题不能为空");
         }
@@ -50,12 +49,8 @@ public class RoomMessageKafkaPublisher implements RoomMessagePublisher {
         String roomId;
         String payload;
         try {
-            // 数字标识以十进制字符串编码，避免 JavaScript 大整数精度损失。
             roomId = roomMessage.roomId().toString();
-            KafkaMessage kafkaMessage = new KafkaMessage(SCHEMA_VERSION, roomMessage.messageId().toString(), roomId,
-                    Long.toString(roomMessage.roomSeq()), Long.toString(roomMessage.senderId()),
-                    roomMessage.content(), roomMessage.createdAt().toString());
-            payload = jsonMapper.writeValueAsString(kafkaMessage);
+            payload = codec.encode(roomMessage);
         } catch (RuntimeException failure) {
             // 尚未调用 KafkaTemplate.send，可以确认此处没有发出本次消息。
             return CompletableFuture.failedFuture(new RoomMessagePublishException(
@@ -78,8 +73,4 @@ public class RoomMessageKafkaPublisher implements RoomMessagePublisher {
                     RoomMessagePublishException.Code.UNKNOWN, "无法确认弹幕投递结果", failure));
         }
     }
-
-    /** Kafka JSON 格式；版本和字符串类型与内部 RoomMessage 模型解耦。 */
-    private record KafkaMessage(int schemaVersion, String messageId, String roomId, String roomSeq,
-            String senderId, String content, String createdAt) {}
 }

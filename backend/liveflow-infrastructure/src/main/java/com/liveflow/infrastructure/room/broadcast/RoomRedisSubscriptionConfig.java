@@ -1,4 +1,4 @@
-package com.liveflow.api.room.config;
+package com.liveflow.infrastructure.room.broadcast;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;

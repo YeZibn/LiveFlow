@@ -1,4 +1,4 @@
-package com.liveflow.infrastructure.room.kafka;
+package com.liveflow.infrastructure.room.kafka.codec;
 
 import com.liveflow.core.room.message.exception.RoomMessageFailure;
 import com.liveflow.core.room.message.model.RoomMessage;
@@ -15,15 +15,17 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.json.JsonMapper;
 
-/** 解析 Kafka 弹幕 JSON；当前只支持版本 1，不修改生产者发送的正文。 */
+/** 生产者与两个消费组共用的弹幕协议。编码和校验共用版本号，广播保留原始 JSON。 */
 @Component
 @Profile("kafka")
-public class RoomMessageKafkaDecoder {
-    private static final int SUPPORTED_SCHEMA_VERSION = 1;
+public class RoomMessageCodec {
+    private static final int SCHEMA_VERSION = 1;
+    private final JsonMapper jsonMapper;
     private final ObjectReader objectReader;
 
     /** @param jsonMapper 应用的 JSON 映射器 */
-    public RoomMessageKafkaDecoder(JsonMapper jsonMapper) {
+    public RoomMessageCodec(JsonMapper jsonMapper) {
+        this.jsonMapper = jsonMapper;
         // 避免重复字段或尾随内容使不同读取方对消息产生不同理解。
         this.objectReader = jsonMapper.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
@@ -31,9 +33,25 @@ public class RoomMessageKafkaDecoder {
     }
 
     /**
+     * 将业务对象转换为版本化的 Kafka JSON。
+     * 房间序号和用户 ID 用十进制字符串传输，避免客户端解析大整数时丢失精度。
+     *
+     * @param message 已经分配房间序号的弹幕
+     * @return 可直接写入 Kafka，并由广播组原样转发的文本
+     * @throws JacksonException 序列化失败，此时生产者尚未调用发送接口
+     */
+    public String encode(RoomMessage message) {
+        KafkaMessage event = new KafkaMessage(
+                SCHEMA_VERSION, message.messageId().toString(), message.roomId().toString(),
+                Long.toString(message.roomSeq()), Long.toString(message.senderId()),
+                message.content(), message.createdAt().toString());
+        return jsonMapper.writeValueAsString(event);
+    }
+
+    /**
      * 解析并检查必需字段，不重新申请序号或检查房间。
      * @param payload Kafka JSON 字符串
-     * @return 可供历史仓储保存的弹幕
+     * @return 已通过字段校验、可供历史存储或广播路由使用的弹幕
      * @throws InvalidRoomMessageException 消息格式或版本不符合当前契约
      */
     public RoomMessage decode(String payload) {
@@ -48,7 +66,7 @@ public class RoomMessageKafkaDecoder {
         if (root == null || !root.isObject()) throw new InvalidRoomMessageException("弹幕消息必须是 JSON 对象");
         JsonNode version = root.get("schemaVersion");
         if (version == null || !version.isIntegralNumber() || !version.canConvertToInt()
-                || version.intValue() != SUPPORTED_SCHEMA_VERSION) {
+                || version.intValue() != SCHEMA_VERSION) {
             throw new InvalidRoomMessageException("弹幕消息版本不受支持");
         }
         try {
@@ -98,4 +116,8 @@ public class RoomMessageKafkaDecoder {
         }
         return parsed;
     }
+
+    /** Kafka JSON 格式；版本和字符串类型与内部 RoomMessage 模型解耦。 */
+    private record KafkaMessage(int schemaVersion, String messageId, String roomId, String roomSeq,
+            String senderId, String content, String createdAt) {}
 }

@@ -1,4 +1,4 @@
-package com.liveflow.infrastructure.room.kafka;
+package com.liveflow.infrastructure.room.kafka.config;
 
 import java.util.Map;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -17,8 +17,8 @@ import org.springframework.util.backoff.FixedBackOff;
 /** 历史组专用监听容器；与广播组的批量大小和重试策略相互独立。 */
 @Configuration
 @Profile("mysql & kafka")
-public class RoomMessageHistoryKafkaConfiguration {
-    private static final Logger LOGGER = LoggerFactory.getLogger(RoomMessageHistoryKafkaConfiguration.class);
+public class HistoryConsumerConfiguration {
+    private static final Logger LOGGER = LoggerFactory.getLogger(HistoryConsumerConfiguration.class);
 
     /**
      * 创建历史组专用工厂：批量消费、手动立即确认和同步位点提交。

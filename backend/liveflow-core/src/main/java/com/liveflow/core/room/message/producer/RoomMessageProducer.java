@@ -1,10 +1,10 @@
-package com.liveflow.core.room.message.persistence;
+package com.liveflow.core.room.message.producer;
 
 import com.liveflow.core.room.message.model.RoomMessage;
 import java.util.concurrent.CompletableFuture;
 
 /** 房间弹幕发布契约，不向业务层暴露具体消息中间件。 */
-public interface RoomMessagePublisher {
+public interface RoomMessageProducer {
     /**
      * 异步发布弹幕。
      *

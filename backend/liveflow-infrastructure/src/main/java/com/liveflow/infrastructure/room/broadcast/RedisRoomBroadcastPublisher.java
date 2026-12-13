@@ -1,5 +1,7 @@
 package com.liveflow.infrastructure.room.broadcast;
 
+import com.liveflow.core.room.broadcast.RoomBroadcastMessage;
+import com.liveflow.core.room.broadcast.RoomBroadcastPublisher;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
@@ -28,16 +30,7 @@ import org.springframework.stereotype.Component;
  */
 @Component
 @Profile("redis")
-public class RoomBroadcastRedisPublisher {
-
-    /**
-     * 房间 Redis 频道名称前缀。
-     *
-     * <p>完整频道名称为：前缀 + 房间 UUID。
-     * 必须与房间订阅组件使用的频道名称一致。
-     */
-    private static final String CHANNEL_PREFIX =
-            "liveflow:room:messages:";
+public class RedisRoomBroadcastPublisher implements RoomBroadcastPublisher {
 
     /** 用于执行 Redis Pipeline。 */
     private final StringRedisTemplate redisTemplate;
@@ -47,7 +40,7 @@ public class RoomBroadcastRedisPublisher {
      *
      * @param redisTemplate 字符串 Redis 客户端
      */
-    public RoomBroadcastRedisPublisher(
+    public RedisRoomBroadcastPublisher(
             StringRedisTemplate redisTemplate
     ) {
         this.redisTemplate = Objects.requireNonNull(
@@ -76,6 +69,7 @@ public class RoomBroadcastRedisPublisher {
      * @throws IllegalStateException Redis 发布结果数量或类型不符合预期
      * @throws org.springframework.dao.DataAccessException Redis 操作失败
      */
+    @Override
     public void publishBatch(
             List<RoomBroadcastMessage> messages
     ) {
@@ -136,7 +130,7 @@ public class RoomBroadcastRedisPublisher {
      */
     private byte[] channelOf(RoomBroadcastMessage message) {
         String channel =
-                CHANNEL_PREFIX + message.roomId();
+                RoomMessageChannel.of(message.roomId());
 
         return channel.getBytes(StandardCharsets.UTF_8);
     }

@@ -1,7 +1,6 @@
-package com.liveflow.api.room.websocket.room;
+package com.liveflow.core.room.audience;
 
-import com.liveflow.api.room.websocket.connection.WebSocketConnection;
-import com.liveflow.api.room.websocket.subscription.RedisRoomSubscriptionManager;
+import com.liveflow.core.room.broadcast.RoomSubscriptionManager;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import jakarta.annotation.PreDestroy;
 
@@ -31,13 +30,13 @@ public class RoomRegistry {
     private static final Logger log = LoggerFactory.getLogger(RoomRegistry.class);
     /** 同一个房间 ID 在本实例只对应一个当前房间，退订结束前仍保留索引。 */
     private final Map<UUID, LocalRoom> rooms = new ConcurrentHashMap<>();
-    private final RedisRoomSubscriptionManager subscriber;
+    private final RoomSubscriptionManager subscriber;
     private final Duration emptyRoomDelay;
     private boolean stopping;
 
     /** 从配置读取空房保留时间，默认在最后一人离开后保留已确认订阅 30 秒。 */
     @Autowired
-    public RoomRegistry(RedisRoomSubscriptionManager subscriber,
+    public RoomRegistry(RoomSubscriptionManager subscriber,
             @Value("${liveflow.room.websocket.empty-room-retire-delay-ms:30000}") long delayMillis) {
         this(subscriber, Duration.ofMillis(delayMillis));
     }
@@ -49,7 +48,7 @@ public class RoomRegistry {
      * @param emptyRoomDelay 已确认订阅的空房保留时长
      * @throws IllegalArgumentException 保留时长为负数
      */
-    public RoomRegistry(RedisRoomSubscriptionManager subscriber, Duration emptyRoomDelay) {
+    public RoomRegistry(RoomSubscriptionManager subscriber, Duration emptyRoomDelay) {
         if (emptyRoomDelay.isNegative()) {
             throw new IllegalArgumentException("空房保留时间不能小于 0");
         }
@@ -70,7 +69,7 @@ public class RoomRegistry {
      * @return 订阅确认后返回 true，连接关闭、无法登记或等待被中断时返回 false
      * @throws RoomSubscribeException 订阅失败、等待超时或房间服务正在停止
      */
-    public boolean join(RoomTicketBinding binding, WebSocketConnection connection, Duration timeout) {
+    public boolean join(RoomTicketBinding binding, RoomMember connection, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
         UUID roomId = binding.roomId();
         try {
@@ -137,7 +136,7 @@ public class RoomRegistry {
     }
 
     /** 返回当前成员的只读列表。列表中的连接仍可能继续鉴权或关闭。 */
-    public List<WebSocketConnection> snapshot(UUID roomId) {
+    public List<RoomMember> snapshot(UUID roomId) {
         LocalRoom room = rooms.get(roomId);
         return room == null ? List.of() : room.snapshot();
     }

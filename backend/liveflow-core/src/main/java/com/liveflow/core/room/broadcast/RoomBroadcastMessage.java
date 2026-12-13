@@ -1,4 +1,4 @@
-package com.liveflow.infrastructure.room.broadcast;
+package com.liveflow.core.room.broadcast;
 
 import java.util.Objects;
 import java.util.UUID;
