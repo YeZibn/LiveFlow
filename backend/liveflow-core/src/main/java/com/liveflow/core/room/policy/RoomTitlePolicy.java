@@ -11,6 +11,7 @@ public final class RoomTitlePolicy {
     /** 只匹配两端的 Unicode 空白，保留标题中间空白。 */
     private static final Pattern EDGE_WHITESPACE = Pattern.compile("(?U)\\A\\s+|\\s+\\z");
 
+    /** 仅提供静态规则，无需创建持有状态的实例。 */
     private RoomTitlePolicy() {}
 
     /**

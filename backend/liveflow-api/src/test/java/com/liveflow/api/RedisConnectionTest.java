@@ -18,6 +18,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_REDIS_INTEGRATION", matches = "true")
 class RedisConnectionTest {
 
+    /** 检查实际 Redis 连接的写入与读回结果。 */
     @Test
     void writesAndReadsValue() {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)

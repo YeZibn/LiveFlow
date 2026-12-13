@@ -12,11 +12,18 @@ import org.springframework.stereotype.Service;
 @Service
 @Profile("redis")
 public class LoginRateLimitService {
+    /** 负责原子占用账号登录额度。 */
     private final LoginRateLimitRepository loginRateLimitRepository;
+    /** 固定计数窗口时长。 */
     private final Duration window;
+    /** 单个窗口允许的最大尝试次数。 */
     private final int maxAttempts;
 
-    /** @param loginRateLimitRepository 限流仓储 @param windowSeconds 窗口秒数 @param maxAttempts 最大尝试次数 */
+    /**
+     * @param loginRateLimitRepository 限流仓储
+     * @param windowSeconds 窗口秒数
+     * @param maxAttempts 最大尝试次数
+     */
     public LoginRateLimitService(LoginRateLimitRepository loginRateLimitRepository,
             @Value("${liveflow.auth.login-limit.window-seconds:60}") int windowSeconds,
             @Value("${liveflow.auth.login-limit.max-attempts:5}") int maxAttempts) {

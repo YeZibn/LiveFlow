@@ -11,7 +11,9 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class LoginRateLimitRedis {
+    /** 复用加载后的脚本及返回值类型。 */
     private static final DefaultRedisScript<Long> SCRIPT = createScript();
+    /** 访问 Redis 的客户端。 */
     private final StringRedisTemplate stringRedisTemplate;
 
     /** @param stringRedisTemplate 字符串 Redis 客户端 */
@@ -24,6 +26,7 @@ public class LoginRateLimitRedis {
         return stringRedisTemplate.execute(SCRIPT, List.of(key), Long.toString(windowSeconds), Integer.toString(maxAttempts));
     }
 
+    /** 加载固定窗口脚本，以整数接收放行标志或剩余等待毫秒数。 */
     private static DefaultRedisScript<Long> createScript() {
         DefaultRedisScript<Long> script = new DefaultRedisScript<>();
         script.setLocation(new ClassPathResource("auth/login-rate-limit.lua"));

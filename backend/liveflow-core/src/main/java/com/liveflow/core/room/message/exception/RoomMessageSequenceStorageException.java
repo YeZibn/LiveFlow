@@ -5,6 +5,9 @@ public final class RoomMessageSequenceStorageException extends RuntimeException 
     /** @param message 错误说明 */
     public RoomMessageSequenceStorageException(String message) { super(message); }
 
-    /** @param message 错误说明 @param cause 底层存储异常 */
+    /**
+     * @param message 错误说明
+     * @param cause 底层存储异常
+     */
     public RoomMessageSequenceStorageException(String message, Throwable cause) { super(message, cause); }
 }

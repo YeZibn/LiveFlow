@@ -15,9 +15,12 @@ import org.junit.jupiter.api.Test;
 
 /** 验证出题结果与保存答案一致，以及各校验分支是否消费验证码。 */
 class CaptchaServiceTest {
+    /** 供测试控制读写结果的存储替身。 */
     private final MemoryStore store = new MemoryStore();
+    /** 当前测试装配的业务组件。 */
     private final CaptchaService service = new CaptchaService(store);
 
+    /** 校验生成算式与存储答案一致且只能消费一次。 */
     @Test
     void generatedExpressionMatchesStoredAnswerAndCanBeUsedOnce() {
         // 多次出题以覆盖随机加减法，并验证计算答案与存储值一致。
@@ -37,6 +40,7 @@ class CaptchaServiceTest {
         }
     }
 
+    /** 答案或用途不匹配也会消耗已取出的验证码。 */
     @Test
     void wrongAnswerAndPurposeConsumeTheChallenge() {
         CaptchaService.CaptchaChallenge first = service.issue(CaptchaPurpose.LOGIN);
@@ -51,6 +55,7 @@ class CaptchaServiceTest {
         assertFalse(service.verify(CaptchaPurpose.REGISTER, second.captchaId().toString(), secondAnswer));
     }
 
+    /** 格式错误不取出验证码，存储异常保留故障语义。 */
     @Test
     void invalidFormatDoesNotConsumeAndStorageErrorsArePropagated() {
         CaptchaService.CaptchaChallenge challenge = service.issue(CaptchaPurpose.LOGIN);
@@ -65,14 +70,19 @@ class CaptchaServiceTest {
 
     /** 内存替身用于验证服务编排；不模拟 Redis 的并发和过期语义。 */
     private static final class MemoryStore implements CaptchaRepository {
+        /** 保存测试写入的数据，便于核对副作用。 */
         private final Map<UUID, StoredCaptcha> records = new HashMap<>();
+        /** 最近一次保存验证码使用的有效期。 */
         private Duration lastTtl;
+        /** 启用后模拟底层操作失败。 */
         private boolean fail;
+        /** 保存测试数据供后续读取，并按场景模拟失败。 */
         @Override public void save(UUID id, CaptchaPurpose purpose, String answer, Duration ttl) {
             if (fail) throw new CaptchaStorageException("存储不可用");
             lastTtl = ttl;
             records.put(id, new StoredCaptcha(purpose, answer));
         }
+        /** 按标识取出并移除验证码，重放时无法再次命中。 */
         @Override public StoredCaptcha consume(UUID id) {
             if (fail) throw new CaptchaStorageException("存储不可用");
             return records.remove(id);

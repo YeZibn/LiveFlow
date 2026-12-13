@@ -17,8 +17,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+/** 覆盖会话凭证的签发、严格解析和敏感信息隐藏。 */
 class SessionCredentialTest {
 
+    /** 同一账号多次签发生成独立凭证，均可解析出账号。 */
     @Test
     void issuesIndependentCredentialsAndParsesThem() {
         SessionCredential first = SessionCredential.issue(42);
@@ -33,6 +35,7 @@ class SessionCredentialTest {
         assertFalse(first.toString().contains(first.value()));
     }
 
+    /** 拒绝结构或编码不合法的会话凭证。 */
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = {
@@ -46,12 +49,14 @@ class SessionCredentialTest {
         assertThrows(IllegalArgumentException.class, () -> SessionCredential.parse(value));
     }
 
+    /** 拒绝零和负数账号标识。 */
     @Test
     void rejectsNonPositiveAccountIds() {
         assertThrows(IllegalArgumentException.class, () -> SessionCredential.issue(0));
         assertThrows(IllegalArgumentException.class, () -> SessionCredential.issue(-1));
     }
 
+    /** 到达截止时刻立即失效，诊断文本不得泄露秘密。 */
     @Test
     void expiresAtTheDeadlineAndRedactsSecrets() {
         Instant deadline = Instant.parse("2026-12-09T12:00:00Z");

@@ -10,12 +10,16 @@ import java.util.regex.Pattern;
 
 /** 客户端持有的房间连接凭证；用户、会话和房间由服务端的绑定信息确定。 */
 public final class RoomTicket {
+    /** 生成不可预测的随机值。 */
     private static final SecureRandom RANDOM = new SecureRandom();
     // 32 字节随机数的无填充 Base64URL 编码；末位未使用的两个比特必须为零。
+    /** 校验规范输入格式，拒绝同一标识的非规范表示。 */
     private static final Pattern FORMAT = Pattern.compile("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]");
 
+    /** 票据原文，仅在签发响应和兑换时使用。 */
     private final String value;
 
+    /** 仅供生成和严格解析路径调用，保存规范编码的票据原文。 */
     private RoomTicket(String value) {
         this.value = value;
     }

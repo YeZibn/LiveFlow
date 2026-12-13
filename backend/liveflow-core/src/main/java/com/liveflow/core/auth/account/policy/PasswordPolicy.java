@@ -7,10 +7,13 @@ import java.util.regex.Pattern;
 
 /** 分别校验新设密码的复杂度和凭证核对时的输入上限。 */
 public final class PasswordPolicy {
+    /** 注册时执行的新密码规则。 */
     private static final Pattern NEW_PASSWORD =
             Pattern.compile("(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])(?=.*[^A-Za-z0-9])[!-~]{10,25}");
+    /** 核验前允许的密码字节上限。 */
     private static final int MAX_CREDENTIAL_BYTES = 256;
 
+    /** 仅提供静态规则，无需创建持有状态的实例。 */
     private PasswordPolicy() {}
 
     /**

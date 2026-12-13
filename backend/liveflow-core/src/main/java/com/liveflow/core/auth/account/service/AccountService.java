@@ -15,7 +15,9 @@ import org.springframework.stereotype.Service;
 @Service
 @Profile("mysql")
 public class AccountService {
+    /** 负责账号插入及凭证查询。 */
     private final UserRepository userRepository;
+    /** 负责密码编码与安全比对。 */
     private final PasswordHasher passwordHasher;
     /** 账号缺失时使用的占位哈希，在创建服务时生成一次。 */
     private final String absentAccountHash;

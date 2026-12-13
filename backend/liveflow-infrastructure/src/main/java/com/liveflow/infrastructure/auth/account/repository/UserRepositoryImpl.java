@@ -20,6 +20,7 @@ class UserRepositoryImpl implements UserRepository {
     /** MySQL 表示唯一键冲突的错误码。 */
     private static final int MYSQL_DUPLICATE_ENTRY = 1062;
     // 驱动返回的索引名可以带前缀，例如 users.uk_users_username。
+    /** 用于识别账号重名错误的唯一索引名。 */
     private static final Pattern USERNAME_INDEX =
             Pattern.compile("for key '(?:[^']+\\.)?uk_users_username'$");
 

@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 /** 核对旧版 Argon2id 参数、盐独立性和凭证字符串的脱敏行为。 */
 class Argon2idPasswordHasherTest {
 
+    /** 确认兼容既有编码参数，同一密码重复编码使用独立盐。 */
     @Test
     void encodesWithLegacyParametersAndIndependentSalts() {
         Argon2idPasswordHasher hasher = new Argon2idPasswordHasher();
@@ -34,6 +35,7 @@ class Argon2idPasswordHasherTest {
         assertFalse(hasher.matches("Example42?", first));
     }
 
+    /** 检查凭证对象的字符串输出不含密码哈希。 */
     @Test
     void credentialRepresentationsOmitPasswordHashes() {
         String hash = "sensitive-hash";

@@ -19,6 +19,7 @@ public record LoginSession(
         String csrfToken,
         Instant expiresAt
 ) {
+    /** 校验会话身份和凭证信息，避免把不完整的会话交给鉴权流程。 */
     public LoginSession {
         if (userId <= 0) {
             throw new IllegalArgumentException("账号 ID 必须大于 0");

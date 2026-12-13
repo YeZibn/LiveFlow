@@ -12,7 +12,9 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class LoginRateLimitRepositoryImpl implements LoginRateLimitRepository {
+    /** 隔离当前业务的 Redis 键空间。 */
     private static final String KEY_PREFIX = "liveflow:auth:login-limit:account:";
+    /** 执行账号固定窗口限流脚本。 */
     private final LoginRateLimitRedis loginRateLimitRedis;
 
     /** @param loginRateLimitRedis 执行 Redis Lua 的组件 */
@@ -20,6 +22,7 @@ public class LoginRateLimitRepositoryImpl implements LoginRateLimitRepository {
         this.loginRateLimitRedis = loginRateLimitRedis;
     }
 
+    /** 模拟额度占用或故障，让测试控制后续流程是否执行。 */
     @Override
     public long tryAcquire(String username, Duration window, int maxAttempts) {
         Long result;

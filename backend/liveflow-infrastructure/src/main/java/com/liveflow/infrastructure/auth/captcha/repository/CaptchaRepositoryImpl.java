@@ -16,6 +16,7 @@ import org.springframework.stereotype.Repository;
 public class CaptchaRepositoryImpl implements CaptchaRepository {
     /** 完整 Key 示例：liveflow:auth:captcha:550e8400-e29b-41d4-a716-446655440000。 */
     private static final String KEY_PREFIX = "liveflow:auth:captcha:";
+    /** 执行验证码写入与原子取出。 */
     private final CaptchaRedis captchaRedis;
 
     /** @param captchaRedis 字符串 Redis 客户端 */
@@ -71,7 +72,10 @@ public class CaptchaRepositoryImpl implements CaptchaRepository {
         return new StoredCaptcha(purpose, answer);
     }
 
-    /** @param captchaId 题目 ID @return 对应的 Redis Key */
+    /**
+     * @param captchaId 题目 ID
+     * @return 对应的 Redis Key
+     */
     private String key(UUID captchaId) {
         return KEY_PREFIX + captchaId;
     }

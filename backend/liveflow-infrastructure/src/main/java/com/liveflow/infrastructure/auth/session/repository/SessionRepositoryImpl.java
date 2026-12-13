@@ -21,7 +21,9 @@ import org.springframework.stereotype.Repository;
 @Profile("redis")
 public class SessionRepositoryImpl implements SessionRepository {
     // 账号 ID 用于定位唯一的当前会话，键中不含浏览器持有的凭证。
+    /** 隔离当前业务的 Redis 键空间。 */
     private static final String KEY_PREFIX = "liveflow:auth:session:v3:";
+    /** 执行会话替换和条件撤销。 */
     private final SessionRedis sessionRedis;
 
     /** @param sessionRedis 使用字符串序列化的 Redis 客户端 */

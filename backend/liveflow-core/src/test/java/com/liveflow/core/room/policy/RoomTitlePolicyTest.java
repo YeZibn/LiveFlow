@@ -8,12 +8,14 @@ import org.junit.jupiter.api.Test;
 
 /** 验证标题清理、单行要求与 Unicode 码点边界。 */
 class RoomTitlePolicyTest {
+    /** 去掉两端空白，保留标题内部空格。 */
     @Test
     void trimsUnicodeEdgesAndPreservesInternalSpaces() {
         assertEquals("Alice 的直播间", RoomTitlePolicy.normalize("　 Alice 的直播间 　"));
         assertEquals("游戏  直播", RoomTitlePolicy.normalize(" 游戏  直播 "));
     }
 
+    /** 按 Unicode 码点计算长度，补充平面字符只计一次。 */
     @Test
     void validatesLengthByUnicodeCodePoint() {
         String fortyEmoji = "😀".repeat(40);
@@ -26,6 +28,7 @@ class RoomTitlePolicyTest {
         assertInvalid(null);
     }
 
+    /** 裁剪空白不能掩盖控制字符或孤立代理项。 */
     @Test
     void rejectsControlCharactersAndUnpairedSurrogatesBeforeTrimming() {
         assertInvalid("直播间\n");
@@ -36,6 +39,7 @@ class RoomTitlePolicyTest {
         assertInvalid("直播\uDC00间");
     }
 
+    /** 断言输入被对应校验规则明确拒绝。 */
     private static void assertInvalid(String title) {
         RoomFailure failure = assertThrows(RoomFailure.class, () -> RoomTitlePolicy.normalize(title));
         assertEquals(RoomFailure.Code.INVALID_TITLE, failure.code());

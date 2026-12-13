@@ -11,9 +11,12 @@ import org.junit.jupiter.api.Test;
 
 /** 验证房间用例在调用仓储前校验并规范化输入。 */
 class RoomServiceTest {
+    /** 测试房间的本地存储。 */
     private final MemoryRooms rooms = new MemoryRooms();
+    /** 当前测试装配的业务组件。 */
     private final RoomService service = new RoomService(rooms);
 
+    /** 保存前规范化标题并生成独立房间标识。 */
     @Test
     void createsRoomWithNormalizedTitleAndGeneratedUuid() {
         Room room = service.create(42, "  游戏直播  ");
@@ -24,6 +27,7 @@ class RoomServiceTest {
         assertNull(service.findByRoomId(UUID.randomUUID()));
     }
 
+    /** 非法输入不写库，真实仓储错误向调用方传递。 */
     @Test
     void rejectsInvalidInputBeforeWritingAndPropagatesRepositoryFailure() {
         assertEquals(RoomFailure.Code.INVALID_TITLE,
@@ -37,15 +41,20 @@ class RoomServiceTest {
 
     /** 用内存替身验证编排，数据库唯一约束由 MySQL 集成测试验证。 */
     private static final class MemoryRooms implements RoomRepository {
+        /** 保存测试写入的数据，便于核对副作用。 */
         private Room saved;
+        /** 记录调用次数，检查失败路径是否产生额外操作。 */
         private int writes;
+        /** 启用后模拟底层操作失败。 */
         private boolean fail;
+        /** 构造并保存供后续查询的测试房间。 */
         @Override public Room create(UUID id, long owner, String title) {
             writes++;
             if (fail) throw new RoomFailure(RoomFailure.Code.ROOM_ALREADY_EXISTS);
             saved = new Room(1, id, owner, title, Instant.parse("2026-01-01T00:00:00Z"));
             return saved;
         }
+        /** 按对外标识查询测试房间，未找到返回 null。 */
         @Override public Room findByRoomId(UUID id) {
             return saved != null && saved.roomId().equals(id) ? saved : null;
         }

@@ -5,6 +5,9 @@ public final class RoomMessageRateLimitStorageException extends RuntimeException
     /** @param message 错误说明 */
     public RoomMessageRateLimitStorageException(String message) { super(message); }
 
-    /** @param message 错误说明 @param cause 底层异常 */
+    /**
+     * @param message 错误说明
+     * @param cause 底层异常
+     */
     public RoomMessageRateLimitStorageException(String message, Throwable cause) { super(message, cause); }
 }

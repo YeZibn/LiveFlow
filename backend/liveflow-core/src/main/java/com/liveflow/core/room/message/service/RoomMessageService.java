@@ -3,10 +3,10 @@ package com.liveflow.core.room.message.service;
 import com.liveflow.core.room.message.exception.RoomMessageFailure;
 import com.liveflow.core.room.message.exception.RoomMessageRateLimitExceededException;
 import com.liveflow.core.room.message.model.RoomMessage;
-import com.liveflow.core.room.message.persistence.RoomMessageRateLimitRepository;
-import com.liveflow.core.room.message.persistence.RoomMessageSequenceRepository;
 import com.liveflow.core.room.message.policy.MessageContentPolicy;
 import com.liveflow.core.room.message.producer.RoomMessageProducer;
+import com.liveflow.core.room.message.ratelimit.RoomMessageRateLimiter;
+import com.liveflow.core.room.message.sequence.RoomSequenceGenerator;
 import com.liveflow.core.room.service.RoomService;
 import java.time.Duration;
 import java.time.Instant;
@@ -22,22 +22,26 @@ import org.springframework.stereotype.Service;
 public class RoomMessageService {
     /** 暂沿用旧版账号发送冷却时间。 */
     private static final Duration SEND_COOLDOWN = Duration.ofSeconds(10);
+    /** 负责房间创建或查询的业务服务。 */
     private final RoomService roomService;
-    private final RoomMessageRateLimitRepository roomMessageRateLimitRepository;
-    private final RoomMessageSequenceRepository roomMessageSequenceRepository;
+    /** 按账号限制发送频率。 */
+    private final RoomMessageRateLimiter roomMessageRateLimiter;
+    /** 分配房间内的递增序号。 */
+    private final RoomSequenceGenerator roomSequenceGenerator;
+    /** 将已受理的弹幕提交至消息系统。 */
     private final RoomMessageProducer roomMessageProducer;
 
     /**
      * @param roomService 查询目标房间是否存在
-     * @param roomMessageRateLimitRepository 对发送者执行账号冷却检查
-     * @param roomMessageSequenceRepository 在房间内分配递增序号
+     * @param roomMessageRateLimiter 对发送者执行账号冷却检查
+     * @param roomSequenceGenerator 在房间内分配递增序号
      * @param roomMessageProducer 将通过校验的弹幕交给消息队列，后续由两个消费组独立处理
      */
-    public RoomMessageService(RoomService roomService, RoomMessageRateLimitRepository roomMessageRateLimitRepository,
-            RoomMessageSequenceRepository roomMessageSequenceRepository, RoomMessageProducer roomMessageProducer) {
+    public RoomMessageService(RoomService roomService, RoomMessageRateLimiter roomMessageRateLimiter,
+            RoomSequenceGenerator roomSequenceGenerator, RoomMessageProducer roomMessageProducer) {
         this.roomService = Objects.requireNonNull(roomService, "房间服务不能为空");
-        this.roomMessageRateLimitRepository = Objects.requireNonNull(roomMessageRateLimitRepository, "弹幕冷却仓储不能为空");
-        this.roomMessageSequenceRepository = Objects.requireNonNull(roomMessageSequenceRepository, "房间序号仓储不能为空");
+        this.roomMessageRateLimiter = Objects.requireNonNull(roomMessageRateLimiter, "弹幕限流器不能为空");
+        this.roomSequenceGenerator = Objects.requireNonNull(roomSequenceGenerator, "房间序号生成器不能为空");
         this.roomMessageProducer = Objects.requireNonNull(roomMessageProducer, "弹幕发布器不能为空");
     }
 
@@ -63,11 +67,11 @@ public class RoomMessageService {
             throw new RoomMessageFailure(RoomMessageFailure.Code.ROOM_NOT_FOUND);
         }
         // 合法请求才消耗冷却；多实例并发由仓储原子裁决。
-        if (!roomMessageRateLimitRepository.tryAcquire(senderId, SEND_COOLDOWN)) {
+        if (!roomMessageRateLimiter.tryAcquire(senderId, SEND_COOLDOWN)) {
             throw new RoomMessageRateLimitExceededException();
         }
         // 发号失败不回滚账号冷却；已分配的序号也不回收，允许出现缺口。
-        long roomSeq = roomMessageSequenceRepository.nextSequence(roomId);
+        long roomSeq = roomSequenceGenerator.nextSequence(roomId);
         // 标识和创建时间由服务端生成；创建对象不表示消息已经投递。
         UUID messageId = UUID.randomUUID();
         Instant createdAt = Instant.now();

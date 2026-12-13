@@ -29,8 +29,11 @@ import org.springframework.stereotype.Service;
 public class SessionService {
     /** 会话从创建起最多有效 7 天，读取不会延长期限。 */
     private static final Duration SESSION_LIFETIME = Duration.ofDays(7);
+    /** 生成不可预测的随机值。 */
     private static final SecureRandom RANDOM = new SecureRandom();
+    /** 保存和撤销当前会话的仓储。 */
     private final SessionRepository sessionRepository;
+    /** 判断会话到期时间的时钟，测试时可替换。 */
     private final Clock clock;
 
     /** @param sessionRepository 认证会话的共享存储 */

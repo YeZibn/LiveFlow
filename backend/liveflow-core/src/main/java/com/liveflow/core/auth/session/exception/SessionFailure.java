@@ -12,6 +12,7 @@ public final class SessionFailure extends RuntimeException {
         AUTH_SERVICE_UNAVAILABLE
     }
 
+    /** 供调用方分类处理的错误码。 */
     private final Code code;
 
     /** @param code 调用方可识别的失败分类 */

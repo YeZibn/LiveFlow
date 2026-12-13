@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 @Service
 @Profile("mysql")
 public class RoomService {
+    /** 房间持久化与查询入口。 */
     private final RoomRepository roomRepository;
 
     /** @param roomRepository 房间持久化仓储 */

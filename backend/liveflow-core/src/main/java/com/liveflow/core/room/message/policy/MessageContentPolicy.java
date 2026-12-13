@@ -5,8 +5,10 @@ import java.util.regex.Pattern;
 
 /** 弹幕正文规则：单行、去除两端 Unicode 空白后为 1～100 个 Unicode 码点。 */
 public final class MessageContentPolicy {
+    /** 用于识别正文首尾空白的规则。 */
     private static final Pattern EDGE_WHITESPACE = Pattern.compile("(?U)\\A\\s+|\\s+\\z");
 
+    /** 仅提供静态规则，无需创建持有状态的实例。 */
     private MessageContentPolicy() {}
 
     /**

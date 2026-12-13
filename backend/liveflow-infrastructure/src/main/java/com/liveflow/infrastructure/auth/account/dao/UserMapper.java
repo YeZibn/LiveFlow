@@ -33,15 +33,20 @@ public interface UserMapper {
 
     /** 写入参数，MyBatis 插入成功后将数据库生成的 ID 回填到 id 字段。 */
     final class NewUser {
+        /** 内部主键。 */
         private Long id;
+        /** 区分大小写的账号名。 */
         private final String username;
+        /** 已编码的密码，仅用于存储或核验。 */
         private final String passwordHash;
 
+        /** 暂存待写入的用户名与密码哈希，主键由数据库生成。 */
         public NewUser(String username, String passwordHash) {
             this.username = username;
             this.passwordHash = passwordHash;
         }
 
+        /** 返回插入后回填的主键，尚未回填时为 null。 */
         public Long id() {
             return id;
         }
@@ -54,6 +59,7 @@ public interface UserMapper {
      * @param passwordHash 数据库保存的密码编码串
      */
     record StoredUser(long id, String username, String passwordHash) {
+        /** 省略密码哈希，防止诊断日志泄露凭证。 */
         @Override
         public String toString() {
             return "StoredUser[id=" + id + "]";

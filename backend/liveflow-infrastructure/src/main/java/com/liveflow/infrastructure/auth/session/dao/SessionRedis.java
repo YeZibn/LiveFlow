@@ -11,8 +11,11 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class SessionRedis {
+    /** 原子替换同一账号的当前会话。 */
     private static final DefaultRedisScript<Long> REPLACE = script("auth/replace-session.lua");
+    /** 仅在目标仍为当前会话时删除，保护并发新登录。 */
     private static final DefaultRedisScript<Long> REVOKE = script("auth/revoke-session.lua");
+    /** 访问 Redis 的客户端。 */
     private final StringRedisTemplate stringRedisTemplate;
 
     /** @param stringRedisTemplate 字符串 Redis 客户端 */

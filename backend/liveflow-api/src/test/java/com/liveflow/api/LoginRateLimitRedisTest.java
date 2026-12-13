@@ -23,6 +23,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 /** 对真实 Redis 验证限流脚本的并发原子性、大小写隔离和异常状态。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_REDIS_INTEGRATION", matches = "true")
 class LoginRateLimitRedisTest {
+    /** 并发申请不能突破窗口上限，计数损坏时不得放行。 */
     @Test
     void concurrentRequestsRespectLimitAndCorruptCountersFailClosed() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)

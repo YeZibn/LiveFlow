@@ -29,6 +29,7 @@ public interface UserRepository {
      * @param passwordHash 存储中的密码编码串
      */
     record Credentials(UserAccount account, String passwordHash) {
+        /** 省略密码哈希，防止诊断日志泄露凭证。 */
         @Override
         public String toString() {
             return "Credentials[account=" + account + "]";

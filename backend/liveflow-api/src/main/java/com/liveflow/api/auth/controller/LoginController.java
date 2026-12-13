@@ -36,6 +36,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/v1/auth")
 @Profile("mysql & redis")
 public class LoginController {
+    /** 编排登录校验与新会话签发。 */
     private final LoginService loginService;
     /** 消费并校验登录用途的验证码。 */
     private final CaptchaService captchaService;

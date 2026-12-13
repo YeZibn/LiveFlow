@@ -26,6 +26,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 /** 使用独立账号键验证真实 Redis 的会话替换和删除。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_REDIS_INTEGRATION", matches = "true")
 class RedisSessionStoreTest {
+    /** 验证 Redis 原子替换以及旧会话不能撤销新会话。 */
     @Test
     void replacesAndRevokesOnlyTheMatchingSession() {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)

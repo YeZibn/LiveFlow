@@ -14,6 +14,7 @@ public final class RoomFailure extends RuntimeException {
         STORAGE_UNAVAILABLE
     }
 
+    /** 供调用方分类处理的错误码。 */
     private final Code code;
 
     /** @param code 供调用方识别的错误类型 */

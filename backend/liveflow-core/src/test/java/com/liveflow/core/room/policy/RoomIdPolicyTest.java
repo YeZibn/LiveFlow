@@ -8,12 +8,14 @@ import org.junit.jupiter.api.Test;
 
 /** 验证统一接受标准小写 UUID v4，并拒绝不符合约定的输入。 */
 class RoomIdPolicyTest {
+    /** 接受规范表示的版本四 UUID。 */
     @Test
     void parsesCanonicalVersionFour() {
         UUID expected = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
         assertEquals(expected, RoomIdPolicy.parse(expected.toString()));
     }
 
+    /** 拒绝非规范格式和不符合版本或变体要求的 UUID。 */
     @Test
     void rejectsMalformedNoncanonicalVersionAndVariant() {
         assertThrows(IllegalArgumentException.class, () -> RoomIdPolicy.parse(null));

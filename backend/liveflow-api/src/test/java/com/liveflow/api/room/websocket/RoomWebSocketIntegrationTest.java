@@ -3,14 +3,13 @@ package com.liveflow.api.room.websocket;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.LiveFlowApplication;
-import com.liveflow.api.room.websocket.connection.WebSocketConnection;
 import com.liveflow.core.auth.account.model.UserAccount;
 import com.liveflow.core.auth.account.service.AccountService;
 import com.liveflow.core.auth.session.service.SessionService;
-import com.liveflow.core.room.audience.RoomRegistry;
+import com.liveflow.core.room.audience.service.RoomAudienceService;
+import com.liveflow.core.room.connection.model.WebSocketConnection;
 import com.liveflow.core.room.model.Room;
 import com.liveflow.core.room.service.RoomService;
-
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -20,7 +19,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -35,6 +33,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** 使用真实 HTTP、WebSocket、MySQL 和 Redis 验证 Ticket 与订阅链路。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_WS_INTEGRATION", matches = "true")
 class RoomWebSocketIntegrationTest {
+    /** 从 HTTP 签票进入真实连接，验证超时、拒绝重放、按序收帧及离房退订。 */
     @Test
     void ticketAuthenticationSubscribesAndLastDisconnectUnsubscribes() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
@@ -44,7 +43,7 @@ class RoomWebSocketIntegrationTest {
             AccountService accounts = context.getBean(AccountService.class);
             SessionService sessions = context.getBean(SessionService.class);
             RoomService rooms = context.getBean(RoomService.class);
-            RoomRegistry connections = context.getBean(RoomRegistry.class);
+            RoomAudienceService connections = context.getBean(RoomAudienceService.class);
             RedisConnectionFactory redis = context.getBean(RedisConnectionFactory.class);
             JdbcTemplate jdbc = context.getBean(JdbcTemplate.class);
             JsonMapper json = context.getBean(JsonMapper.class);
@@ -99,8 +98,7 @@ class RoomWebSocketIntegrationTest {
                 assertEquals("authenticated", authenticated.get("type").asString());
                 assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
                 assertEquals(1, connections.getConnectionCount(room.roomId()));
-                WebSocketConnection connectionState = assertInstanceOf(WebSocketConnection.class,
-                        connections.snapshot(room.roomId()).getFirst());
+                WebSocketConnection connectionState = connections.snapshot(room.roomId()).getFirst();
                 long readyDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
                 while (!connectionState.isReady() && System.nanoTime() < readyDeadline) Thread.sleep(10);
                 assertTrue(connectionState.isReady());
@@ -115,6 +113,22 @@ class RoomWebSocketIntegrationTest {
                     assertEquals("messages", frame.get("type").asString());
                     assertEquals(1, frame.get("messages").size());
                     assertEquals(json.readTree(message), frame.get("messages").get(0));
+                    // 使用生产监听容器连续推送多批弹幕，验证跨帧顺序及单帧上限。
+                    for (int sequence = 0; sequence < 90; sequence++) {
+                        byte[] payload = json.writeValueAsBytes(java.util.Map.of("sequence", sequence));
+                        assertEquals(1L, connection.publish(channel, payload));
+                    }
+                    int expected = 0;
+                    while (expected < 90) {
+                        String text = first.text.poll(5, TimeUnit.SECONDS);
+                        assertNotNull(text, "未收到第 " + expected + " 条弹幕");
+                        JsonNode messages = json.readTree(text).get("messages");
+                        assertTrue(messages.size() > 0 && messages.size() <= 30);
+                        for (JsonNode item : messages) {
+                            assertEquals(expected++, item.get("sequence").asInt());
+                        }
+                    }
+                    assertEquals(90, expected);
                     socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
                     first.closed.get(5, TimeUnit.SECONDS);
                     long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();

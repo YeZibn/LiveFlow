@@ -8,7 +8,9 @@ import java.util.HexFormat;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
+/** 验证票据的规范编码、摘要稳定性和身份约束。 */
 class RoomTicketTest {
+    /** 签发和解析得到一致摘要，诊断文本不暴露票据。 */
     @Test
     void issuedTicketCanBeParsedAndHasStableDigestWithoutExposingItsValue() throws Exception {
         RoomTicket issued = RoomTicket.issue();
@@ -22,6 +24,7 @@ class RoomTicketTest {
         assertFalse(issued.toString().contains(issued.value()));
     }
 
+    /** 拒绝非法字符、错误长度及非规范编码。 */
     @Test
     void rejectsInvalidAndNonCanonicalTicketFormats() {
         assertThrows(IllegalArgumentException.class, () -> RoomTicket.parse(null));
@@ -29,6 +32,7 @@ class RoomTicketTest {
         assertThrows(IllegalArgumentException.class, () -> RoomTicket.parse("A".repeat(42) + "B"));
     }
 
+    /** 绑定要求有效账号及完整的房间和会话标识。 */
     @Test
     void bindingRequiresValidUserAndIdentifiers() {
         UUID sessionId = UUID.randomUUID();

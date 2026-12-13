@@ -4,6 +4,8 @@ spring:
 liveflow:
   room:
     websocket:
+      # 本实例共用的 Redis 消息分发队列，满时拒绝新回调。
+      dispatch-capacity: ${LIVEFLOW_WS_DISPATCH_CAPACITY:4096}
       # 单连接待发队列容量；满时逐条丢弃最旧消息。
       queue-capacity: ${LIVEFLOW_WS_QUEUE_CAPACITY:100}
       # 单帧最多合并的弹幕数和空队列收到第一条后的最长等待时间。

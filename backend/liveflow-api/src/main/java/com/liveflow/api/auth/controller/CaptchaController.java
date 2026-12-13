@@ -1,10 +1,9 @@
 package com.liveflow.api.auth.controller;
 
+import com.liveflow.api.auth.captcha.image.CaptchaImageRenderer;
 import com.liveflow.api.auth.exception.CaptchaInvalidException;
-
 import com.liveflow.core.auth.captcha.model.CaptchaPurpose;
 import com.liveflow.core.auth.captcha.service.CaptchaService;
-import com.liveflow.infrastructure.auth.captcha.image.CaptchaImageRenderer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.UUID;
@@ -12,8 +11,8 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**

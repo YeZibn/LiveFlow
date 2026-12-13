@@ -21,10 +21,13 @@ import org.springframework.stereotype.Service;
 public class CaptchaService {
     /** 验证码从保存时开始有效 120 秒。 */
     public static final int VALIDITY_SECONDS = 120;
+    /** 验证码最长可用时间。 */
     private static final Duration CAPTCHA_TTL = Duration.ofSeconds(VALIDITY_SECONDS);
     /** 接受 0～999 的标准十进制形式，不接受前导零、负号或空白。 */
     private static final Pattern ANSWER_PATTERN = Pattern.compile("0|[1-9][0-9]{0,2}");
+    /** 生成不可预测的随机值。 */
     private final SecureRandom random = new SecureRandom();
+    /** 保存并一次性消费验证码。 */
     private final CaptchaRepository captchaRepository;
 
     /** @param captchaRepository 保存和一次性消费验证码的共享存储 */

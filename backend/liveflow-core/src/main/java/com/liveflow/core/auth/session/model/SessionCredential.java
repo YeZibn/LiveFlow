@@ -11,15 +11,21 @@ import java.util.regex.Pattern;
 
 /** 浏览器持有的认证凭证。账号 ID 用于定位，完整凭证的摘要用于验证归属。 */
 public final class SessionCredential {
+    /** 生成不可预测的随机值。 */
     private static final SecureRandom RANDOM = new SecureRandom();
 
     // 32 字节的无填充 Base64URL 编码为 43 位，末位的两个未使用位必须为零。
+    /** 凭证随机部分的规范编码规则。 */
     private static final String RANDOM_FORMAT = "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]";
+    /** 校验规范输入格式，拒绝同一标识的非规范表示。 */
     private static final Pattern FORMAT = Pattern.compile("s1\\.([1-9][0-9]{0,18})\\." + RANDOM_FORMAT);
 
+    /** 账号主键。 */
     private final long userId;
+    /** 浏览器持有的完整凭证，禁止记录原文。 */
     private final String value;
 
+    /** 保存账号定位信息和完整凭证，凭证原文不得写入日志。 */
     private SessionCredential(long userId, String value) {
         this.userId = userId;
         this.value = value;

@@ -19,17 +19,25 @@ import org.springframework.web.filter.CorsFilter;
 
 /** 从 HTTP 边界验证登录前请求与会话绑定 Token 的完整校验顺序。 */
 class AuthRequestFilterTest {
+    /** 供测试读写和核对的会话或业务状态。 */
     private LoginSession current;
+    /** 供测试控制读写结果的存储替身。 */
     private final SessionRepository store = new SessionRepository() {
+        /** 替换测试账号当前会话，供后续认证读取。 */
         @Override public void replace(LoginSession session) { current = session; }
+        /** 返回测试中当前有效的会话记录，缺失时返回 null。 */
         @Override public LoginSession findCurrent(long userId) {
             return current != null && current.userId() == userId ? current : null;
         }
+        /** 此场景不执行注销，模拟没有可撤销的会话。 */
         @Override public boolean revokeIfCurrent(long userId, UUID id, String hash) { return false; }
     };
+    /** 当前测试装配的业务组件。 */
     private final SessionService service = new SessionService(store);
+    /** 当前测试装配的业务组件。 */
     private final AuthRequestFilter filter = new AuthRequestFilter(() -> service, "__Host-lf_session");
 
+    /** 登录请求必须同时满足 JSON 类型与自定义请求头要求。 */
     @Test
     void loginRequiresBothJsonAndCustomHeader() throws Exception {
         MockHttpServletRequest request = request("POST", "/api/v1/auth/login");
@@ -41,6 +49,7 @@ class AuthRequestFilterTest {
         assertEquals(403, apply(request).getStatus());
     }
 
+    /** 读取令牌和写操作必须绑定当前会话。 */
     @Test
     void tokenAndWritesAreBoundToTheCurrentSession() throws Exception {
         SessionService.IssuedSession issued = service.issue(1);
@@ -66,6 +75,7 @@ class AuthRequestFilterTest {
         assertEquals(401, apply(write).getStatus());
     }
 
+    /** 拒绝越权匿名访问，在会话存储故障时保持拒绝。 */
     @Test
     void anonymousScopeAndUnavailableStoreAreRejected() throws Exception {
         MockHttpServletRequest request = request("GET", "/api/v1/auth/csrf");
@@ -78,6 +88,7 @@ class AuthRequestFilterTest {
         assertEquals(503, response.getStatus());
     }
 
+    /** 验证跨域请求仅允许明确配置的来源和请求头。 */
     @Test
     void corsAllowsOnlyExplicitOriginsAndHeaders() throws Exception {
         CorsFilter cors = new AuthHttpConfiguration().corsFilterRegistration("https://app.example.com").getFilter();
@@ -99,12 +110,14 @@ class AuthRequestFilterTest {
                 () -> new AuthHttpConfiguration().corsFilterRegistration("https://*.example.com"));
     }
 
+    /** 将构造的请求交给待测过滤器并观察响应。 */
     private MockHttpServletResponse apply(MockHttpServletRequest request) throws Exception {
         MockHttpServletResponse response = new MockHttpServletResponse();
         filter.doFilter(request, response, new MockFilterChain());
         return response;
     }
 
+    /** 创建可按场景补充认证信息的请求。 */
     private static MockHttpServletRequest request(String method, String path) {
         MockHttpServletRequest request = new MockHttpServletRequest(method, path);
         request.setServletPath(path);

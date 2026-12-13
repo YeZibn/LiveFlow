@@ -29,6 +29,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_MYSQL_INTEGRATION", matches = "true")
 class AccountMySqlTest {
 
+    /** 重启应用后仍应保留账号原始拼写及可核验的密码。 */
     @Test
     void migratesAndKeepsExactUsernameAndCredentialsAcrossRestart() {
         String suffix = testSuffix();
@@ -64,6 +65,7 @@ class AccountMySqlTest {
         }
     }
 
+    /** 并发注册同名账号只能有一次写入成功。 */
     @Test
     void concurrentCreationUsesTheUsernameUniqueIndex() throws Exception {
         String username = "Race_" + testSuffix();
@@ -94,6 +96,7 @@ class AccountMySqlTest {
         }
     }
 
+    /** 启动使用真实数据库的测试上下文。 */
     private ConfigurableApplicationContext start() {
         return new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("mysql")
@@ -101,6 +104,7 @@ class AccountMySqlTest {
                 .run();
     }
 
+    /** 为本轮数据库测试生成独立标识，避免与其他用例冲突。 */
     private String testSuffix() {
         return UUID.randomUUID().toString().substring(0, 12).replace("-", "");
     }

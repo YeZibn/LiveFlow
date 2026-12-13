@@ -15,6 +15,7 @@ public final class AccountFailure extends RuntimeException {
         STORAGE_UNAVAILABLE
     }
 
+    /** 供调用方分类处理的错误码。 */
     private final Code code;
 
     /** @param code 可供调用方识别的失败分类 */

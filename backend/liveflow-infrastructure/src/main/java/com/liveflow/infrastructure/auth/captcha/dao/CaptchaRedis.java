@@ -9,6 +9,7 @@ import org.springframework.stereotype.Repository;
 @Repository
 @Profile("redis")
 public class CaptchaRedis {
+    /** 访问 Redis 的客户端。 */
     private final StringRedisTemplate stringRedisTemplate;
 
     /** @param stringRedisTemplate 字符串 Redis 客户端 */

@@ -4,6 +4,7 @@ import java.util.UUID;
 
 /** 房间对外标识格式规则：使用标准小写 UUID v4。 */
 public final class RoomIdPolicy {
+    /** 仅提供静态规则，无需创建持有状态的实例。 */
     private RoomIdPolicy() {}
 
     /**

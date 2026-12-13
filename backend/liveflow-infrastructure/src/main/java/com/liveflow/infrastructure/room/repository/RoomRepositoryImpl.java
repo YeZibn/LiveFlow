@@ -3,7 +3,7 @@ package com.liveflow.infrastructure.room.repository;
 import com.liveflow.core.room.exception.RoomFailure;
 import com.liveflow.core.room.model.Room;
 import com.liveflow.core.room.persistence.RoomRepository;
-import com.liveflow.infrastructure.room.dao.RoomMapper;
+import com.liveflow.infrastructure.room.mapper.RoomMapper;
 import java.sql.SQLException;
 import java.time.ZoneOffset;
 import java.util.UUID;
@@ -18,10 +18,14 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 @Profile("mysql")
 public class RoomRepositoryImpl implements RoomRepository {
+    /** MySQL 唯一约束冲突的厂商错误码。 */
     private static final int MYSQL_DUPLICATE_ENTRY = 1062;
     // MySQL 返回的索引名可能带表前缀，例如 rooms.uk_rooms_owner_user_id。
+    /** 用于区分房主重复创建的唯一索引名。 */
     private static final Pattern OWNER_INDEX = Pattern.compile("for key '(?:[^']+\\.)?uk_rooms_owner_user_id'$");
+    /** 用于识别房间标识碰撞的唯一索引名。 */
     private static final Pattern ROOM_ID_INDEX = Pattern.compile("for key '(?:[^']+\\.)?uk_rooms_room_uuid'$");
+    /** 执行房间表读写并回填主键。 */
     private final RoomMapper roomMapper;
 
     /** @param roomMapper 房间表 SQL 映射 */

@@ -23,6 +23,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 /** 需要显式启用并连接真实 Redis，验证 TTL、不可覆盖和并发一次性消费。 */
 @EnabledIfEnvironmentVariable(named = "LIVEFLOW_REDIS_INTEGRATION", matches = "true")
 class RedisCaptchaStoreTest {
+    /** 验证验证码有效期和并发取出时只有一个请求成功。 */
     @Test
     void storesExpiresAndConsumesOnlyOnceAcrossConcurrentRequests() throws Exception {
         try (org.springframework.context.ConfigurableApplicationContext context =
