@@ -1,4 +1,4 @@
-package com.liveflow.core.room.subscription.exception;
+package com.liveflow.core.room.audience.exception;
 
 /**
  * 房间 Redis 订阅失败或等待订阅确认超时。

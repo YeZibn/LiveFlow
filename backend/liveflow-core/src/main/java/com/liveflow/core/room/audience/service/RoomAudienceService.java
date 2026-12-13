@@ -1,134 +1,111 @@
 package com.liveflow.core.room.audience.service;
 
-import com.liveflow.core.room.audience.model.LocalRoom.State;
+import com.liveflow.core.room.audience.exception.RoomSubscribeException;
 import com.liveflow.core.room.audience.model.LocalRoom;
+import com.liveflow.core.room.audience.subscription.RoomSubscriber;
 import com.liveflow.core.room.connection.model.WebSocketConnection;
-import com.liveflow.core.room.subscription.exception.RoomSubscribeException;
-import com.liveflow.core.room.subscription.service.RoomSubscriptionService;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 
 /**
- * 只索引本实例的房间。每个房间独立等待订阅和空房回收，跨房间不共享网络锁。
- *
- * <p>连接索引按 WebSocket 连接 ID 查找单条连接，这里按房间 ID 查找一组成员。
- *
- * <p>按房间独立协调成员进出。只有创建和停机需要短暂锁住整个索引。
+ * 本实例的观众索引与订阅入口。首位观众注册频道，最后一位离开立即退订。
+ * 只在修改成员关系、替换确认信号时锁住单个房间。等待和网络调用一律在锁外执行。
  */
 @Service
 @Profile("mysql & redis")
 public class RoomAudienceService {
-    /** 记录故障和定位信息，避免输出凭证及消息正文。 */
+    /** 记录频道注册和回收异常，不输出消息正文。 */
     private static final Logger log = LoggerFactory.getLogger(RoomAudienceService.class);
-    /** 同一个房间 ID 在本实例只对应一个当前房间，退订结束前仍保留索引。 */
+    /** 首次确认或断线恢复的最长等待秒数，重复断线不会延长等待。 */
+    private static final int CONFIRM_SECONDS = 5;
+    /** 每个房间只保留一代监听器，退订结束后才释放索引。 */
     private final Map<UUID, LocalRoom> rooms = new ConcurrentHashMap<>();
-    /** 协调频道注册、断线恢复和退订。 */
-    private final RoomSubscriptionService roomSubscriptionService;
-    /** 已确认订阅在空房后的保留时间。 */
-    private final Duration emptyRoomDelay;
-    /** 停机标志，设置后拒绝创建新房间。 */
+    /** 外部频道订阅能力。 */
+    private final RoomSubscriber roomSubscriber;
+    /** 与房间创建共用服务锁，避免停机快照漏掉新建的房间。 */
     private boolean stopping;
 
-    /** 从配置读取空房保留时间，默认在最后一人离开后保留已确认订阅 30 秒。 */
-    @Autowired
-    public RoomAudienceService(RoomSubscriptionService roomSubscriptionService,
-            @Value("${liveflow.room.websocket.empty-room-retire-delay-ms:30000}") long delayMillis) {
-        this(roomSubscriptionService, Duration.ofMillis(delayMillis));
+    /** 注册实例级断线通知，底层负责重连和重新注册频道。 */
+    public RoomAudienceService(RoomSubscriber roomSubscriber) {
+        this.roomSubscriber = roomSubscriber;
+        roomSubscriber.setConnectionLostCallback(this::onConnectionLost);
     }
 
     /**
-     * 设置空房保留时间并注册断线通知。传入零表示最后一人离开后立即开始回收。
+     * 登记观众并等待注册与频道确认。多个加入者共享结果，单个等待者超时不取消其他人的等待。
+     * 已绑定身份的连接由连接服务在 finally 中离房，包括注册失败和等待中断的情况。
      *
-     * @param roomSubscriptionService 本实例共享的 房间订阅服务
-     * @param emptyRoomDelay 已确认订阅的空房保留时长
-     * @throws IllegalArgumentException 保留时长为负数
-     */
-    public RoomAudienceService(RoomSubscriptionService roomSubscriptionService, Duration emptyRoomDelay) {
-        if (emptyRoomDelay.isNegative()) {
-            throw new IllegalArgumentException("空房保留时间不能小于 0");
-        }
-        this.roomSubscriptionService = roomSubscriptionService;
-        this.emptyRoomDelay = emptyRoomDelay;
-        roomSubscriptionService.setConnectionLostCallback(this::onConnectionLost);
-    }
-
-    /**
-     * 同一房间只启动一次订阅。遇到正在退订的旧房间，等它移除后再获取新房间。
-     * 重试与订阅确认共用当前观众的等待期限，不会因一个人超时而取消其他人的等待。
-     *
-     * <p>连接登记成功后，即便等待确认失败也可能已在成员表中。调用方应在退出时根据绑定的房间 ID 离房。
-     *
-     * @param binding Ticket 绑定的用户、会话和房间信息
-     * @param connection 等待加入房间的连接
-     * @param timeout 等待旧房间移除和新订阅确认的总时长
-     * @return 订阅确认后返回 true，连接关闭、无法登记或等待被中断时返回 false
-     * @throws RoomSubscribeException 订阅失败、等待超时或房间服务正在停止
+     * @param binding 已核验的房间身份
+     * @param connection 当前连接
+     * @param timeout 等待旧房退订和本轮确认共用的时间预算
+     * @return 连接关闭或鉴权期限已过时返回 false
+     * @throws RoomSubscribeException 频道不可用、等待超时或服务停机
      */
     public boolean join(RoomTicketBinding binding, WebSocketConnection connection, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
-        UUID roomId = binding.roomId();
-        try {
-            while (!connection.isClosed()) {
-                LocalRoom room = getOrCreate(roomId);
-                room.lock().lock();
-                try {
-                    // 退订中的房间不能再接收成员，等旧监听器移除后重新查询。
-                    while (room.state() == State.RETIRING) {
-                        awaitChange(room, deadline);
-                    }
-                    if (room.state() == State.CLOSED) {
-                        continue;
-                    }
+        LocalRoom room;
+        boolean firstMember;
+        while (true) {
+            room = getOrCreate(binding.roomId());
+            CompletableFuture<Void> retirement;
+            synchronized (room) {
+                retirement = room.retirement();
+                if (retirement == null) {
+                    firstMember = room.members().isEmpty();
                     if (!connection.tryJoin(binding)) {
-                        if (room.worker() == null) {
+                        if (firstMember) {
+                            room.beginRetirement();
                             removeRoom(room);
                         }
                         return false;
                     }
                     room.add(connection);
-                    if (room.worker() == null) {
-                        roomSubscriptionService.start(room, emptyRoomDelay, () -> removeRoom(room));
-                    }
-                    room.changed().signalAll();
-                    while (room.state() == State.SUBSCRIBING && !connection.isClosed()) {
-                        awaitChange(room, deadline);
-                    }
-                    if (connection.isClosed()) {
-                        return false;
-                    }
-                    if (room.state() != State.ACTIVE) {
-                        throw new RoomSubscribeException("房间订阅未能完成");
-                    }
-                    return true;
-                } finally {
-                    room.lock().unlock();
+                    break;
                 }
             }
-            return false;
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return false;
+            // 同频道旧监听器尚在移除。等待完成后重新获取，不能复用旧对象。
+            await(retirement, deadline);
         }
+
+        if (firstMember) {
+            subscribe(room);
+        }
+        await(room.registration(), deadline);
+        // 即使确认已到达，也不能放行因注册阻塞而超过本次进房期限的连接。
+        while (!connection.isClosed()) {
+            if (deadline - System.nanoTime() <= 0) {
+                throw new RoomSubscribeException("等待房间订阅超时");
+            }
+            CompletableFuture<Void> confirmation;
+            synchronized (room) {
+                if (room.retirement() != null) {
+                    throw new RoomSubscribeException("房间订阅已停止");
+                }
+                if (room.isReady()) {
+                    return true;
+                }
+                confirmation = room.confirmation();
+            }
+            // 唤醒后重新检查当前代次，避免断线前完成的旧信号放行新连接。
+            await(confirmation, deadline);
+        }
+        return false;
     }
 
-    /**
-     * 仅创建和停机快照互斥。所有网络调用均由房间自己的线程执行。
-     *
-     * @param roomId 目标房间 ID
-     * @return 已存在的房间或新建的未启动房间，正在退订的旧房间也可能被返回
-     * @throws RoomSubscribeException 服务已开始停机
-     */
+    /** 只在创建和停机之间互斥，不持有此锁注册频道。 */
     private synchronized LocalRoom getOrCreate(UUID roomId) {
         if (stopping) {
             throw new RoomSubscribeException("房间服务正在停止");
@@ -136,86 +113,157 @@ public class RoomAudienceService {
         return rooms.computeIfAbsent(roomId, LocalRoom::new);
     }
 
-    /** 等待旧房退出与新频道确认共用进房期限，条件等待会释放房间锁。 */
-    private void awaitChange(LocalRoom room, long deadline) throws InterruptedException {
-        long remaining = deadline - System.nanoTime();
-        if (remaining <= 0) {
-            throw new RoomSubscribeException("等待房间订阅超时");
-        }
-        room.changed().awaitNanos(remaining);
-    }
-
-    /** 按对象身份移除，避免误删同 ID 的下一代房间。进房失败时可重入当前房间锁。 */
-    private void removeRoom(LocalRoom room) {
-        room.lock().lock();
+    /** 首个连接线程负责注册。注册抛错时通知所有等待者，下一代房间可重新尝试。 */
+    private void subscribe(LocalRoom room) {
+        watchConfirmation(room, room.confirmation());
         try {
-            rooms.remove(room.id(), room);
-            room.close();
-            room.changed().signalAll();
-        } finally {
-            room.lock().unlock();
+            RoomSubscriber.Subscription subscription = roomSubscriber.subscribe(
+                    room.roomId(), () -> confirm(room), message -> broadcast(room, message));
+            room.registration().complete(subscription);
+        } catch (RuntimeException failure) {
+            room.registration().completeExceptionally(failure);
+            throw new RoomSubscribeException("注册房间频道失败", failure);
         }
     }
 
-    /**
-     * 按连接 ID 移除成员。房间已经回收或连接重复离开时无需处理。
-     *
-     * @param roomId 连接登记时绑定的房间 ID
-     * @param connectionId 本次退出的连接 ID
-     */
-    public void leave(UUID roomId, String connectionId) {
-        LocalRoom room = rooms.get(roomId);
-        if (room != null) {
-            room.lock().lock();
-            try {
-                if (room.removeAndCheckEmpty(connectionId, System.nanoTime())
-                        && room.state() == State.SUBSCRIBING) {
-                    // 无人等待确认的订阅立即退订，已确认的空房由订阅线程延迟回收。
-                    room.retire();
-                }
-                room.changed().signalAll();
-            } finally {
-                room.lock().unlock();
+    /** 回调可能早于注册返回。只有登记和确认都完成时 isReady 才返回 true。 */
+    private void confirm(LocalRoom room) {
+        synchronized (room) {
+            if (room.retirement() == null) {
+                room.confirmation().complete(null);
             }
         }
     }
 
-    /** Lettuce 负责重连。再次收到确认之前，新连接不能收到 authenticated。 */
+    /** 断线只撤销就绪，不丢弃已有成员。重连后由各频道自己的确认恢复。 */
     private void onConnectionLost() {
         for (LocalRoom room : rooms.values()) {
-            roomSubscriptionService.onConnectionLost(room);
+            synchronized (room) {
+                if (room.retirement() == null && room.confirmation().isDone()
+                        && !room.confirmation().isCompletedExceptionally()) {
+                    room.resetConfirmation();
+                    watchConfirmation(room, room.confirmation());
+                }
+            }
         }
     }
 
-    /** 判断本实例是否没有登记成员。空房保留期内 Redis 订阅仍可能有效。 */
-    public boolean isEmpty(UUID roomId) {
-        return getConnectionCount(roomId) == 0;
+    /**
+     * 利用共享超时调度器，无需每个房间常驻线程。恢复失败时即使没有新观众等待，
+     * 也要终止旧连接。实际清理在一次性的虚拟线程上执行，不阻塞定时器。
+     */
+    private void watchConfirmation(LocalRoom room, CompletableFuture<Void> confirmation) {
+        confirmation.orTimeout(CONFIRM_SECONDS, TimeUnit.SECONDS).whenComplete((ignored, failure) -> {
+            if (failure instanceof TimeoutException) {
+                Thread.startVirtualThread(() -> retire(room, confirmation));
+            }
+        });
     }
 
-    /** 统计本实例已登记的连接，包含等待确认的连接，同一用户的多个连接分别计数。 */
+    /** 等待时使用剩余预算。中断标志交给连接退出流程处理。 */
+    private void await(CompletableFuture<?> result, long deadline) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            throw new RoomSubscribeException("等待房间订阅超时");
+        }
+        try {
+            result.get(remaining, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new RoomSubscribeException("等待房间订阅被中断", interrupted);
+        } catch (ExecutionException | TimeoutException failure) {
+            throw new RoomSubscribeException("房间频道未能确认", failure);
+        }
+    }
+
+    /** 只向当前已确认的本地房间交付消息，单个连接的 READY 检查由连接自己完成。 */
+    private void broadcast(LocalRoom room, String message) {
+        if (!room.isReady()) {
+            return;
+        }
+        for (WebSocketConnection connection : room.members()) {
+            connection.offerMessage(message);
+        }
+    }
+
+    /** 最后一人离开时在锁内占有退订权，释放房间锁后再调用外部组件。 */
+    public void leave(UUID roomId, String connectionId) {
+        LocalRoom room = rooms.get(roomId);
+        if (room == null) {
+            return;
+        }
+        synchronized (room) {
+            if (!room.remove(connectionId) || !room.members().isEmpty() || room.retirement() != null) {
+                return;
+            }
+            room.beginRetirement();
+        }
+        unsubscribe(room);
+    }
+
+    /** 超时只处理对应的确认代次。停机传入 null，直接结束所有剩余连接。 */
+    private void retire(LocalRoom room, CompletableFuture<Void> expected) {
+        synchronized (room) {
+            if (room.retirement() != null || (expected != null && room.confirmation() != expected)) {
+                return;
+            }
+            room.beginRetirement();
+        }
+        try {
+            for (WebSocketConnection connection : room.members()) {
+                connection.stopSending();
+            }
+        } finally {
+            unsubscribe(room);
+        }
+    }
+
+    /** 注册仍在执行时保留清理回调，迟到的句柄同样需要注销。 */
+    private void unsubscribe(LocalRoom room) {
+        room.confirmation().completeExceptionally(new RoomSubscribeException("订阅已结束"));
+        room.registration().whenComplete((subscription, failure) -> {
+            try {
+                if (subscription != null) {
+                    subscription.unsubscribe();
+                }
+            } catch (RuntimeException error) {
+                log.warn("房间 {} 退订失败", room.roomId(), error);
+            } finally {
+                removeRoom(room);
+            }
+        });
+    }
+
+    /** 先移除本代索引，再唤醒等待创建新房间的连接。 */
+    private void removeRoom(LocalRoom room) {
+        rooms.remove(room.roomId(), room);
+        room.retirement().complete(null);
+    }
+
+    /** 已登记的本地观众数，包含尚未写出认证响应的成员。 */
     public int getConnectionCount(UUID roomId) {
         LocalRoom room = rooms.get(roomId);
         return room == null ? 0 : room.members().size();
     }
 
-    /** 返回当前成员的只读列表。列表中的连接仍可能继续鉴权或关闭。 */
+    /** 本实例是否没有该房间的观众。 */
+    public boolean isEmpty(UUID roomId) {
+        return getConnectionCount(roomId) == 0;
+    }
+
+    /** 返回只读成员快照，连接自身状态仍可能变化。 */
     public List<WebSocketConnection> snapshot(UUID roomId) {
         LocalRoom room = rooms.get(roomId);
         return room == null ? List.of() : List.copyOf(room.members());
     }
 
-    /** 判断当前房间是否已收到订阅确认。断线后要等再次确认才恢复为 true。 */
+    /** 当前频道是否已完成本轮确认。断线后立即返回 false。 */
     public boolean hasActiveSubscription(UUID roomId) {
         LocalRoom room = rooms.get(roomId);
-        return room != null && room.state() == State.ACTIVE;
+        return room != null && room.isReady();
     }
 
-    /**
-     * 停机时不再等待空房保留期。先通知所有房间，再限时等待各自的退订操作。
-     *
-     * <p>获取快照和禁止新建房间在同一段同步代码中完成。释放注册表锁后才通知各房间停止，
-     * 防止一个房间的退订操作阻塞整个注册表。所有线程共享五秒等待时间。
-     */
+    /** 停止接纳新成员，释放仍未由连接退出流程移除的监听器。 */
     @PreDestroy
     public void shutdown() {
         List<LocalRoom> active;
@@ -224,32 +272,7 @@ public class RoomAudienceService {
             active = List.copyOf(rooms.values());
         }
         for (LocalRoom room : active) {
-            room.lock().lock();
-            try {
-                if (room.state() == State.CLOSED || room.state() == State.RETIRING) {
-                    continue;
-                }
-                if (room.worker() == null) {
-                    removeRoom(room);
-                } else {
-                    room.retire();
-                    room.changed().signalAll();
-                    room.worker().interrupt();
-                }
-            } finally {
-                room.lock().unlock();
-            }
-        }
-        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        for (LocalRoom room : active) {
-            try {
-                if (room.worker() != null && !room.worker().join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())))) {
-                    log.warn("房间线程未及时退出 {}", room.id());
-                }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+            retire(room, null);
         }
     }
 }

@@ -38,7 +38,7 @@ class RoomWebSocketIntegrationTest {
     void ticketAuthenticationSubscribesAndLastDisconnectUnsubscribes() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("mysql", "redis")
-                .properties("server.port=0", "liveflow.room.websocket.empty-room-retire-delay-ms=100")
+                .properties("server.port=0")
                 .run()) {
             AccountService accountService = context.getBean(AccountService.class);
             SessionService sessionService = context.getBean(SessionService.class);

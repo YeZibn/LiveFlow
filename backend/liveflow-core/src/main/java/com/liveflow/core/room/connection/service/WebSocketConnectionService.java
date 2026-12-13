@@ -3,10 +3,10 @@ package com.liveflow.core.room.connection.service;
 import com.liveflow.core.auth.session.exception.SessionFailure;
 import com.liveflow.core.room.audience.service.RoomAudienceService;
 import com.liveflow.core.room.connection.model.WebSocketConnection;
-import com.liveflow.core.room.connection.sender.WebSocketMessageSender;
+import com.liveflow.core.room.connection.queue.WebSocketMessageQueue;
 import com.liveflow.core.room.connection.transport.WebSocketTransport.CloseReason;
 import com.liveflow.core.room.connection.transport.WebSocketTransport;
-import com.liveflow.core.room.subscription.exception.RoomSubscribeException;
+import com.liveflow.core.room.audience.exception.RoomSubscribeException;
 import com.liveflow.core.room.ticket.exception.RoomTicketFailure;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import com.liveflow.core.room.ticket.service.RoomTicketService;
@@ -39,14 +39,14 @@ public class WebSocketConnectionService {
     /** 进入房间流程后，等待旧订阅退出和新订阅确认共用的时长。 */
     private static final Duration SUBSCRIBE_TIMEOUT = Duration.ofSeconds(5);
 
-    /** 管理连接工作线程及幂等资源释放。 */
-    private final WebSocketLifecycleService webSocketLifecycleService;
     /** 兑换一次性票据并复核登录会话。 */
     private final RoomTicketService roomTicketService;
     /** 管理本实例成员登记、频道就绪等待和离房。 */
     private final RoomAudienceService roomAudienceService;
     /** 按数量和时间上限取批并串行写入。 */
-    private final WebSocketMessageSender webSocketMessageSender;
+    private final int maxBatchMessages;
+    /** 空队列收到首条弹幕后可继续等待的时长。 */
+    private final Duration maxBatchWait;
     /** 每个连接最多缓存的待发弹幕条数。 */
     private final int capacity;
     /** 按底层连接 ID 索引所有连接，包括尚未鉴权、还未登记到房间的连接。 */
@@ -55,9 +55,8 @@ public class WebSocketConnectionService {
     private boolean stopping;
 
     /**
-     * 各连接共用首帧解析器和发送器。队列容量按条数配置，合批等待时间按毫秒配置。
+     * 每个连接由自己的虚拟线程串行写入。队列容量按条数配置，合批等待时间按毫秒配置。
      *
-     * @param webSocketLifecycleService 管理工作线程和资源释放
      * @param roomTicketService 兑换一次性 Ticket 并校验关联会话
      * @param roomAudienceService 保存当前实例的房间及其成员
      * @param capacity 单连接可缓存的弹幕条数
@@ -66,7 +65,6 @@ public class WebSocketConnectionService {
      * @throws IllegalArgumentException 容量或批次条数不为正数，或等待时间为负数
      */
     public WebSocketConnectionService(
-            WebSocketLifecycleService webSocketLifecycleService,
             RoomTicketService roomTicketService,
             RoomAudienceService roomAudienceService,
             @Value("${liveflow.room.websocket.queue-capacity:100}") int capacity,
@@ -77,10 +75,13 @@ public class WebSocketConnectionService {
             throw new IllegalArgumentException("弹幕队列容量必须大于 0");
         }
         this.capacity = capacity;
-        this.webSocketLifecycleService = webSocketLifecycleService;
         this.roomTicketService = roomTicketService;
         this.roomAudienceService = roomAudienceService;
-        this.webSocketMessageSender = new WebSocketMessageSender(batchSize, Duration.ofMillis(batchWaitMillis));
+        if (batchSize <= 0 || batchWaitMillis < 0) {
+            throw new IllegalArgumentException("批次大小必须为正，等待时间不能为负");
+        }
+        this.maxBatchMessages = batchSize;
+        this.maxBatchWait = Duration.ofMillis(batchWaitMillis);
     }
 
     /**
@@ -95,7 +96,7 @@ public class WebSocketConnectionService {
             if (!stopping) {
                 WebSocketConnection connection = new WebSocketConnection(webSocketTransport, capacity, AUTH_TIMEOUT);
                 connections.put(webSocketTransport.connectionId(), connection);
-                webSocketLifecycleService.start(connection, () -> runConnection(connection));
+                connection.start(() -> runConnection(connection));
                 return;
             }
         }
@@ -131,7 +132,7 @@ public class WebSocketConnectionService {
         WebSocketTransport webSocketTransport = connection.webSocketTransport();
         try {
             // 等待首帧期间连接可能被关闭。兑换前再次检查，尽量避免消耗已失效连接的 Ticket。
-            String ticket = webSocketTransport.readTicket(webSocketLifecycleService.awaitFrame(connection));
+            String ticket = webSocketTransport.readTicket(connection.awaitFrame());
             if (connection.isClosed() || connection.remainingNanos() <= 0) {
                 status = CloseReason.POLICY_VIOLATION;
                 return;
@@ -148,13 +149,14 @@ public class WebSocketConnectionService {
             }
 
             // 先同步写出认证响应，再允许弹幕入队。期间若连接已关闭，markReady 会拒绝启动发送。
-            if (connection.isClosed() || connection.webSocketMessageQueue().isClosed()) {
+            if (connection.isClosed() || connection.webSocketMessageQueue().isClosed()
+                    || !roomAudienceService.hasActiveSubscription(binding.roomId())) {
                 status = CloseReason.SERVICE_OVERLOAD;
                 return;
             }
             webSocketTransport.sendAuthenticated(binding.roomId());
             if (connection.markReady()) {
-                webSocketMessageSender.sendLoop(webSocketTransport, connection.webSocketMessageQueue());
+                sendMessages(webSocketTransport, connection.webSocketMessageQueue(), maxBatchMessages, maxBatchWait);
             }
         } catch (TimeoutException | RoomTicketFailure failure) {
             status = CloseReason.POLICY_VIOLATION;
@@ -175,7 +177,9 @@ public class WebSocketConnectionService {
             }
         } finally {
             // 外部关闭回调可能先一步标记连接。当前线程仍要清理索引，但无需重复关闭底层会话。
-            boolean shouldCloseSocket = webSocketLifecycleService.close(connection);
+            // 退订在最后一条连接线程上执行，先清除关闭中断，避免 Redis 清理被提前打断。
+            boolean interrupted = Thread.interrupted();
+            boolean shouldCloseSocket = connection.close();
             try {
                 if (connection.roomId() != null) {
                     roomAudienceService.leave(connection.roomId(), connection.connectionId());
@@ -186,6 +190,9 @@ public class WebSocketConnectionService {
                 if (shouldCloseSocket) {
                     webSocketTransport.close(status);
                 }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }
@@ -193,7 +200,7 @@ public class WebSocketConnectionService {
     /** 仅首次关闭者负责通知底层通道。连接线程在 finally 中离房并移除索引。 */
     public void close(String connectionId, CloseReason status) {
         WebSocketConnection connection = connections.get(connectionId);
-        if (connection != null && webSocketLifecycleService.close(connection)) {
+        if (connection != null && connection.close()) {
             connection.webSocketTransport().close(status);
         }
     }
@@ -206,7 +213,7 @@ public class WebSocketConnectionService {
     public void onDisconnected(String connectionId) {
         WebSocketConnection connection = connections.get(connectionId);
         if (connection != null) {
-            webSocketLifecycleService.close(connection);
+            connection.close();
         }
     }
 
@@ -230,6 +237,39 @@ public class WebSocketConnectionService {
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return;
+            }
+        }
+    }
+
+    /**
+     * 直接在连接线程中串行发送。队列关闭时返回，网络故障和中断交给调用方统一清理。
+     * 队列锁在取批后就释放，慢客户端不会阻塞 Redis 回调入队。
+     *
+     * <p>调用前应已写出认证响应。上一批写入期间产生的积压会在下一轮直接取出，
+     * 无需额外等满一个时间窗口。发送失败时不把旧批次重新塞回队列。
+     *
+     * @param webSocketTransport 当前连接独占写入的 WebSocket 会话
+     * @param webSocketMessageQueue 当前连接独立维护的弹幕队列
+     * @param maxBatchMessages 单帧数量上限
+     * @param maxBatchWait 首条到达后最多等待的时长
+     * @throws IOException 会话已关闭或同步写入失败
+     * @throws InterruptedException 等待取批时线程被中断
+     */
+    static void sendMessages(WebSocketTransport webSocketTransport,
+            WebSocketMessageQueue webSocketMessageQueue, int maxBatchMessages, Duration maxBatchWait)
+            throws IOException, InterruptedException {
+        while (!webSocketMessageQueue.isClosed()) {
+            List<String> batch = webSocketMessageQueue.takeBatch(maxBatchMessages, maxBatchWait);
+            if (batch.isEmpty()) {
+                return;
+            }
+
+            if (!webSocketTransport.isOpen()) {
+                throw new IOException("WebSocket 已关闭");
+            }
+            // 取批期间房间可能已经退出。写入前再检查一次，尽量避免发送已作废的批次。
+            if (!webSocketMessageQueue.isClosed()) {
+                webSocketTransport.sendMessages(batch);
             }
         }
     }

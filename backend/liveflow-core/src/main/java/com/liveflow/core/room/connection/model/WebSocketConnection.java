@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 一条连接的身份、通道、消息队列和状态。状态变更按连接串行，锁内不等待网络。
@@ -141,5 +143,49 @@ public final class WebSocketConnection {
         firstFrame = null;
         frameReady.countDown();
         return true;
+    }
+
+    /** 连接登记后启动唯一的虚拟线程。先保存引用，确保断开回调可以中断等待。 */
+    public synchronized void start(Runnable task) {
+        Thread thread = Thread.ofVirtual().name("room-ws-" + connectionId()).unstarted(task);
+        bindWorker(thread);
+        thread.start();
+    }
+
+    /** 等待首帧或关闭信号。等待不占用连接锁，已收到的首帧会立即交给调用者。 */
+    public String awaitFrame() throws InterruptedException, TimeoutException {
+        if (!frameReady.await(remainingNanos(), TimeUnit.NANOSECONDS)) {
+            throw new TimeoutException("等待认证首帧超时");
+        }
+        String payload = takeFrame();
+        if (payload == null) {
+            throw new InterruptedException("连接已关闭");
+        }
+        return payload;
+    }
+
+    /** 首次关闭者清空队列并唤醒工作线程。连接线程自己退出时不需要自我中断。 */
+    public boolean close() {
+        if (!markClosed()) {
+            return false;
+        }
+        webSocketMessageQueue.close();
+        Thread thread = worker();
+        if (thread != null && thread != Thread.currentThread()) {
+            thread.interrupt();
+        }
+        return true;
+    }
+
+    /** 房间恢复超时，关闭已就绪连接以解除阻塞写入。进房中的连接由鉴权流程返回错误码。 */
+    public void stopSending() {
+        synchronized (this) {
+            if (!isReady()) {
+                webSocketMessageQueue.close();
+                return;
+            }
+            close();
+        }
+        webSocketTransport.close(WebSocketTransport.CloseReason.SERVICE_OVERLOAD);
     }
 }

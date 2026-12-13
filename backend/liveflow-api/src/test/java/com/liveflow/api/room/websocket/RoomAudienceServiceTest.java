@@ -4,14 +4,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.core.room.audience.service.RoomAudienceService;
 import com.liveflow.core.room.connection.model.WebSocketConnection;
-import com.liveflow.core.room.connection.service.WebSocketLifecycleService;
 import com.liveflow.core.room.connection.transport.WebSocketTransport;
-import com.liveflow.core.room.subscription.exception.RoomSubscribeException;
-import com.liveflow.core.room.subscription.service.RoomSubscriptionService;
+import com.liveflow.core.room.audience.exception.RoomSubscribeException;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import com.liveflow.infrastructure.room.broadcast.redis.channel.RoomMessageChannel;
-import com.liveflow.infrastructure.room.subscription.dao.RoomSubscriptionRedis;
-import com.liveflow.infrastructure.room.subscription.repository.RoomSubscriptionRepositoryImpl;
+import com.liveflow.infrastructure.room.subscription.redis.RedisRoomSubscriber;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -44,7 +41,7 @@ class RoomAudienceServiceTest {
     /** 两个并发观众只产生一个实际订阅，最后一人离开后验证频道无人接收。 */
     @Test
     @EnabledIfEnvironmentVariable(named = "LIVEFLOW_SUBSCRIPTION_REDIS_TEST", matches = "true")
-    void realRedisConfirmsSharedSubscriptionAndDelayedUnsubscribe() throws Exception {
+    void realRedisConfirmsSharedSubscriptionAndImmediateUnsubscribe() throws Exception {
         LettuceConnectionFactory lettuceConnectionFactory = new LettuceConnectionFactory(
                 System.getenv().getOrDefault("LIVEFLOW_REDIS_HOST", "127.0.0.1"),
                 Integer.parseInt(System.getenv().getOrDefault("LIVEFLOW_REDIS_PORT", "6379"))
@@ -53,10 +50,12 @@ class RoomAudienceServiceTest {
         lettuceConnectionFactory.start();
         RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
         redisMessageListenerContainer.setConnectionFactory(lettuceConnectionFactory);
+        redisMessageListenerContainer.setTaskExecutor(Runnable::run);
+        redisMessageListenerContainer.setSubscriptionExecutor(Thread::startVirtualThread);
         redisMessageListenerContainer.afterPropertiesSet();
         redisMessageListenerContainer.start();
-        RoomSubscriptionRedis roomSubscriptionRedis = new RoomSubscriptionRedis(redisMessageListenerContainer);
-        RoomAudienceService roomAudienceService = new RoomAudienceService(subscriptionService(roomSubscriptionRedis), Duration.ofMillis(100));
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(redisMessageListenerContainer, Runnable::run);
+        RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
         try {
             UUID room = UUID.randomUUID();
             byte[] channel = (RoomMessageChannel.of(room)).getBytes(StandardCharsets.UTF_8);
@@ -86,7 +85,7 @@ class RoomAudienceServiceTest {
             }
         } finally {
             roomAudienceService.shutdown();
-            roomSubscriptionRedis.shutdown();
+            redisRoomSubscriber.shutdown();
             redisMessageListenerContainer.destroy();
             lettuceConnectionFactory.destroy();
         }
@@ -97,7 +96,7 @@ class RoomAudienceServiceTest {
     void concurrentJoinsToSameRoomShareOneSubscriptionAndBroadcastOnlyReady() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.holdSubscribe = new CountDownLatch(1);
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         try {
             UUID room = UUID.randomUUID();
             WebSocketConnection first = authenticating("first");
@@ -137,7 +136,7 @@ class RoomAudienceServiceTest {
         UUID fastRoom = new UUID(0, 2);
         fakeContainer.blockedChannel = RoomMessageChannel.of(slowRoom);
         fakeContainer.holdSubscribe = new CountDownLatch(1);
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             Future<Boolean> slowJoin = executor.submit(() -> roomAudienceService.join(binding(slowRoom), authenticating("slow"), TIMEOUT));
             assertTrue(fakeContainer.subscribeStarted.await(2, TimeUnit.SECONDS));
@@ -157,7 +156,7 @@ class RoomAudienceServiceTest {
     void failedSubscriptionFailsFastAndCleansUpOnLeave() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.failSubscribe = true;
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         try {
             UUID room = UUID.randomUUID();
             WebSocketConnection conn = authenticating("a");
@@ -176,7 +175,7 @@ class RoomAudienceServiceTest {
     void subscriptionTimeoutThrowsAndAllowsCleanup() {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.autoConfirm = false;
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         try {
             UUID room = UUID.randomUUID();
             WebSocketConnection conn = authenticating("a");
@@ -191,10 +190,10 @@ class RoomAudienceServiceTest {
 
     /** 未确认的空房应立即退出，新成员需要新订阅。 */
     @Test
-    void unconfirmedEmptyRoomIsNotReusedDuringRetention() {
+    void unconfirmedEmptyRoomIsNotReused() {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.autoConfirm = false;
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ofSeconds(30));
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         UUID room = UUID.randomUUID();
         try {
             WebSocketConnection first = authenticating("a");
@@ -210,53 +209,58 @@ class RoomAudienceServiceTest {
         }
     }
 
-    /** 在注册调用返回前关闭连接，验证等待先结束且注册返回后仍执行清理。 */
+    /** 首位观众在注册中断开，同房间等待者也必须明确失败，不能永久挂起。 */
     @Test
-    void closingWhileWaitingWakesImmediatelyAndSchedulesRetireAfterSubscribeReturns() throws Exception {
+    void interruptedRegistrationFailsFollowersAndAllowsRejoin() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.holdSubscribe = new CountDownLatch(1);
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
+        UUID room = UUID.randomUUID();
+        WebSocketConnection first = authenticating("first");
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            UUID room = UUID.randomUUID();
-            WebSocketConnection conn = authenticating("a");
-            Future<Boolean> join = executor.submit(() -> roomAudienceService.join(binding(room), conn, Duration.ofSeconds(5)));
+            first.start(() -> {
+                try {
+                    roomAudienceService.join(binding(room), first, TIMEOUT);
+                } catch (RoomSubscribeException expected) {
+                    // 注册被关闭事件打断。
+                } finally {
+                    roomAudienceService.leave(room, "first");
+                }
+            });
             assertTrue(fakeContainer.subscribeStarted.await(2, TimeUnit.SECONDS));
-
-            // 订阅尚未返回时连接断开，等待线程应立即唤醒返回 false，而不是等 5 秒。
-            conn.markClosed();
-            roomAudienceService.leave(room, "a");
-            assertFalse(join.get(1, TimeUnit.SECONDS));
-            assertEquals(0, fakeContainer.removes.get());
-
-            // 订阅返回后发现房间已空，才安排退订，不留孤儿订阅。
+            assertSame(first.worker(), fakeContainer.registrationThread);
+            Future<Boolean> follower = executor.submit(() ->
+                    roomAudienceService.join(binding(room), authenticating("second"), TIMEOUT));
+            awaitUntil(() -> roomAudienceService.getConnectionCount(room) == 2, Duration.ofSeconds(2));
+            first.close();
+            assertTrue(first.worker().join(Duration.ofSeconds(2)));
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> follower.get(1, TimeUnit.SECONDS));
+            assertInstanceOf(RoomSubscribeException.class, failure.getCause());
+            roomAudienceService.leave(room, "second");
             fakeContainer.holdSubscribe.countDown();
-            awaitUntil(() -> fakeContainer.removes.get() == 1, Duration.ofSeconds(2));
+            assertTrue(roomAudienceService.join(binding(room), authenticating("third"), TIMEOUT));
+            assertEquals(2, fakeContainer.adds.get());
         } finally {
             fakeContainer.holdSubscribe.countDown();
             roomAudienceService.shutdown();
         }
     }
 
-    /** 已确认的空房在保留期内接收新成员时复用原订阅。 */
+    /** 最后一人离开立即退订，再次进入应取得新的频道监听器。 */
     @Test
-    void rejoinWithinEmptyRetireDelayReusesSubscription() throws Exception {
+    void rejoinAfterLastLeaveCreatesFreshSubscription() {
         FakeContainer fakeContainer = new FakeContainer();
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ofMillis(150));
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
+        UUID room = UUID.randomUUID();
         try {
-            UUID room = UUID.randomUUID();
             assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
+            MessageListener previous = fakeContainer.lastAddedListener;
             roomAudienceService.leave(room, "a");
-            Thread.sleep(40);
-
-            // 在 150ms 保留期内新人加入，应复用已有订阅，且旧定时任务失效。
+            assertEquals(1, fakeContainer.removes.get());
             assertTrue(roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT));
-            Thread.sleep(220);
-            assertEquals(1, fakeContainer.adds.get());
-            assertEquals(0, fakeContainer.removes.get());
-            assertEquals(1, roomAudienceService.getConnectionCount(room));
-
-            roomAudienceService.leave(room, "b");
-            awaitUntil(() -> fakeContainer.removes.get() == 1, Duration.ofSeconds(2));
+            assertNotSame(previous, fakeContainer.lastAddedListener);
+            assertEquals(2, fakeContainer.adds.get());
         } finally {
             roomAudienceService.shutdown();
         }
@@ -267,11 +271,11 @@ class RoomAudienceServiceTest {
     void joinDuringRetiringAutomaticallyResubscribesAfterUnsubscribeFinishes() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.holdUnsubscribe = new CountDownLatch(1);
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
-        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             UUID room = UUID.randomUUID();
             assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
-            roomAudienceService.leave(room, "a");
+            Future<?> leaving = executor.submit(() -> roomAudienceService.leave(room, "a"));
             assertTrue(fakeContainer.unsubscribeStarted.await(2, TimeUnit.SECONDS));
 
             // 退订正在执行期间，新人加入并等待。
@@ -282,6 +286,7 @@ class RoomAudienceServiceTest {
 
             // 放行退订后，房间应自动重新发起新订阅并唤醒新人。
             fakeContainer.holdUnsubscribe.countDown();
+            leaving.get(2, TimeUnit.SECONDS);
             assertTrue(secondJoin.get(2, TimeUnit.SECONDS));
             assertEquals(2, fakeContainer.adds.get());
             assertEquals(1, fakeContainer.removes.get());
@@ -296,7 +301,7 @@ class RoomAudienceServiceTest {
     void staleConfirmationFromOldSubscriptionIsIgnoredAfterUnsubscribeFailure() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.failUnsubscribe = true;
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
             assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
@@ -329,18 +334,16 @@ class RoomAudienceServiceTest {
         }
     }
 
-    /** 停机跳过空房保留期并验证首次移除失败后再次尝试。 */
+    /** 停机时释放仍有观众的房间，验证首次移除失败后再次尝试。 */
     @Test
-    void shutdownStopsRoomThreadAndRetriesFailedRemoval() throws Exception {
+    void shutdownRetriesFailedRemoval() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
         fakeContainer.failFirstRemoval = true;
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ofSeconds(30));
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         UUID room = UUID.randomUUID();
         assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
-        roomAudienceService.leave(room, "a");
+        assertSame(Thread.currentThread(), fakeContainer.registrationThread);
         roomAudienceService.shutdown();
-        assertTrue(fakeContainer.roomThread.isVirtual());
-        assertFalse(fakeContainer.roomThread.isAlive());
         assertEquals(2, fakeContainer.removes.get());
         assertTrue(fakeContainer.listenersByChannel.get(RoomMessageChannel.of(room)).isEmpty());
     }
@@ -349,15 +352,16 @@ class RoomAudienceServiceTest {
     @Test
     void connectionLostRevokesReadinessUntilResubscribeConfirms() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
-        RoomSubscriptionRedis roomSubscriptionRedis = new RoomSubscriptionRedis(fakeContainer);
-        RoomAudienceService roomAudienceService = new RoomAudienceService(subscriptionService(roomSubscriptionRedis), Duration.ZERO);
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(fakeContainer, Runnable::run);
+        RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
             assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
             MessageListener messageListener = fakeContainer.lastAddedListener;
 
             // 模拟 Pub/Sub 连接断开：撤销就绪状态。
-            roomSubscriptionRedis.notifyConnectionLost();
+            redisRoomSubscriber.notifyConnectionLost();
+            assertFalse(roomAudienceService.hasActiveSubscription(room));
 
             // 断线期间新人加入，必须等待重新订阅确认。
             Future<Boolean> secondJoin = executor.submit(() -> roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT));
@@ -371,7 +375,57 @@ class RoomAudienceServiceTest {
             assertEquals(1, fakeContainer.adds.get());
         } finally {
             roomAudienceService.shutdown();
-            roomSubscriptionRedis.shutdown();
+            redisRoomSubscriber.shutdown();
+        }
+    }
+
+    /** 暂停弹幕分发，断线前排队的消息不能在重连后被当作新消息交付。 */
+    @Test
+    void reconnectDropsMessagesQueuedByPreviousConnection() {
+        FakeContainer fakeContainer = new FakeContainer();
+        var pending = new java.util.ArrayDeque<Runnable>();
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(fakeContainer, pending::add);
+        RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
+        UUID room = UUID.randomUUID();
+        WebSocketConnection connection = authenticating("a");
+        try {
+            assertTrue(roomAudienceService.join(binding(room), connection, TIMEOUT));
+            assertTrue(connection.markReady());
+            fakeContainer.publish(room, "old");
+            redisRoomSubscriber.notifyConnectionLost();
+            assertFalse(roomAudienceService.hasActiveSubscription(room));
+            SubscriptionListener listener = (SubscriptionListener) fakeContainer.lastAddedListener;
+            listener.onChannelSubscribed(RoomMessageChannel.of(room).getBytes(StandardCharsets.UTF_8), 1);
+            assertTrue(roomAudienceService.hasActiveSubscription(room));
+            fakeContainer.publish(room, "new");
+            pending.forEach(Runnable::run);
+            assertEquals(List.of("new"), connection.messageSnapshot());
+        } finally {
+            roomAudienceService.shutdown();
+            redisRoomSubscriber.shutdown();
+        }
+    }
+
+    /** 断线后即使没有新观众进房，超过确认期限也必须关闭现有连接并注销频道。 */
+    @Test
+    void lostSubscriptionExpiresWithoutNewJoins() {
+        FakeContainer fakeContainer = new FakeContainer();
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(fakeContainer, Runnable::run);
+        RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
+        UUID room = UUID.randomUUID();
+        WebSocketConnection connection = authenticating("a");
+        try {
+            assertTrue(roomAudienceService.join(binding(room), connection, TIMEOUT));
+            assertTrue(connection.markReady());
+            redisRoomSubscriber.notifyConnectionLost();
+            fakeContainer.publish(room, "offline");
+            assertTrue(connection.messageSnapshot().isEmpty());
+            awaitUntil(() -> roomAudienceService.isEmpty(room), Duration.ofSeconds(8));
+            assertTrue(connection.isClosed());
+            assertEquals(1, fakeContainer.removes.get());
+        } finally {
+            roomAudienceService.shutdown();
+            redisRoomSubscriber.shutdown();
         }
     }
 
@@ -379,7 +433,7 @@ class RoomAudienceServiceTest {
     @Test
     void lastLeaveRacingWithJoinKeepsNewConnectionSubscribed() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
-        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
+        RoomAudienceService roomAudienceService = createService(fakeContainer);
         UUID room = UUID.randomUUID();
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             for (int i = 0; i < 100; i++) {
@@ -409,19 +463,14 @@ class RoomAudienceServiceTest {
         }
     }
 
-    /** 使用可控监听容器和指定空房保留期构建观众服务。 */
-    private static RoomAudienceService createRegistry(FakeContainer fakeContainer, Duration retireDelay) {
-        return new RoomAudienceService(subscriptionService(new RoomSubscriptionRedis(fakeContainer)), retireDelay);
+    /** 保留真实 Redis 监听适配，替换底层容器以控制事件时序。 */
+    private static RoomAudienceService createService(FakeContainer fakeContainer) {
+        return new RoomAudienceService(new RedisRoomSubscriber(fakeContainer, Runnable::run));
     }
 
     /** 构造指向指定房间的已兑换身份。 */
     private static RoomTicketBinding binding(UUID room) {
         return new RoomTicketBinding(1L, UUID.randomUUID(), room);
-    }
-
-    /** 组装真实仓储适配链，保留监听器的注册与移除语义。 */
-    private static RoomSubscriptionService subscriptionService(RoomSubscriptionRedis roomSubscriptionRedis) {
-        return new RoomSubscriptionService(new RoomSubscriptionRepositoryImpl(roomSubscriptionRedis), new WebSocketLifecycleService());
     }
 
     /** 构造已交首帧但尚未绑定房间的连接。 */
@@ -481,7 +530,7 @@ class RoomAudienceServiceTest {
         /** 控制是否在注册时立即模拟频道确认。 */
         volatile boolean autoConfirm = true;
         /** 记录执行订阅的线程以验证退出行为。 */
-        volatile Thread roomThread;
+        volatile Thread registrationThread;
         /** 只让首次移除失败，检查有限重试。 */
         volatile boolean failFirstRemoval;
         /** 注入指定订阅操作的异常。 */
@@ -492,7 +541,7 @@ class RoomAudienceServiceTest {
         /** 按测试开关控制注册阻塞、失败和确认顺序。 */
         @Override
         public void addMessageListener(MessageListener messageListener, Topic topic) {
-            roomThread = Thread.currentThread();
+            registrationThread = Thread.currentThread();
             adds.incrementAndGet();
             lastAddedListener = messageListener;
             String channel = topic.getTopic();
