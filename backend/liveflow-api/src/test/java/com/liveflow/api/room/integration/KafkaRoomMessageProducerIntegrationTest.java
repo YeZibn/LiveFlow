@@ -41,12 +41,12 @@ class KafkaRoomMessageProducerIntegrationTest {
                     // 命令行参数优先于 profile 配置，确保不会写入已有业务 Topic。
                     .run("--liveflow.room.message.kafka.accepted-topic=" + topic,
                             "--spring.kafka.bootstrap-servers=" + bootstrapServers)) {
-                RoomMessageProducer publisher = context.getBean(RoomMessageProducer.class);
+                RoomMessageProducer roomMessageProducer = context.getBean(RoomMessageProducer.class);
                 UUID roomId = UUID.randomUUID();
                 UUID messageId = UUID.randomUUID();
                 Instant createdAt = Instant.parse("2026-01-01T00:00:00Z");
                 RoomMessage roomMessage = new RoomMessage(messageId, roomId, 19, 42, "大家好", createdAt);
-                publisher.publish(roomMessage).get(15, TimeUnit.SECONDS);
+                roomMessageProducer.publish(roomMessage).get(15, TimeUnit.SECONDS);
 
                 Map<String, Object> consumerProperties = Map.of(
                         ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers,

@@ -15,7 +15,7 @@ class RoomBroadcastServiceTest {
     @Test
     void skipsEmptyBatchAndNeverReplaysAFailedBatch() {
         List<List<RoomBroadcastMessage>> attempts = new ArrayList<>();
-        RoomBroadcastService service = new RoomBroadcastService(messages -> {
+        RoomBroadcastService roomBroadcastService = new RoomBroadcastService(messages -> {
             attempts.add(messages);
             if (attempts.size() == 1) {
                 throw new RoomBroadcastException(new IllegalStateException());
@@ -24,9 +24,9 @@ class RoomBroadcastServiceTest {
         UUID roomId = UUID.randomUUID();
         var first = List.of(new RoomBroadcastMessage(roomId, "1"));
         var second = List.of(new RoomBroadcastMessage(roomId, "2"));
-        service.broadcast(List.of());
-        service.broadcast(first);
-        service.broadcast(second);
+        roomBroadcastService.broadcast(List.of());
+        roomBroadcastService.broadcast(first);
+        roomBroadcastService.broadcast(second);
         assertEquals(List.of(first, second), attempts);
     }
 }

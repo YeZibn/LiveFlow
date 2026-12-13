@@ -22,7 +22,7 @@ class AuthRequestFilterTest {
     /** 供测试读写和核对的会话或业务状态。 */
     private LoginSession current;
     /** 供测试控制读写结果的存储替身。 */
-    private final SessionRepository store = new SessionRepository() {
+    private final SessionRepository sessionRepository = new SessionRepository() {
         /** 替换测试账号当前会话，供后续认证读取。 */
         @Override public void replace(LoginSession session) { current = session; }
         /** 返回测试中当前有效的会话记录，缺失时返回 null。 */
@@ -33,9 +33,9 @@ class AuthRequestFilterTest {
         @Override public boolean revokeIfCurrent(long userId, UUID id, String hash) { return false; }
     };
     /** 当前测试装配的业务组件。 */
-    private final SessionService service = new SessionService(store);
+    private final SessionService sessionService = new SessionService(sessionRepository);
     /** 当前测试装配的业务组件。 */
-    private final AuthRequestFilter filter = new AuthRequestFilter(() -> service, "__Host-lf_session");
+    private final AuthRequestFilter authRequestFilter = new AuthRequestFilter(() -> sessionService, "__Host-lf_session");
 
     /** 登录请求必须同时满足 JSON 类型与自定义请求头要求。 */
     @Test
@@ -52,7 +52,7 @@ class AuthRequestFilterTest {
     /** 读取令牌和写操作必须绑定当前会话。 */
     @Test
     void tokenAndWritesAreBoundToTheCurrentSession() throws Exception {
-        SessionService.IssuedSession issued = service.issue(1);
+        SessionService.IssuedSession issued = sessionService.issue(1);
         MockHttpServletRequest tokenRequest = request("GET", "/api/v1/auth/csrf");
         tokenRequest.addParameter("scope", "session");
         tokenRequest.setCookies(new Cookie("__Host-lf_session", issued.credential().value()));
@@ -71,7 +71,7 @@ class AuthRequestFilterTest {
         assertEquals(403, apply(write).getStatus());
         write.addHeader("X-CSRF-TOKEN", issued.session().csrfToken());
         assertEquals(200, apply(write).getStatus());
-        service.issue(1); // 新登录替换会话，旧 Cookie 即刻失效。
+        sessionService.issue(1); // 新登录替换会话，旧 Cookie 即刻失效。
         assertEquals(401, apply(write).getStatus());
     }
 
@@ -91,19 +91,19 @@ class AuthRequestFilterTest {
     /** 验证跨域请求仅允许明确配置的来源和请求头。 */
     @Test
     void corsAllowsOnlyExplicitOriginsAndHeaders() throws Exception {
-        CorsFilter cors = new AuthHttpConfiguration().corsFilterRegistration("https://app.example.com").getFilter();
+        CorsFilter corsFilter = new AuthHttpConfiguration().corsFilterRegistration("https://app.example.com").getFilter();
         MockHttpServletRequest request = request("OPTIONS", "/api/v1/auth/login");
         request.addHeader("Origin", "https://app.example.com");
         request.addHeader("Access-Control-Request-Method", "POST");
         request.addHeader("Access-Control-Request-Headers", "content-type,x-requested-by");
         MockHttpServletResponse response = new MockHttpServletResponse();
-        cors.doFilter(request, response, new MockFilterChain());
+        corsFilter.doFilter(request, response, new MockFilterChain());
         assertEquals("https://app.example.com", response.getHeader("Access-Control-Allow-Origin"));
         assertEquals("true", response.getHeader("Access-Control-Allow-Credentials"));
         request.removeHeader("Origin");
         request.addHeader("Origin", "https://evil.example.com");
         response = new MockHttpServletResponse();
-        cors.doFilter(request, response, new MockFilterChain());
+        corsFilter.doFilter(request, response, new MockFilterChain());
         assertEquals(403, response.getStatus());
         assertNull(response.getHeader("Access-Control-Allow-Origin"));
         assertThrows(IllegalArgumentException.class,
@@ -113,7 +113,7 @@ class AuthRequestFilterTest {
     /** 将构造的请求交给待测过滤器并观察响应。 */
     private MockHttpServletResponse apply(MockHttpServletRequest request) throws Exception {
         MockHttpServletResponse response = new MockHttpServletResponse();
-        filter.doFilter(request, response, new MockFilterChain());
+        authRequestFilter.doFilter(request, response, new MockFilterChain());
         return response;
     }
 

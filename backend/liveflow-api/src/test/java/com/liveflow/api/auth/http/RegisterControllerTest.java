@@ -30,7 +30,7 @@ class RegisterControllerTest {
     /** 当前测试装配的业务组件。 */
     private final AccountService accountService = new AccountService(accounts, new TestHasher());
     /** 模拟 HTTP 请求并断言状态码和响应体。 */
-    private final MockMvc mvc = MockMvcBuilders.standaloneSetup(new RegisterController(accountService, new CaptchaService(new TestCaptchaStore(CaptchaPurpose.REGISTER))))
+    private final MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new RegisterController(accountService, new CaptchaService(new TestCaptchaStore(CaptchaPurpose.REGISTER))))
             .addFilters(new AuthRequestFilter(() -> null, "__Host-lf_session"))
             .build();
 
@@ -67,7 +67,7 @@ class RegisterControllerTest {
     /** 缺少协议要求的请求头时应在注册前拒绝。 */
     @Test
     void rejectsRequestWithoutRequiredHeader() throws Exception {
-        MockHttpServletResponse response = mvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
+        MockHttpServletResponse response = mockMvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
                 .contentType("application/json")
                 .content("{\"username\":\"Alice_01\",\"password\":\"ExamplePass1!\"}"))
                 .andReturn().getResponse();
@@ -77,7 +77,7 @@ class RegisterControllerTest {
 
     /** 提交注册请求供响应断言使用。 */
     private org.springframework.mock.web.MockHttpServletResponse submit(String username, String password) throws Exception {
-        return mvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
+        return mockMvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"" + username + "\",\"password\":\"" + password + "\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();

@@ -28,8 +28,8 @@ class RedisRoomSequenceGeneratorIntegrationTest {
     void allocatesUniqueSequencesPerRoom() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("redis").web(WebApplicationType.NONE).run()) {
-            RoomSequenceGenerator sequences = context.getBean(RoomSequenceGenerator.class);
-            StringRedisTemplate redis = context.getBean(StringRedisTemplate.class);
+            RoomSequenceGenerator roomSequenceGenerator = context.getBean(RoomSequenceGenerator.class);
+            StringRedisTemplate stringRedisTemplate = context.getBean(StringRedisTemplate.class);
             UUID first = UUID.randomUUID();
             UUID second = UUID.randomUUID();
             String firstKey = "liveflow:room:message:sequence:" + first;
@@ -41,7 +41,7 @@ class RedisRoomSequenceGeneratorIntegrationTest {
                 for (int i = 0; i < 12; i++) {
                     futures.add(pool.submit(() -> {
                         start.await();
-                        return sequences.nextSequence(first);
+                        return roomSequenceGenerator.nextSequence(first);
                     }));
                 }
                 start.countDown();
@@ -49,12 +49,12 @@ class RedisRoomSequenceGeneratorIntegrationTest {
                 for (Future<Long> future : futures) results.add(future.get());
                 assertEquals(12, results.size());
                 for (long value = 1; value <= 12; value++) assertTrue(results.contains(value));
-                assertEquals(13, sequences.nextSequence(first));
-                assertEquals(1, sequences.nextSequence(second));
-                assertEquals(-1L, redis.getExpire(firstKey));
+                assertEquals(13, roomSequenceGenerator.nextSequence(first));
+                assertEquals(1, roomSequenceGenerator.nextSequence(second));
+                assertEquals(-1L, stringRedisTemplate.getExpire(firstKey));
             } finally {
                 pool.shutdownNow();
-                redis.delete(List.of(firstKey, secondKey));
+                stringRedisTemplate.delete(List.of(firstKey, secondKey));
             }
         }
     }

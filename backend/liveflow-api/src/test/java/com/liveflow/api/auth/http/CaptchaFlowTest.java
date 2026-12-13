@@ -34,9 +34,9 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 /** 验证图片签发、用途隔离、一次性消费及失败时不执行业务操作。 */
 class CaptchaFlowTest {
     /** 供测试控制读写结果的存储替身。 */
-    private final MemoryCaptchas store = new MemoryCaptchas();
+    private final MemoryCaptchas memoryCaptchas = new MemoryCaptchas();
     /** 当前测试装配的业务组件。 */
-    private final CaptchaService service = new CaptchaService(store);
+    private final CaptchaService captchaService = new CaptchaService(memoryCaptchas);
     /** 测试账号及对应的凭证数据。 */
     private final Accounts accounts = new Accounts();
     /** 当前测试装配的业务组件。 */
@@ -47,9 +47,9 @@ class CaptchaFlowTest {
         @Override public boolean matches(String value, String hash) { return false; }
     });
     /** 模拟 HTTP 请求并断言状态码和响应体。 */
-    private final MockMvc mvc = MockMvcBuilders.standaloneSetup(
-                    new CaptchaController(service, new CaptchaImageRenderer()),
-                    new RegisterController(accountService, service))
+    private final MockMvc mockMvc = MockMvcBuilders.standaloneSetup(
+                    new CaptchaController(captchaService, new CaptchaImageRenderer()),
+                    new RegisterController(accountService, captchaService))
             .setControllerAdvice(new CaptchaExceptionHandler())
             .addFilters(new AuthRequestFilter(() -> null, "__Host-lf_session"))
             .build();
@@ -57,7 +57,7 @@ class CaptchaFlowTest {
     /** 正确用途下验证码仅能成功使用一次。 */
     @Test
     void issuedImageCanBeUsedOnceForCorrectPurpose() throws Exception {
-        MockHttpServletResponse issued = mvc.perform(get("/api/v1/auth/captcha").param("purpose", "register"))
+        MockHttpServletResponse issued = mockMvc.perform(get("/api/v1/auth/captcha").param("purpose", "register"))
                 .andReturn().getResponse();
         assertEquals(200, issued.getStatus());
         assertEquals("no-store", issued.getHeader("Cache-Control"));
@@ -68,7 +68,7 @@ class CaptchaFlowTest {
         assertTrue(svg.contains("<svg"));
         assertTrue(svg.contains("<path"));
         assertFalse(svg.contains("<text"));
-        String answer = store.records.get(UUID.fromString(id)).answer();
+        String answer = memoryCaptchas.records.get(UUID.fromString(id)).answer();
         assertEquals(201, register(id, answer).getStatus());
         MockHttpServletResponse replay = register(id, answer);
         assertEquals(400, replay.getStatus());
@@ -79,11 +79,11 @@ class CaptchaFlowTest {
     /** 验证码用途不符或存储故障不能创建账号。 */
     @Test
     void wrongPurposeOrStorageFailureDoesNotCreateAccount() throws Exception {
-        CaptchaService.CaptchaChallenge challenge = service.issue(CaptchaPurpose.LOGIN);
-        String answer = store.records.get(challenge.captchaId()).answer();
+        CaptchaService.CaptchaChallenge challenge = captchaService.issue(CaptchaPurpose.LOGIN);
+        String answer = memoryCaptchas.records.get(challenge.captchaId()).answer();
         assertEquals(400, register(challenge.captchaId().toString(), answer).getStatus());
-        assertFalse(store.records.containsKey(challenge.captchaId()));
-        store.fail = true;
+        assertFalse(memoryCaptchas.records.containsKey(challenge.captchaId()));
+        memoryCaptchas.fail = true;
         MockHttpServletResponse unavailable = register(UUID.randomUUID().toString(), "1");
         assertEquals(503, unavailable.getStatus());
         assertTrue(unavailable.getContentAsString().contains("AUTH_SERVICE_UNAVAILABLE"));
@@ -94,7 +94,7 @@ class CaptchaFlowTest {
     private MockHttpServletResponse register(String id, String answer) throws Exception {
         String json = "{\"username\":\"Alice_01\",\"password\":\"ExamplePass1!\",\"captchaId\":\""
                 + id + "\",\"captchaAnswer\":\"" + answer + "\"}";
-        return mvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
+        return mockMvc.perform(post("/api/v1/auth/register").servletPath("/api/v1/auth/register")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow").content(json))
                 .andReturn().getResponse();
     }

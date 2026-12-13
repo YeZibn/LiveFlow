@@ -22,67 +22,67 @@ import tools.jackson.databind.json.JsonMapper;
 /** 验证发送格式、慢连接的队列淘汰与发送异常传播。 */
 class WebSocketMessageSenderTest {
     /** 复用应用配置的 JSON 映射器，保持协议字段编码一致。 */
-    private final JsonMapper json = JsonMapper.builder().build();
+    private final JsonMapper jsonMapper = JsonMapper.builder().build();
 
     /** 非法 JSON 和非对象消息被跳过，其余弹幕保序并保留扩展字段。 */
     @Test
     void sendsBatchAndSkipsInvalidItems() throws Exception {
-        WebSocketMessageQueue queue = new WebSocketMessageQueue(10);
+        WebSocketMessageQueue webSocketMessageQueue = new WebSocketMessageQueue(10);
         BlockingQueue<String> sent = new LinkedBlockingQueue<>();
-        WebSocketSession socket = socket(message -> sent.add(message.getPayload()));
-        queue.offer("{\"id\":1,\"extra\":{\"key\":true}}");
-        queue.offer("bad json");
-        queue.offer("42");
-        queue.offer("{\"id\":2}");
-        WebSocketMessageSender sender = new WebSocketMessageSender(30, Duration.ofMillis(30));
-        FutureTask<Void> sendingTask = send(sender, socket, queue);
-        JsonNode frame = json.readTree(sent.poll(2, TimeUnit.SECONDS));
+        WebSocketSession webSocketSession = socket(message -> sent.add(message.getPayload()));
+        webSocketMessageQueue.offer("{\"id\":1,\"extra\":{\"key\":true}}");
+        webSocketMessageQueue.offer("bad json");
+        webSocketMessageQueue.offer("42");
+        webSocketMessageQueue.offer("{\"id\":2}");
+        WebSocketMessageSender webSocketMessageSender = new WebSocketMessageSender(30, Duration.ofMillis(30));
+        FutureTask<Void> sendingTask = send(webSocketMessageSender, webSocketSession, webSocketMessageQueue);
+        JsonNode frame = jsonMapper.readTree(sent.poll(2, TimeUnit.SECONDS));
         assertEquals("messages", frame.get("type").asString());
         assertEquals(2, frame.get("messages").size());
         assertTrue(frame.get("messages").get(0).get("extra").get("key").asBoolean());
         assertEquals(2, frame.get("messages").get(1).get("id").asInt());
-        queue.close();
+        webSocketMessageQueue.close();
         sendingTask.get(2, TimeUnit.SECONDS);
     }
 
     /** 暂停网络写入，检查积压时淘汰最旧消息及关闭后清空队列。 */
     @Test
     void blockedSendAllowsQueueToDropOldestAndCloseClearsIt() throws Exception {
-        WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
+        WebSocketMessageQueue webSocketMessageQueue = new WebSocketMessageQueue(3);
         CountDownLatch sending = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        WebSocketSession socket = socket(message -> {
+        WebSocketSession webSocketSession = socket(message -> {
             sending.countDown();
             try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
         });
-        WebSocketMessageSender sender = new WebSocketMessageSender(1, Duration.ZERO);
-        FutureTask<Void> sendingTask = send(sender, socket, queue);
+        WebSocketMessageSender webSocketMessageSender = new WebSocketMessageSender(1, Duration.ZERO);
+        FutureTask<Void> sendingTask = send(webSocketMessageSender, webSocketSession, webSocketMessageQueue);
         try {
-            queue.offer("{\"id\":0}");
+            webSocketMessageQueue.offer("{\"id\":0}");
             assertTrue(sending.await(2, TimeUnit.SECONDS));
-            for (int i = 1; i <= 4; i++) queue.offer("{\"id\":" + i + "}");
-            assertEquals(java.util.List.of("{\"id\":2}", "{\"id\":3}", "{\"id\":4}"), queue.snapshot());
-            queue.close();
-            assertTrue(queue.snapshot().isEmpty());
-            assertFalse(queue.offer("late"));
-        } finally { release.countDown(); queue.close(); }
+            for (int i = 1; i <= 4; i++) webSocketMessageQueue.offer("{\"id\":" + i + "}");
+            assertEquals(java.util.List.of("{\"id\":2}", "{\"id\":3}", "{\"id\":4}"), webSocketMessageQueue.snapshot());
+            webSocketMessageQueue.close();
+            assertTrue(webSocketMessageQueue.snapshot().isEmpty());
+            assertFalse(webSocketMessageQueue.offer("late"));
+        } finally { release.countDown(); webSocketMessageQueue.close(); }
         sendingTask.get(2, TimeUnit.SECONDS);
     }
 
     /** 写入异常必须传回连接线程，由统一退出路径清理。 */
     @Test
     void sendFailurePropagatesToConnectionThread() {
-        WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
-        WebSocketSession socket = socket(message -> { throw new IOException("failed"); });
-        WebSocketMessageSender sender = new WebSocketMessageSender(1, Duration.ZERO);
-        queue.offer("{}");
-        assertThrows(IOException.class, () -> sender.sendLoop(new SpringWebSocketTransport(socket, json), queue));
+        WebSocketMessageQueue webSocketMessageQueue = new WebSocketMessageQueue(3);
+        WebSocketSession webSocketSession = socket(message -> { throw new IOException("failed"); });
+        WebSocketMessageSender webSocketMessageSender = new WebSocketMessageSender(1, Duration.ZERO);
+        webSocketMessageQueue.offer("{}");
+        assertThrows(IOException.class, () -> webSocketMessageSender.sendLoop(new SpringWebSocketTransport(webSocketSession, jsonMapper), webSocketMessageQueue));
     }
 
     /** 在虚拟线程执行发送循环，调用方通过任务结果观察异常或退出。 */
-    private FutureTask<Void> send(WebSocketMessageSender sender, WebSocketSession socket, WebSocketMessageQueue queue) {
+    private FutureTask<Void> send(WebSocketMessageSender webSocketMessageSender, WebSocketSession webSocketSession, WebSocketMessageQueue webSocketMessageQueue) {
         FutureTask<Void> task = new FutureTask<>(() -> {
-            sender.sendLoop(new SpringWebSocketTransport(socket, json), queue);
+            webSocketMessageSender.sendLoop(new SpringWebSocketTransport(webSocketSession, jsonMapper), webSocketMessageQueue);
             return null;
         });
         Thread.startVirtualThread(task);

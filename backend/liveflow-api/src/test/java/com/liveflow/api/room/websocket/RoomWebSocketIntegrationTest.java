@@ -40,19 +40,19 @@ class RoomWebSocketIntegrationTest {
                 .profiles("mysql", "redis")
                 .properties("server.port=0", "liveflow.room.websocket.empty-room-retire-delay-ms=100")
                 .run()) {
-            AccountService accounts = context.getBean(AccountService.class);
-            SessionService sessions = context.getBean(SessionService.class);
-            RoomService rooms = context.getBean(RoomService.class);
-            RoomAudienceService connections = context.getBean(RoomAudienceService.class);
-            RedisConnectionFactory redis = context.getBean(RedisConnectionFactory.class);
-            JdbcTemplate jdbc = context.getBean(JdbcTemplate.class);
-            JsonMapper json = context.getBean(JsonMapper.class);
+            AccountService accountService = context.getBean(AccountService.class);
+            SessionService sessionService = context.getBean(SessionService.class);
+            RoomService roomService = context.getBean(RoomService.class);
+            RoomAudienceService roomAudienceService = context.getBean(RoomAudienceService.class);
+            RedisConnectionFactory redisConnectionFactory = context.getBean(RedisConnectionFactory.class);
+            JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
+            JsonMapper jsonMapper = context.getBean(JsonMapper.class);
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
             String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-            UserAccount user = accounts.create("ws_" + suffix, "Example42!");
-            SessionService.IssuedSession login = sessions.issue(user.id());
+            UserAccount user = accountService.create("ws_" + suffix, "Example42!");
+            SessionService.IssuedSession login = sessionService.issue(user.id());
             try {
-                Room room = rooms.create(user.id(), "测试房间");
+                Room room = roomService.create(user.id(), "测试房间");
                 HttpClient client = HttpClient.newHttpClient();
                 HttpRequest issueRequest = HttpRequest.newBuilder(
                                 URI.create("http://127.0.0.1:" + port + "/api/v1/rooms/" + room.roomId() + "/ticket"))
@@ -63,7 +63,7 @@ class RoomWebSocketIntegrationTest {
                 HttpResponse<String> issueResponse = client.send(issueRequest, HttpResponse.BodyHandlers.ofString());
                 assertEquals(200, issueResponse.statusCode());
                 assertEquals(java.util.List.of("no-store"), issueResponse.headers().allValues("Cache-Control"));
-                JsonNode body = json.readTree(issueResponse.body());
+                JsonNode body = jsonMapper.readTree(issueResponse.body());
                 String ticket = body.get("ticket").asString();
                 assertEquals(30, body.get("expiresInSeconds").asInt());
 
@@ -76,7 +76,7 @@ class RoomWebSocketIntegrationTest {
                     assertEquals(1008, idle.closed.get(8, TimeUnit.SECONDS));
                     assertTrue(System.nanoTime() - started >= Duration.ofSeconds(5).toNanos());
                     assertTrue(idle.text.isEmpty());
-                    assertTrue(connections.isEmpty(room.roomId()));
+                    assertTrue(roomAudienceService.isEmpty(room.roomId()));
                 } finally {
                     idleSocket.abort();
                 }
@@ -88,17 +88,17 @@ class RoomWebSocketIntegrationTest {
                 invalidSocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket
                         + "\",\"roomId\":\"" + room.roomId() + "\"}", true).join();
                 assertEquals(1008, malformed.closed.get(5, TimeUnit.SECONDS));
-                assertTrue(connections.isEmpty(room.roomId()));
+                assertTrue(roomAudienceService.isEmpty(room.roomId()));
 
                 RoomSocketProbe first = new RoomSocketProbe();
                 WebSocket socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
                         .buildAsync(uri, first).get(5, TimeUnit.SECONDS);
                 socket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
-                JsonNode authenticated = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
+                JsonNode authenticated = jsonMapper.readTree(first.text.poll(5, TimeUnit.SECONDS));
                 assertEquals("authenticated", authenticated.get("type").asString());
                 assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
-                assertEquals(1, connections.getConnectionCount(room.roomId()));
-                WebSocketConnection connectionState = connections.snapshot(room.roomId()).getFirst();
+                assertEquals(1, roomAudienceService.getConnectionCount(room.roomId()));
+                WebSocketConnection connectionState = roomAudienceService.snapshot(room.roomId()).getFirst();
                 long readyDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
                 while (!connectionState.isReady() && System.nanoTime() < readyDeadline) Thread.sleep(10);
                 assertTrue(connectionState.isReady());
@@ -106,23 +106,23 @@ class RoomWebSocketIntegrationTest {
                 assertEquals(login.session().sessionId(), connectionState.sessionId());
                 assertEquals(room.roomId(), connectionState.roomId());
                 byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
-                try (RedisConnection connection = redis.getConnection()) {
+                try (RedisConnection connection = redisConnectionFactory.getConnection()) {
                     String message = "{\"messageId\":\"test\",\"content\":\"测试弹幕\"}";
                     assertEquals(1L, connection.publish(channel, message.getBytes(StandardCharsets.UTF_8)));
-                    JsonNode frame = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
+                    JsonNode frame = jsonMapper.readTree(first.text.poll(5, TimeUnit.SECONDS));
                     assertEquals("messages", frame.get("type").asString());
                     assertEquals(1, frame.get("messages").size());
-                    assertEquals(json.readTree(message), frame.get("messages").get(0));
+                    assertEquals(jsonMapper.readTree(message), frame.get("messages").get(0));
                     // 使用生产监听容器连续推送多批弹幕，验证跨帧顺序及单帧上限。
                     for (int sequence = 0; sequence < 90; sequence++) {
-                        byte[] payload = json.writeValueAsBytes(java.util.Map.of("sequence", sequence));
+                        byte[] payload = jsonMapper.writeValueAsBytes(java.util.Map.of("sequence", sequence));
                         assertEquals(1L, connection.publish(channel, payload));
                     }
                     int expected = 0;
                     while (expected < 90) {
                         String text = first.text.poll(5, TimeUnit.SECONDS);
                         assertNotNull(text, "未收到第 " + expected + " 条弹幕");
-                        JsonNode messages = json.readTree(text).get("messages");
+                        JsonNode messages = jsonMapper.readTree(text).get("messages");
                         assertTrue(messages.size() > 0 && messages.size() <= 30);
                         for (JsonNode item : messages) {
                             assertEquals(expected++, item.get("sequence").asInt());
@@ -135,11 +135,11 @@ class RoomWebSocketIntegrationTest {
                     long subscribers;
                     do {
                         subscribers = connection.publish(channel, new byte[0]);
-                        if (subscribers != 0 || !connections.isEmpty(room.roomId())) Thread.sleep(10);
-                    } while ((subscribers != 0 || !connections.isEmpty(room.roomId()))
+                        if (subscribers != 0 || !roomAudienceService.isEmpty(room.roomId())) Thread.sleep(10);
+                    } while ((subscribers != 0 || !roomAudienceService.isEmpty(room.roomId()))
                             && System.nanoTime() < deadline);
                     assertEquals(0L, subscribers);
-                    assertTrue(connections.isEmpty(room.roomId()));
+                    assertTrue(roomAudienceService.isEmpty(room.roomId()));
                     assertTrue(connectionState.isClosed());
                     assertTrue(connectionState.messageSnapshot().isEmpty());
                     assertFalse(connectionState.offerMessage("late"));
@@ -150,9 +150,9 @@ class RoomWebSocketIntegrationTest {
                 replaySocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket + "\"}", true).join();
                 assertEquals(1008, replay.closed.get(5, TimeUnit.SECONDS));
             } finally {
-                sessions.logout(login.credential().value());
-                jdbc.update("DELETE FROM rooms WHERE owner_user_id = ?", user.id());
-                jdbc.update("DELETE FROM users WHERE id = ?", user.id());
+                sessionService.logout(login.credential().value());
+                jdbcTemplate.update("DELETE FROM rooms WHERE owner_user_id = ?", user.id());
+                jdbcTemplate.update("DELETE FROM users WHERE id = ?", user.id());
             }
         }
     }

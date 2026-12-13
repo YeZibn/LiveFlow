@@ -28,8 +28,8 @@ class LoginRateLimitRedisTest {
     void concurrentRequestsRespectLimitAndCorruptCountersFailClosed() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("redis").web(WebApplicationType.NONE).run()) {
-            LoginRateLimitRepository repository = context.getBean(LoginRateLimitRepository.class);
-            StringRedisTemplate redis = context.getBean(StringRedisTemplate.class);
+            LoginRateLimitRepository loginRateLimitRepository = context.getBean(LoginRateLimitRepository.class);
+            StringRedisTemplate stringRedisTemplate = context.getBean(StringRedisTemplate.class);
             String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             String username = "Alice_" + suffix;
             String other = "alice_" + suffix;
@@ -43,7 +43,7 @@ class LoginRateLimitRedisTest {
                     for (int i = 0; i < 16; i++) {
                         futures.add(pool.submit(() -> {
                             start.await();
-                            return repository.tryAcquire(username, Duration.ofSeconds(60), 5);
+                            return loginRateLimitRepository.tryAcquire(username, Duration.ofSeconds(60), 5);
                         }));
                     }
                     start.countDown();
@@ -54,24 +54,24 @@ class LoginRateLimitRedisTest {
                         else assertTrue(result > 0 && result <= 60000);
                     }
                     assertEquals(5, allowed);
-                    assertEquals("5", redis.opsForValue().get(key));
-                    assertTrue(redis.getExpire(key) > 0);
-                    assertEquals(0, repository.tryAcquire(other, Duration.ofSeconds(60), 5));
+                    assertEquals("5", stringRedisTemplate.opsForValue().get(key));
+                    assertTrue(stringRedisTemplate.getExpire(key) > 0);
+                    assertEquals(0, loginRateLimitRepository.tryAcquire(other, Duration.ofSeconds(60), 5));
                 } finally {
                     pool.shutdownNow();
                 }
                 // 永久计数键及非数字计数不能当作正常状态处理。
-                redis.opsForValue().set(key, "1");
+                stringRedisTemplate.opsForValue().set(key, "1");
                 assertThrows(LoginRateLimitStorageException.class,
-                        () -> repository.tryAcquire(username, Duration.ofSeconds(60), 5));
-                redis.opsForValue().set(key, "broken", Duration.ofSeconds(60));
+                        () -> loginRateLimitRepository.tryAcquire(username, Duration.ofSeconds(60), 5));
+                stringRedisTemplate.opsForValue().set(key, "broken", Duration.ofSeconds(60));
                 assertThrows(LoginRateLimitStorageException.class,
-                        () -> repository.tryAcquire(username, Duration.ofSeconds(60), 5));
-                redis.delete(key);
-                assertEquals(0, repository.tryAcquire(username, Duration.ofSeconds(60), 5));
+                        () -> loginRateLimitRepository.tryAcquire(username, Duration.ofSeconds(60), 5));
+                stringRedisTemplate.delete(key);
+                assertEquals(0, loginRateLimitRepository.tryAcquire(username, Duration.ofSeconds(60), 5));
             } finally {
-                redis.delete(key);
-                redis.delete(otherKey);
+                stringRedisTemplate.delete(key);
+                stringRedisTemplate.delete(otherKey);
             }
         }
     }

@@ -14,17 +14,17 @@ public interface RoomSubscriptionRepository {
      * {@link RoomChannelListener#onSubscribed()} 为准。
      *
      * @param roomId 目标房间
-     * @param listener 本轮独立的监听器，后续退订时必须传回同一实例
+     * @param roomChannelListener 本轮独立的监听器，后续退订时必须传回同一实例
      */
-    void subscribe(UUID roomId, RoomChannelListener listener);
+    void subscribe(UUID roomId, RoomChannelListener roomChannelListener);
 
     /**
      * 停用指定监听器。注册期间发生异常时也应尝试清理，避免留下旧回调。
      *
      * @param roomId 原订阅房间
-     * @param listener 注册时传入的监听器
+     * @param roomChannelListener 注册时传入的监听器
      */
-    void unsubscribe(UUID roomId, RoomChannelListener listener);
+    void unsubscribe(UUID roomId, RoomChannelListener roomChannelListener);
 
     /**
      * 订阅连接断开时通知房间注册表撤销就绪状态，等待各频道再次确认。

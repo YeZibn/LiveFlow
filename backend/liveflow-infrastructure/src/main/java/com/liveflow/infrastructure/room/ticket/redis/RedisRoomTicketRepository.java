@@ -35,16 +35,16 @@ public class RedisRoomTicketRepository implements RoomTicketRepository {
      */
     private static final String KEY_PREFIX = "liveflow:room:ticket:";
     /** 执行 Ticket Redis 命令的组件。 */
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
     /**
      * 创建 Ticket 仓储。
      *
-     * @param redis Ticket Redis 操作组件
+     * @param stringRedisTemplate Ticket Redis 操作组件
      */
-    public RedisRoomTicketRepository(StringRedisTemplate redis) {
-        this.redis = Objects.requireNonNull(
-                redis,
+    public RedisRoomTicketRepository(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = Objects.requireNonNull(
+                stringRedisTemplate,
                 "Ticket Redis 组件不能为空"
         );
     }
@@ -76,7 +76,7 @@ public class RedisRoomTicketRepository implements RoomTicketRepository {
 
         Boolean saved;
         try {
-            saved = redis.opsForValue().setIfAbsent(
+            saved = stringRedisTemplate.opsForValue().setIfAbsent(
                     keyOf(ticket),
                     encode(binding),
                     lifetime
@@ -117,7 +117,7 @@ public class RedisRoomTicketRepository implements RoomTicketRepository {
         Objects.requireNonNull(ticket, "Ticket 不能为空");
         String value;
         try {
-            value = redis.opsForValue().getAndDelete(keyOf(ticket));
+            value = stringRedisTemplate.opsForValue().getAndDelete(keyOf(ticket));
         } catch (DataAccessException failure) {
             /*
              * GETDEL 可能已经执行，但响应在网络中丢失。

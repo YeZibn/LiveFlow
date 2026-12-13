@@ -16,56 +16,56 @@ import org.junit.jupiter.api.Test;
 /** 验证出题结果与保存答案一致，以及各校验分支是否消费验证码。 */
 class CaptchaServiceTest {
     /** 供测试控制读写结果的存储替身。 */
-    private final MemoryStore store = new MemoryStore();
+    private final MemoryStore memoryStore = new MemoryStore();
     /** 当前测试装配的业务组件。 */
-    private final CaptchaService service = new CaptchaService(store);
+    private final CaptchaService captchaService = new CaptchaService(memoryStore);
 
     /** 校验生成算式与存储答案一致且只能消费一次。 */
     @Test
     void generatedExpressionMatchesStoredAnswerAndCanBeUsedOnce() {
         // 多次出题以覆盖随机加减法，并验证计算答案与存储值一致。
         for (int i = 0; i < 100; i++) {
-            CaptchaService.CaptchaChallenge challenge = service.issue(CaptchaPurpose.LOGIN);
-            CaptchaRepository.StoredCaptcha stored = store.records.get(challenge.captchaId());
+            CaptchaService.CaptchaChallenge challenge = captchaService.issue(CaptchaPurpose.LOGIN);
+            CaptchaRepository.StoredCaptcha stored = memoryStore.records.get(challenge.captchaId());
             String[] parts = challenge.expression().split(" ");
             int left = Integer.parseInt(parts[0]);
             int right = Integer.parseInt(parts[2]);
             int expected = parts[1].equals("+") ? left + right : left - right;
             assertEquals(Integer.toString(expected), stored.answer());
             assertEquals(CaptchaPurpose.LOGIN, stored.purpose());
-            assertEquals(Duration.ofSeconds(120), store.lastTtl);
+            assertEquals(Duration.ofSeconds(120), memoryStore.lastTtl);
             assertFalse(challenge.toString().contains(challenge.expression()));
-            assertTrue(service.verify(CaptchaPurpose.LOGIN, challenge.captchaId().toString(), stored.answer()));
-            assertFalse(service.verify(CaptchaPurpose.LOGIN, challenge.captchaId().toString(), stored.answer()));
+            assertTrue(captchaService.verify(CaptchaPurpose.LOGIN, challenge.captchaId().toString(), stored.answer()));
+            assertFalse(captchaService.verify(CaptchaPurpose.LOGIN, challenge.captchaId().toString(), stored.answer()));
         }
     }
 
     /** 答案或用途不匹配也会消耗已取出的验证码。 */
     @Test
     void wrongAnswerAndPurposeConsumeTheChallenge() {
-        CaptchaService.CaptchaChallenge first = service.issue(CaptchaPurpose.LOGIN);
-        String correct = store.records.get(first.captchaId()).answer();
+        CaptchaService.CaptchaChallenge first = captchaService.issue(CaptchaPurpose.LOGIN);
+        String correct = memoryStore.records.get(first.captchaId()).answer();
         String wrong = correct.equals("0") ? "1" : "0";
-        assertFalse(service.verify(CaptchaPurpose.LOGIN, first.captchaId().toString(), wrong));
-        assertFalse(service.verify(CaptchaPurpose.LOGIN, first.captchaId().toString(), correct));
+        assertFalse(captchaService.verify(CaptchaPurpose.LOGIN, first.captchaId().toString(), wrong));
+        assertFalse(captchaService.verify(CaptchaPurpose.LOGIN, first.captchaId().toString(), correct));
 
-        CaptchaService.CaptchaChallenge second = service.issue(CaptchaPurpose.REGISTER);
-        String secondAnswer = store.records.get(second.captchaId()).answer();
-        assertFalse(service.verify(CaptchaPurpose.LOGIN, second.captchaId().toString(), secondAnswer));
-        assertFalse(service.verify(CaptchaPurpose.REGISTER, second.captchaId().toString(), secondAnswer));
+        CaptchaService.CaptchaChallenge second = captchaService.issue(CaptchaPurpose.REGISTER);
+        String secondAnswer = memoryStore.records.get(second.captchaId()).answer();
+        assertFalse(captchaService.verify(CaptchaPurpose.LOGIN, second.captchaId().toString(), secondAnswer));
+        assertFalse(captchaService.verify(CaptchaPurpose.REGISTER, second.captchaId().toString(), secondAnswer));
     }
 
     /** 格式错误不取出验证码，存储异常保留故障语义。 */
     @Test
     void invalidFormatDoesNotConsumeAndStorageErrorsArePropagated() {
-        CaptchaService.CaptchaChallenge challenge = service.issue(CaptchaPurpose.LOGIN);
+        CaptchaService.CaptchaChallenge challenge = captchaService.issue(CaptchaPurpose.LOGIN);
         String id = challenge.captchaId().toString();
-        assertFalse(service.verify(CaptchaPurpose.LOGIN, id, "01"));
-        assertFalse(service.verify(CaptchaPurpose.LOGIN, "1-1-1-1-1", "1"));
-        assertTrue(store.records.containsKey(challenge.captchaId()));
-        store.fail = true;
-        assertThrows(CaptchaStorageException.class, () -> service.issue(CaptchaPurpose.LOGIN));
-        assertThrows(CaptchaStorageException.class, () -> service.verify(CaptchaPurpose.LOGIN, id, "1"));
+        assertFalse(captchaService.verify(CaptchaPurpose.LOGIN, id, "01"));
+        assertFalse(captchaService.verify(CaptchaPurpose.LOGIN, "1-1-1-1-1", "1"));
+        assertTrue(memoryStore.records.containsKey(challenge.captchaId()));
+        memoryStore.fail = true;
+        assertThrows(CaptchaStorageException.class, () -> captchaService.issue(CaptchaPurpose.LOGIN));
+        assertThrows(CaptchaStorageException.class, () -> captchaService.verify(CaptchaPurpose.LOGIN, id, "1"));
     }
 
     /** 内存替身用于验证服务编排；不模拟 Redis 的并发和过期语义。 */

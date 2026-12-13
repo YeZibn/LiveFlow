@@ -172,10 +172,10 @@ class RoomMessageSubmissionIntegrationTest {
     }
 
     /** 两组独立消费，先收到弹幕时历史写入可能还未提交。 */
-    private static void awaitHistory(JdbcTemplate jdbc, String roomId, String messageId) throws InterruptedException {
+    private static void awaitHistory(JdbcTemplate jdbcTemplate, String roomId, String messageId) throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
         while (System.nanoTime() < deadline) {
-            List<String> contents = jdbc.queryForList(
+            List<String> contents = jdbcTemplate.queryForList(
                     "SELECT content FROM room_messages WHERE room_uuid = ? AND message_id = ? AND room_seq = 1",
                     String.class, roomId, messageId);
             if (!contents.isEmpty()) {

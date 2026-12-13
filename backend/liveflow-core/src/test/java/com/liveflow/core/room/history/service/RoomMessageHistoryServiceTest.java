@@ -25,10 +25,10 @@ class RoomMessageHistoryServiceTest {
     @Test
     void savesValidBatchOnceAndIgnoresEmptyBatch() {
         List<List<RoomMessage>> writes = new ArrayList<>();
-        RoomMessageHistoryService service = new RoomMessageHistoryService(writes::add);
+        RoomMessageHistoryService roomMessageHistoryService = new RoomMessageHistoryService(writes::add);
         List<RoomMessage> batch = List.of(message(1), message(2));
-        service.save(List.of());
-        service.save(batch);
+        roomMessageHistoryService.save(List.of());
+        roomMessageHistoryService.save(batch);
         assertEquals(List.of(batch), writes);
     }
 
@@ -39,13 +39,13 @@ class RoomMessageHistoryServiceTest {
         RoomMessage broken = message(2);
         List<RoomMessage> batch = List.of(first, broken, message(3));
         List<List<RoomMessage>> writes = new ArrayList<>();
-        RoomMessageHistoryService service = new RoomMessageHistoryService(messages -> {
+        RoomMessageHistoryService roomMessageHistoryService = new RoomMessageHistoryService(messages -> {
             writes.add(messages);
             if (messages.contains(broken)) {
                 throw new HistoryStorageException(new IllegalStateException());
             }
         });
-        HistorySaveException failure = assertThrows(HistorySaveException.class, () -> service.save(batch));
+        HistorySaveException failure = assertThrows(HistorySaveException.class, () -> roomMessageHistoryService.save(batch));
         assertEquals(1, failure.failedIndex());
         assertEquals(List.of(batch, List.of(first), List.of(broken)), writes);
     }
@@ -54,11 +54,11 @@ class RoomMessageHistoryServiceTest {
     @Test
     void doesNotRetryASingleFailedRow() {
         List<List<RoomMessage>> writes = new ArrayList<>();
-        RoomMessageHistoryService service = new RoomMessageHistoryService(messages -> {
+        RoomMessageHistoryService roomMessageHistoryService = new RoomMessageHistoryService(messages -> {
             writes.add(messages);
             throw new HistoryStorageException(new IllegalStateException());
         });
-        HistorySaveException failure = assertThrows(HistorySaveException.class, () -> service.save(List.of(message(1))));
+        HistorySaveException failure = assertThrows(HistorySaveException.class, () -> roomMessageHistoryService.save(List.of(message(1))));
         assertEquals(0, failure.failedIndex());
         assertEquals(1, writes.size());
     }

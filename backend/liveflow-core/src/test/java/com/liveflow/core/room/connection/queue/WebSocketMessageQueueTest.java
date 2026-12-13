@@ -15,51 +15,51 @@ class WebSocketMessageQueueTest {
     /** 队满时每次仅淘汰最旧一条，已有积压无需再等合批期限。 */
     @Test
     void evictsOneOldestMessagePerOfferAndDrainsBacklogImmediately() throws Exception {
-        WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
-        for (String value : List.of("1", "2", "3", "4", "5")) assertTrue(queue.offer(value));
-        assertEquals(List.of("3", "4", "5"), queue.snapshot());
+        WebSocketMessageQueue webSocketMessageQueue = new WebSocketMessageQueue(3);
+        for (String value : List.of("1", "2", "3", "4", "5")) assertTrue(webSocketMessageQueue.offer(value));
+        assertEquals(List.of("3", "4", "5"), webSocketMessageQueue.snapshot());
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            assertEquals(List.of("3", "4"), executor.submit(() -> queue.takeBatch(2, Duration.ofSeconds(5))).get(1, TimeUnit.SECONDS));
-            assertEquals(List.of("5"), queue.snapshot());
+            assertEquals(List.of("3", "4"), executor.submit(() -> webSocketMessageQueue.takeBatch(2, Duration.ofSeconds(5))).get(1, TimeUnit.SECONDS));
+            assertEquals(List.of("5"), webSocketMessageQueue.snapshot());
         }
-        queue.close();
-        assertFalse(queue.offer("late"));
-        assertTrue(queue.snapshot().isEmpty());
+        webSocketMessageQueue.close();
+        assertFalse(webSocketMessageQueue.offer("late"));
+        assertTrue(webSocketMessageQueue.snapshot().isEmpty());
     }
 
     /** 首条到达后开始计时，先达到数量或时间限制即返回。 */
     @Test
     void waitsForFirstMessageThenFlushesOnCountOrTimeout() throws Exception {
-        WebSocketMessageQueue queue = new WebSocketMessageQueue(10);
+        WebSocketMessageQueue webSocketMessageQueue = new WebSocketMessageQueue(10);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            Future<List<String>> fullBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
+            Future<List<String>> fullBatch = executor.submit(() -> webSocketMessageQueue.takeBatch(3, Duration.ofSeconds(5)));
             Thread.sleep(40);
-            queue.offer("1");
-            queue.offer("2");
+            webSocketMessageQueue.offer("1");
+            webSocketMessageQueue.offer("2");
             assertFalse(fullBatch.isDone());
-            queue.offer("3");
+            webSocketMessageQueue.offer("3");
             assertEquals(List.of("1", "2", "3"), fullBatch.get(1, TimeUnit.SECONDS));
-            Future<List<String>> timeoutBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofMillis(80)));
+            Future<List<String>> timeoutBatch = executor.submit(() -> webSocketMessageQueue.takeBatch(3, Duration.ofMillis(80)));
             Thread.sleep(40);
             long start = System.nanoTime();
-            queue.offer("4");
+            webSocketMessageQueue.offer("4");
             assertEquals(List.of("4"), timeoutBatch.get(2, TimeUnit.SECONDS));
             assertTrue(System.nanoTime() - start >= Duration.ofMillis(40).toNanos());
-        } finally { queue.close(); }
+        } finally { webSocketMessageQueue.close(); }
     }
 
     /** 关闭时唤醒等待取批的线程并清空残留消息。 */
     @Test
     void closeWakesWaitingConsumerAndClearsPendingMessages() throws Exception {
-        WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
+        WebSocketMessageQueue webSocketMessageQueue = new WebSocketMessageQueue(3);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            Future<List<String>> waiting = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
+            Future<List<String>> waiting = executor.submit(() -> webSocketMessageQueue.takeBatch(3, Duration.ofSeconds(5)));
             Thread.sleep(40);
-            queue.offer("pending");
-            queue.close();
+            webSocketMessageQueue.offer("pending");
+            webSocketMessageQueue.close();
             assertEquals(List.of(), waiting.get(1, TimeUnit.SECONDS));
-            assertTrue(queue.isClosed());
-            assertTrue(queue.snapshot().isEmpty());
+            assertTrue(webSocketMessageQueue.isClosed());
+            assertTrue(webSocketMessageQueue.snapshot().isEmpty());
         }
     }
 }

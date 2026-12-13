@@ -40,13 +40,13 @@ public class WebSocketConnectionService {
     private static final Duration SUBSCRIBE_TIMEOUT = Duration.ofSeconds(5);
 
     /** 管理连接工作线程及幂等资源释放。 */
-    private final WebSocketLifecycleService lifecycle;
+    private final WebSocketLifecycleService webSocketLifecycleService;
     /** 兑换一次性票据并复核登录会话。 */
-    private final RoomTicketService ticketService;
+    private final RoomTicketService roomTicketService;
     /** 管理本实例成员登记、频道就绪等待和离房。 */
-    private final RoomAudienceService rooms;
+    private final RoomAudienceService roomAudienceService;
     /** 按数量和时间上限取批并串行写入。 */
-    private final WebSocketMessageSender sender;
+    private final WebSocketMessageSender webSocketMessageSender;
     /** 每个连接最多缓存的待发弹幕条数。 */
     private final int capacity;
     /** 按底层连接 ID 索引所有连接，包括尚未鉴权、还未登记到房间的连接。 */
@@ -57,18 +57,18 @@ public class WebSocketConnectionService {
     /**
      * 各连接共用首帧解析器和发送器。队列容量按条数配置，合批等待时间按毫秒配置。
      *
-     * @param lifecycle 管理工作线程和资源释放
-     * @param ticketService 兑换一次性 Ticket 并校验关联会话
-     * @param rooms 保存当前实例的房间及其成员
+     * @param webSocketLifecycleService 管理工作线程和资源释放
+     * @param roomTicketService 兑换一次性 Ticket 并校验关联会话
+     * @param roomAudienceService 保存当前实例的房间及其成员
      * @param capacity 单连接可缓存的弹幕条数
      * @param batchSize 单个下行文本帧允许包含的最大弹幕条数
      * @param batchWaitMillis 从空队列拿到第一条消息后，最多继续等待的毫秒数
      * @throws IllegalArgumentException 容量或批次条数不为正数，或等待时间为负数
      */
     public WebSocketConnectionService(
-            WebSocketLifecycleService lifecycle,
-            RoomTicketService ticketService,
-            RoomAudienceService rooms,
+            WebSocketLifecycleService webSocketLifecycleService,
+            RoomTicketService roomTicketService,
+            RoomAudienceService roomAudienceService,
             @Value("${liveflow.room.websocket.queue-capacity:100}") int capacity,
             @Value("${liveflow.room.websocket.batch-max-messages:30}") int batchSize,
             @Value("${liveflow.room.websocket.batch-max-wait-ms:30}") long batchWaitMillis
@@ -77,10 +77,10 @@ public class WebSocketConnectionService {
             throw new IllegalArgumentException("弹幕队列容量必须大于 0");
         }
         this.capacity = capacity;
-        this.lifecycle = lifecycle;
-        this.ticketService = ticketService;
-        this.rooms = rooms;
-        this.sender = new WebSocketMessageSender(batchSize, Duration.ofMillis(batchWaitMillis));
+        this.webSocketLifecycleService = webSocketLifecycleService;
+        this.roomTicketService = roomTicketService;
+        this.roomAudienceService = roomAudienceService;
+        this.webSocketMessageSender = new WebSocketMessageSender(batchSize, Duration.ofMillis(batchWaitMillis));
     }
 
     /**
@@ -88,18 +88,18 @@ public class WebSocketConnectionService {
      *
      * <p>停机开始后到达的握手会直接关闭，不再创建线程。
      *
-     * @param socket 由 Spring 交给处理器的新会话
+     * @param webSocketTransport 由 Spring 交给处理器的新会话
      */
-    public void open(WebSocketTransport socket) {
+    public void open(WebSocketTransport webSocketTransport) {
         synchronized (this) {
             if (!stopping) {
-                WebSocketConnection connection = new WebSocketConnection(socket, capacity, AUTH_TIMEOUT);
-                connections.put(socket.connectionId(), connection);
-                lifecycle.start(connection, () -> runConnection(connection));
+                WebSocketConnection connection = new WebSocketConnection(webSocketTransport, capacity, AUTH_TIMEOUT);
+                connections.put(webSocketTransport.connectionId(), connection);
+                webSocketLifecycleService.start(connection, () -> runConnection(connection));
                 return;
             }
         }
-        socket.close(CloseReason.GOING_AWAY);
+        webSocketTransport.close(CloseReason.GOING_AWAY);
     }
 
     /**
@@ -128,33 +128,33 @@ public class WebSocketConnectionService {
     private void runConnection(WebSocketConnection connection) {
         // 未明确分类的故障默认按服务端错误关闭，避免把存储故障归因于客户端。
         CloseReason status = CloseReason.SERVER_ERROR;
-        WebSocketTransport socket = connection.socket();
+        WebSocketTransport webSocketTransport = connection.webSocketTransport();
         try {
             // 等待首帧期间连接可能被关闭。兑换前再次检查，尽量避免消耗已失效连接的 Ticket。
-            String ticket = socket.readTicket(lifecycle.awaitFrame(connection));
+            String ticket = webSocketTransport.readTicket(webSocketLifecycleService.awaitFrame(connection));
             if (connection.isClosed() || connection.remainingNanos() <= 0) {
                 status = CloseReason.POLICY_VIOLATION;
                 return;
             }
             // 兑换会访问存储，返回时客户端可能已经断开。
-            RoomTicketBinding binding = ticketService.redeem(ticket);
-            if (connection.isClosed() || !socket.isOpen()) {
+            RoomTicketBinding binding = roomTicketService.redeem(ticket);
+            if (connection.isClosed() || !webSocketTransport.isOpen()) {
                 return;
             }
             // 登记后等待 Redis 确认。即使后续失败，已绑定的房间 ID 仍可用于离房。
-            if (!rooms.join(binding, connection, SUBSCRIBE_TIMEOUT)) {
+            if (!roomAudienceService.join(binding, connection, SUBSCRIBE_TIMEOUT)) {
                 status = CloseReason.POLICY_VIOLATION;
                 return;
             }
 
             // 先同步写出认证响应，再允许弹幕入队。期间若连接已关闭，markReady 会拒绝启动发送。
-            if (connection.isClosed() || connection.queue().isClosed()) {
+            if (connection.isClosed() || connection.webSocketMessageQueue().isClosed()) {
                 status = CloseReason.SERVICE_OVERLOAD;
                 return;
             }
-            socket.sendAuthenticated(binding.roomId());
+            webSocketTransport.sendAuthenticated(binding.roomId());
             if (connection.markReady()) {
-                sender.sendLoop(socket, connection.queue());
+                webSocketMessageSender.sendLoop(webSocketTransport, connection.webSocketMessageQueue());
             }
         } catch (TimeoutException | RoomTicketFailure failure) {
             status = CloseReason.POLICY_VIOLATION;
@@ -171,20 +171,20 @@ public class WebSocketConnectionService {
             status = CloseReason.GOING_AWAY;
         } catch (IOException | RuntimeException failure) {
             if (!connection.isClosed()) {
-                log.warn("连接 {} 处理失败，异常类型 {}", socket.connectionId(), failure.getClass().getSimpleName());
+                log.warn("连接 {} 处理失败，异常类型 {}", webSocketTransport.connectionId(), failure.getClass().getSimpleName());
             }
         } finally {
             // 外部关闭回调可能先一步标记连接。当前线程仍要清理索引，但无需重复关闭底层会话。
-            boolean shouldCloseSocket = lifecycle.close(connection);
+            boolean shouldCloseSocket = webSocketLifecycleService.close(connection);
             try {
                 if (connection.roomId() != null) {
-                    rooms.leave(connection.roomId(), connection.connectionId());
+                    roomAudienceService.leave(connection.roomId(), connection.connectionId());
                 }
             } finally {
                 // 仅移除本次登记的连接，离房异常也不能跳过此步骤。
-                connections.remove(socket.connectionId(), connection);
+                connections.remove(webSocketTransport.connectionId(), connection);
                 if (shouldCloseSocket) {
-                    socket.close(status);
+                    webSocketTransport.close(status);
                 }
             }
         }
@@ -193,8 +193,8 @@ public class WebSocketConnectionService {
     /** 仅首次关闭者负责通知底层通道。连接线程在 finally 中离房并移除索引。 */
     public void close(String connectionId, CloseReason status) {
         WebSocketConnection connection = connections.get(connectionId);
-        if (connection != null && lifecycle.close(connection)) {
-            connection.socket().close(status);
+        if (connection != null && webSocketLifecycleService.close(connection)) {
+            connection.webSocketTransport().close(status);
         }
     }
 
@@ -206,7 +206,7 @@ public class WebSocketConnectionService {
     public void onDisconnected(String connectionId) {
         WebSocketConnection connection = connections.get(connectionId);
         if (connection != null) {
-            lifecycle.close(connection);
+            webSocketLifecycleService.close(connection);
         }
     }
 

@@ -37,12 +37,12 @@ public class WebSocketLifecycleService {
     public void stopSending(WebSocketConnection connection) {
         synchronized (connection) {
             if (!connection.isReady()) {
-                connection.queue().close();
+                connection.webSocketMessageQueue().close();
                 return;
             }
             close(connection);
         }
-        connection.socket().close(CloseReason.SERVICE_OVERLOAD);
+        connection.webSocketTransport().close(CloseReason.SERVICE_OVERLOAD);
     }
 
     /** 首次关闭者清空队列、中断等待并负责后续通道关闭。连接线程自己退出时不自我中断。 */
@@ -50,7 +50,7 @@ public class WebSocketLifecycleService {
         if (!connection.markClosed()) {
             return false;
         }
-        connection.queue().close();
+        connection.webSocketMessageQueue().close();
         Thread worker = connection.worker();
         if (worker != null && worker != Thread.currentThread()) {
             worker.interrupt();

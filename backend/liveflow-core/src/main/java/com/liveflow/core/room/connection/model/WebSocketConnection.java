@@ -29,9 +29,9 @@ public final class WebSocketConnection {
     }
 
     /** 当前连接独占的协议适配器。 */
-    private final WebSocketTransport socket;
+    private final WebSocketTransport webSocketTransport;
     /** 本连接独立的有界待发队列。 */
-    private final WebSocketMessageQueue queue;
+    private final WebSocketMessageQueue webSocketMessageQueue;
     /** 基于单调时钟的鉴权截止值，避免系统时间调整影响等待。 */
     private final long authDeadlineNanos;
     /** 当前生命周期阶段。 */
@@ -46,20 +46,20 @@ public final class WebSocketConnection {
     private Thread worker;
 
     /** 从握手完成开始计算鉴权期限，首帧等待和 Ticket 兑换共用该期限。 */
-    public WebSocketConnection(WebSocketTransport socket, int capacity, Duration authTimeout) {
-        this.socket = Objects.requireNonNull(socket);
-        this.queue = new WebSocketMessageQueue(capacity);
+    public WebSocketConnection(WebSocketTransport webSocketTransport, int capacity, Duration authTimeout) {
+        this.webSocketTransport = Objects.requireNonNull(webSocketTransport);
+        this.webSocketMessageQueue = new WebSocketMessageQueue(capacity);
         this.authDeadlineNanos = System.nanoTime() + authTimeout.toNanos();
     }
 
     /** 构造可注入写入行为的会话替身。 */
-    public WebSocketTransport socket() { return socket; }
+    public WebSocketTransport webSocketTransport() { return webSocketTransport; }
     /** 返回握手生成的连接标识，用于定位同一会话的后续回调。 */
-    public String connectionId() { return socket.connectionId(); }
+    public String connectionId() { return webSocketTransport.connectionId(); }
     /** 返回该连接的有界队列，取批过程不得持有连接锁。 */
-    public WebSocketMessageQueue queue() { return queue; }
+    public WebSocketMessageQueue webSocketMessageQueue() { return webSocketMessageQueue; }
     /** 查看当前待发内容的快照，不移除消息。 */
-    public List<String> messageSnapshot() { return queue.snapshot(); }
+    public List<String> messageSnapshot() { return webSocketMessageQueue.snapshot(); }
     /** 首帧提交和连接关闭都会唤醒等待者，唤醒后仍需检查实际载荷。 */
     public CountDownLatch frameReady() { return frameReady; }
     /** 返回工作线程以便中断或等待退出，绑定之前为 null。 */
@@ -120,7 +120,7 @@ public final class WebSocketConnection {
 
     /** 认证响应写出后才能就绪，期间退出的房间不能再次开启队列。 */
     public synchronized boolean markReady() {
-        if (state != State.JOINED || queue.isClosed()) {
+        if (state != State.JOINED || webSocketMessageQueue.isClosed()) {
             return false;
         }
         state = State.READY;
@@ -129,7 +129,7 @@ public final class WebSocketConnection {
 
     /** 鉴权前和关闭后的消息直接丢弃。 */
     public synchronized boolean offerMessage(String payload) {
-        return state == State.READY && queue.offer(payload);
+        return state == State.READY && webSocketMessageQueue.offer(payload);
     }
 
     /** 只有首次转入终态的调用者负责释放资源。 */

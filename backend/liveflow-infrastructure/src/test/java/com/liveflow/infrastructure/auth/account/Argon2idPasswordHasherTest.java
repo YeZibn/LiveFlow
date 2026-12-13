@@ -21,18 +21,18 @@ class Argon2idPasswordHasherTest {
     /** 确认兼容既有编码参数，同一密码重复编码使用独立盐。 */
     @Test
     void encodesWithLegacyParametersAndIndependentSalts() {
-        Argon2idPasswordHasher hasher = new Argon2idPasswordHasher();
-        String first = hasher.hash("Example42!");
-        String second = hasher.hash("Example42!");
+        Argon2idPasswordHasher argon2idPasswordHasher = new Argon2idPasswordHasher();
+        String first = argon2idPasswordHasher.hash("Example42!");
+        String second = argon2idPasswordHasher.hash("Example42!");
         String[] parts = first.split("\\$");
 
         assertTrue(first.startsWith("$argon2id$v=19$m=19456,t=2,p=1$"));
         assertEquals(16, Base64.getDecoder().decode(parts[4]).length);
         assertEquals(32, Base64.getDecoder().decode(parts[5]).length);
         assertNotEquals(parts[4], second.split("\\$")[4]);
-        assertTrue(hasher.matches("Example42!", first));
-        assertTrue(hasher.matches("Example42!", second));
-        assertFalse(hasher.matches("Example42?", first));
+        assertTrue(argon2idPasswordHasher.matches("Example42!", first));
+        assertTrue(argon2idPasswordHasher.matches("Example42!", second));
+        assertFalse(argon2idPasswordHasher.matches("Example42?", first));
     }
 
     /** 检查凭证对象的字符串输出不含密码哈希。 */

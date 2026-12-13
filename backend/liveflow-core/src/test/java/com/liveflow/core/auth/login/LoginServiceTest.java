@@ -32,7 +32,7 @@ class LoginServiceTest {
     /** 当前测试装配的业务组件。 */
     private final SessionService sessionService = new SessionService(sessions);
     /** 当前测试装配的业务组件。 */
-    private final LoginService service = new LoginService(new AccountService(accounts, new TestHasher()), sessionService);
+    private final LoginService loginService = new LoginService(new AccountService(accounts, new TestHasher()), sessionService);
 
     /** 只有同时启用数据库与 Redis 配置时才装配登录服务。 */
     @Test
@@ -65,7 +65,7 @@ class LoginServiceTest {
     /** 登录后新会话可用，字符串表示不应泄露敏感字段。 */
     @Test
     void loginIssuesCurrentSessionWithoutExposingSecretsInString() {
-        LoginService.LoginResult result = service.login("Alice_01", "correct");
+        LoginService.LoginResult result = loginService.login("Alice_01", "correct");
         assertEquals(42, result.account().id());
         assertEquals(result.issuedSession().session(),
                 sessionService.authenticate(result.issuedSession().credential().value()));
@@ -76,12 +76,12 @@ class LoginServiceTest {
     /** 错误密码与不存在的账号均不得替换原有会话。 */
     @Test
     void invalidPasswordOrMissingAccountDoesNotReplaceExistingSession() {
-        SessionService.IssuedSession old = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession old = loginService.login("Alice_01", "correct").issuedSession();
         int previousWrites = sessions.writes;
         assertEquals(AccountFailure.Code.INVALID_CREDENTIALS,
-                assertThrows(AccountFailure.class, () -> service.login("Alice_01", "wrong")).code());
+                assertThrows(AccountFailure.class, () -> loginService.login("Alice_01", "wrong")).code());
         assertEquals(AccountFailure.Code.INVALID_CREDENTIALS,
-                assertThrows(AccountFailure.class, () -> service.login("alice_01", "correct")).code());
+                assertThrows(AccountFailure.class, () -> loginService.login("alice_01", "correct")).code());
         assertEquals(previousWrites, sessions.writes);
         assertEquals(old.session(), sessionService.authenticate(old.credential().value()));
     }
@@ -91,7 +91,7 @@ class LoginServiceTest {
     void accountStorageFailureDoesNotAttemptSessionWrite() {
         accounts.fail = true;
         assertEquals(AccountFailure.Code.STORAGE_UNAVAILABLE,
-                assertThrows(AccountFailure.class, () -> service.login("Alice_01", "correct")).code());
+                assertThrows(AccountFailure.class, () -> loginService.login("Alice_01", "correct")).code());
         assertEquals(0, sessions.writes);
     }
 
@@ -99,10 +99,10 @@ class LoginServiceTest {
     @Test
     void uncertainSessionWriteReturnsFailureEvenWhenStoreHasChanged() {
         // 模拟 Redis 已执行写入，但响应丢失：调用方无法取得新凭证，也不能假设旧会话仍有效。
-        SessionService.IssuedSession old = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession old = loginService.login("Alice_01", "correct").issuedSession();
         sessions.failAfterWrite = true;
         assertEquals(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE,
-                assertThrows(SessionFailure.class, () -> service.login("Alice_01", "correct")).code());
+                assertThrows(SessionFailure.class, () -> loginService.login("Alice_01", "correct")).code());
         assertNotEquals(old.session().sessionId(), sessions.current.sessionId());
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
                 assertThrows(SessionFailure.class, () -> sessionService.authenticate(old.credential().value())).code());
@@ -111,8 +111,8 @@ class LoginServiceTest {
     /** 再次登录后仅新会话仍可通过核验。 */
     @Test
     void successfulLoginReplacesOldSession() {
-        SessionService.IssuedSession old = service.login("Alice_01", "correct").issuedSession();
-        SessionService.IssuedSession current = service.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession old = loginService.login("Alice_01", "correct").issuedSession();
+        SessionService.IssuedSession current = loginService.login("Alice_01", "correct").issuedSession();
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
                 assertThrows(SessionFailure.class, () -> sessionService.authenticate(old.credential().value())).code());
         assertEquals(current.session(), sessionService.authenticate(current.credential().value()));

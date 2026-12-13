@@ -59,7 +59,7 @@ class AccountServiceTest {
     @Test
     void absentAccountStillChecksAPasswordHash() {
         AccountFailure unavailable = new AccountFailure(AccountFailure.Code.STORAGE_UNAVAILABLE);
-        UserRepository users = new UserRepository() {
+        UserRepository userRepository = new UserRepository() {
             /** 当前场景不应进入该分支，意外调用时立即使测试失败。 */
             @Override
             public UserAccount insert(Username username, String passwordHash) {
@@ -76,20 +76,20 @@ class AccountServiceTest {
                 };
             }
         };
-        RecordingHasher passwords = new RecordingHasher();
-        AccountService accounts = new AccountService(users, passwords);
+        RecordingHasher recordingHasher = new RecordingHasher();
+        AccountService accountService = new AccountService(userRepository, recordingHasher);
 
-        AccountFailure missing = assertThrows(AccountFailure.class, () -> accounts.verifyCredentials("Missing", "attempt"));
+        AccountFailure missing = assertThrows(AccountFailure.class, () -> accountService.verifyCredentials("Missing", "attempt"));
         assertEquals(AccountFailure.Code.INVALID_CREDENTIALS, missing.code());
-        assertEquals("placeholder-hash", passwords.checkedHash);
+        assertEquals("placeholder-hash", recordingHasher.checkedHash);
 
-        AccountFailure wrong = assertThrows(AccountFailure.class, () -> accounts.verifyCredentials("Alice", "attempt"));
+        AccountFailure wrong = assertThrows(AccountFailure.class, () -> accountService.verifyCredentials("Alice", "attempt"));
         assertEquals(missing.code(), wrong.code());
-        assertEquals("stored-hash", passwords.checkedHash);
+        assertEquals("stored-hash", recordingHasher.checkedHash);
 
         assertSame(unavailable, assertThrows(AccountFailure.class,
-                () -> accounts.verifyCredentials("Offline", "attempt")));
-        assertEquals(2, passwords.checks);
+                () -> accountService.verifyCredentials("Offline", "attempt")));
+        assertEquals(2, recordingHasher.checks);
     }
 
     /** 验证不合法的账号输入触发预期错误。 */

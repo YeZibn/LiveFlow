@@ -36,12 +36,12 @@ public class BroadcastConsumerConfiguration {
                     ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
                     ConsumerFactory<Object, Object> consumerFactory
             ) {
-        ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
+        ConcurrentKafkaListenerContainerFactory<Object, Object> concurrentKafkaListenerContainerFactory =
                 new ConcurrentKafkaListenerContainerFactory<>();
-        configurer.configure(factory, consumerFactory);
-        factory.setBatchListener(true);
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
-        factory.setCommonErrorHandler(new CommonLoggingErrorHandler());
-        return factory;
+        configurer.configure(concurrentKafkaListenerContainerFactory, consumerFactory);
+        concurrentKafkaListenerContainerFactory.setBatchListener(true);
+        concurrentKafkaListenerContainerFactory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
+        concurrentKafkaListenerContainerFactory.setCommonErrorHandler(new CommonLoggingErrorHandler());
+        return concurrentKafkaListenerContainerFactory;
     }
 }

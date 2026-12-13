@@ -169,14 +169,14 @@ public final class AuthRequestFilter extends OncePerRequestFilter {
             }
         }
         // 本地默认配置可能没有装配 Redis 会话仓储，此时拒绝受保护请求。
-        SessionService service = sessionServiceSupplier.get();
-        if (service == null) {
+        SessionService sessionService = sessionServiceSupplier.get();
+        if (sessionService == null) {
             error(response, 503, "AUTH_SERVICE_UNAVAILABLE");
             return null;
         }
         try {
             // 核心服务负责解析凭证、查当前会话并核对摘要和过期时间。
-            return service.authenticate(credential);
+            return sessionService.authenticate(credential);
         } catch (SessionFailure failure) {
             // 凭证缺失或失效返回 401；存储故障返回 503，不能混同为用户未登录。
             int status = 401;

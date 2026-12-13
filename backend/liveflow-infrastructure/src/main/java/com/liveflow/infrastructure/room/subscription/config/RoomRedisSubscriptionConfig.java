@@ -32,18 +32,18 @@ public class RoomRedisSubscriptionConfig {
     /**
      * 容器注册监听器最多等待 5000 毫秒。房间能否放行观众仍由 Redis 的频道确认回调决定。
      *
-     * @param connectionFactory Spring 提供的 Redis 连接工厂
+     * @param redisConnectionFactory Spring 提供的 Redis 连接工厂
      * @param dispatcher 本实例的串行消息分发线程，随容器一起销毁
      * @return 在应用生命周期内由各房间共用的频道监听容器
      */
     @Bean
     RedisMessageListenerContainer roomRedisListenerContainer(
-            RedisConnectionFactory connectionFactory,
+            RedisConnectionFactory redisConnectionFactory,
             @Qualifier("roomMessageDispatcher") ThreadPoolExecutor dispatcher) {
-        RedisMessageListenerContainer container = new RedisMessageListenerContainer();
-        container.setConnectionFactory(connectionFactory);
-        container.setTaskExecutor(dispatcher);
-        container.setMaxSubscriptionRegistrationWaitingTime(5000);
-        return container;
+        RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
+        redisMessageListenerContainer.setConnectionFactory(redisConnectionFactory);
+        redisMessageListenerContainer.setTaskExecutor(dispatcher);
+        redisMessageListenerContainer.setMaxSubscriptionRegistrationWaitingTime(5000);
+        return redisMessageListenerContainer;
     }
 }

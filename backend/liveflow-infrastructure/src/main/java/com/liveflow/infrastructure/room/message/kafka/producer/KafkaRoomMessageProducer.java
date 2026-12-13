@@ -19,19 +19,19 @@ public class KafkaRoomMessageProducer implements RoomMessageProducer {
     /** 向 Kafka 提交消息并获取异步确认。 */
     private final KafkaTemplate<String, String> kafkaTemplate;
     /** 负责业务消息和传输载荷之间的转换。 */
-    private final RoomMessageCodec codec;
+    private final RoomMessageCodec roomMessageCodec;
     /** 广播组和历史组独立消费的受理主题。 */
     private final String acceptedTopic;
 
     /**
      * @param kafkaTemplate Spring Boot 装配的 Kafka 生产者模板
-     * @param codec 生产和消费共用的弹幕编解码器
+     * @param roomMessageCodec 生产和消费共用的弹幕编解码器
      * @param acceptedTopic 已创建的弹幕主题名称
      */
-    public KafkaRoomMessageProducer(KafkaTemplate<String, String> kafkaTemplate, RoomMessageCodec codec,
+    public KafkaRoomMessageProducer(KafkaTemplate<String, String> kafkaTemplate, RoomMessageCodec roomMessageCodec,
             @Value("${liveflow.room.message.kafka.accepted-topic}") String acceptedTopic) {
         this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "Kafka 模板不能为空");
-        this.codec = Objects.requireNonNull(codec, "弹幕编解码器不能为空");
+        this.roomMessageCodec = Objects.requireNonNull(roomMessageCodec, "弹幕编解码器不能为空");
         if (acceptedTopic == null || acceptedTopic.isBlank()) {
             throw new IllegalArgumentException("弹幕 Kafka 主题不能为空");
         }
@@ -53,7 +53,7 @@ public class KafkaRoomMessageProducer implements RoomMessageProducer {
         String payload;
         try {
             roomId = roomMessage.roomId().toString();
-            payload = codec.encode(roomMessage);
+            payload = roomMessageCodec.encode(roomMessage);
         } catch (RuntimeException failure) {
             // 尚未调用 KafkaTemplate.send，可以确认此处没有发出本次消息。
             return CompletableFuture.failedFuture(new RoomMessagePublishException(

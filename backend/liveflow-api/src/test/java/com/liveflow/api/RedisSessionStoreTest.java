@@ -31,8 +31,8 @@ class RedisSessionStoreTest {
     void replacesAndRevokesOnlyTheMatchingSession() {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("redis").web(WebApplicationType.NONE).run()) {
-            SessionRepository store = context.getBean(SessionRepository.class);
-            StringRedisTemplate redis = context.getBean(StringRedisTemplate.class);
+            SessionRepository sessionRepository = context.getBean(SessionRepository.class);
+            StringRedisTemplate stringRedisTemplate = context.getBean(StringRedisTemplate.class);
             long userId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
             String key = "liveflow:auth:session:v3:" + userId;
             Instant deadline = Instant.ofEpochMilli(Instant.now().plusSeconds(60).toEpochMilli());
@@ -40,35 +40,35 @@ class RedisSessionStoreTest {
             LoginSession second = new LoginSession(userId, UUID.randomUUID(), "hash-b", "token-b", deadline);
 
             try {
-                assertNull(store.findCurrent(userId));
-                store.replace(first);
-                assertEquals(first, store.findCurrent(userId));
+                assertNull(sessionRepository.findCurrent(userId));
+                sessionRepository.replace(first);
+                assertEquals(first, sessionRepository.findCurrent(userId));
                 // 读取当前会话不应延长 Redis 的剩余有效期。
-                Long ttlBefore = redis.getExpire(key);
-                store.findCurrent(userId);
-                assertTrue(redis.getExpire(key) <= ttlBefore);
+                Long ttlBefore = stringRedisTemplate.getExpire(key);
+                sessionRepository.findCurrent(userId);
+                assertTrue(stringRedisTemplate.getExpire(key) <= ttlBefore);
 
                 // 第二次登录替换会话后，旧会话和错误摘要均不能撤销新会话。
-                store.replace(second);
-                assertEquals(second, store.findCurrent(userId));
-                assertFalse(store.revokeIfCurrent(userId, first.sessionId(), first.credentialHash()));
-                assertFalse(store.revokeIfCurrent(userId, second.sessionId(), first.credentialHash()));
-                assertEquals(second, store.findCurrent(userId));
+                sessionRepository.replace(second);
+                assertEquals(second, sessionRepository.findCurrent(userId));
+                assertFalse(sessionRepository.revokeIfCurrent(userId, first.sessionId(), first.credentialHash()));
+                assertFalse(sessionRepository.revokeIfCurrent(userId, second.sessionId(), first.credentialHash()));
+                assertEquals(second, sessionRepository.findCurrent(userId));
 
                 // 已到期的写入被拒绝，并保留已有的有效会话。
                 LoginSession expired = new LoginSession(userId, UUID.randomUUID(), "expired", "expired",
                         Instant.now().minusSeconds(1));
-                assertThrows(SessionStorageException.class, () -> store.replace(expired));
-                assertEquals(second, store.findCurrent(userId));
+                assertThrows(SessionStorageException.class, () -> sessionRepository.replace(expired));
+                assertEquals(second, sessionRepository.findCurrent(userId));
 
-                assertTrue(store.revokeIfCurrent(userId, second.sessionId(), second.credentialHash()));
-                assertFalse(store.revokeIfCurrent(userId, second.sessionId(), second.credentialHash()));
+                assertTrue(sessionRepository.revokeIfCurrent(userId, second.sessionId(), second.credentialHash()));
+                assertFalse(sessionRepository.revokeIfCurrent(userId, second.sessionId(), second.credentialHash()));
                 // 部分字段缺失属于异常数据，不能按不存在处理。
-                redis.opsForHash().put(key, "sessionId", UUID.randomUUID().toString());
-                redis.expire(key, Duration.ofSeconds(30));
-                assertThrows(SessionStorageException.class, () -> store.findCurrent(userId));
+                stringRedisTemplate.opsForHash().put(key, "sessionId", UUID.randomUUID().toString());
+                stringRedisTemplate.expire(key, Duration.ofSeconds(30));
+                assertThrows(SessionStorageException.class, () -> sessionRepository.findCurrent(userId));
             } finally {
-                redis.delete(key);
+                stringRedisTemplate.delete(key);
             }
         }
     }

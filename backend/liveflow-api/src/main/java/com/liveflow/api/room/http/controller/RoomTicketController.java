@@ -38,16 +38,16 @@ import org.springframework.web.bind.annotation.RestController;
 public class RoomTicketController {
 
     /** 签发和兑换房间 Ticket 的业务服务。 */
-    private final RoomTicketService ticketService;
+    private final RoomTicketService roomTicketService;
 
     /**
      * 创建房间 Ticket Controller。
      *
-     * @param ticketService 房间 Ticket 服务
+     * @param roomTicketService 房间 Ticket 服务
      */
-    public RoomTicketController(RoomTicketService ticketService) {
-        this.ticketService = Objects.requireNonNull(
-                ticketService,
+    public RoomTicketController(RoomTicketService roomTicketService) {
+        this.roomTicketService = Objects.requireNonNull(
+                roomTicketService,
                 "Ticket 服务不能为空"
         );
     }
@@ -93,7 +93,7 @@ public class RoomTicketController {
          * Service 会检查房间并保存 Ticket 绑定。
          */
         RoomTicketService.IssuedRoomTicket issued =
-                ticketService.issue(session, parsedRoomId);
+                roomTicketService.issue(session, parsedRoomId);
 
         RoomTicketResponse response = RoomTicketResponse.from(issued);
 

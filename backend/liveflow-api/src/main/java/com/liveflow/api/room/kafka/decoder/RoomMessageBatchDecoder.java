@@ -16,11 +16,11 @@ public class RoomMessageBatchDecoder {
     /** 记录故障和定位信息，避免输出凭证及消息正文。 */
     private static final Logger log = LoggerFactory.getLogger(RoomMessageBatchDecoder.class);
     /** 负责业务消息和传输载荷之间的转换。 */
-    private final RoomMessageCodec codec;
+    private final RoomMessageCodec roomMessageCodec;
 
-    /** @param codec 与生产者共享的单条弹幕编解码契约 */
-    public RoomMessageBatchDecoder(RoomMessageCodec codec) {
-        this.codec = codec;
+    /** @param roomMessageCodec 与生产者共享的单条弹幕编解码契约 */
+    public RoomMessageBatchDecoder(RoomMessageCodec roomMessageCodec) {
+        this.roomMessageCodec = roomMessageCodec;
     }
 
     /**
@@ -34,7 +34,7 @@ public class RoomMessageBatchDecoder {
         DecodedBatch batch = new DecodedBatch();
         for (ConsumerRecord<String, String> record : records) {
             try {
-                RoomMessage message = codec.decode(record.value());
+                RoomMessage message = roomMessageCodec.decode(record.value());
                 batch.add(record, message);
             } catch (InvalidRoomMessageException failure) {
                 log.warn("跳过无效弹幕，topic={}, partition={}, offset={}, reason={}",

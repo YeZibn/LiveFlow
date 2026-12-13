@@ -23,17 +23,17 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
     /** 记录故障和定位信息，避免输出凭证及消息正文。 */
     private static final Logger log = LoggerFactory.getLogger(SpringWebSocketTransport.class);
     /** 当前握手建立的 Spring 会话。 */
-    private final WebSocketSession session;
+    private final WebSocketSession webSocketSession;
     /** 复用应用配置的 JSON 映射器，保持协议字段编码一致。 */
-    private final JsonMapper json;
+    private final JsonMapper jsonMapper;
     /** 复用严格解析配置，拒绝重复字段与尾随内容。 */
-    private final ObjectReader reader;
+    private final ObjectReader objectReader;
 
     /** 每条连接独立绑定一个会话，首帧和弹幕都拒绝重复字段及尾随内容。 */
-    public SpringWebSocketTransport(WebSocketSession session, JsonMapper json) {
-        this.session = session;
-        this.json = json;
-        this.reader = json.readerFor(JsonNode.class)
+    public SpringWebSocketTransport(WebSocketSession webSocketSession, JsonMapper jsonMapper) {
+        this.webSocketSession = webSocketSession;
+        this.jsonMapper = jsonMapper;
+        this.objectReader = jsonMapper.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
@@ -41,28 +41,28 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
     /** 返回握手生成的连接标识，用于定位同一会话的后续回调。 */
     @Override
     public String connectionId() {
-        return session.getId();
+        return webSocketSession.getId();
     }
 
     /** 查询当前传输状态。检查后对端仍可能断开，发送方仍需处理写入失败。 */
     @Override
     public boolean isOpen() {
-        return session.isOpen();
+        return webSocketSession.isOpen();
     }
 
     /** 同步写出绑定房间的认证确认。写入失败时连接不得进入就绪状态。 */
     @Override
     public void sendAuthenticated(UUID roomId) throws IOException {
         String response = "{\"type\":\"authenticated\",\"roomId\":\"" + roomId + "\"}";
-        session.sendMessage(new TextMessage(response));
+        webSocketSession.sendMessage(new TextMessage(response));
     }
 
     /** 保持批内顺序，仅发送包含有效弹幕的文本帧。 */
     @Override
     public void sendMessages(List<String> batch) throws IOException {
         String payload = buildFrame(batch);
-        if (payload != null && session.isOpen()) {
-            session.sendMessage(new TextMessage(payload));
+        if (payload != null && webSocketSession.isOpen()) {
+            webSocketSession.sendMessage(new TextMessage(payload));
         }
     }
 
@@ -77,8 +77,8 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
             case SERVICE_OVERLOAD -> CloseStatus.SERVICE_OVERLOAD;
         };
         try {
-            if (session.isOpen()) {
-                session.close(status);
+            if (webSocketSession.isOpen()) {
+                webSocketSession.close(status);
             }
         } catch (IOException | RuntimeException failure) {
             log.debug("关闭连接 {} 时通道不可用", connectionId(), failure);
@@ -96,7 +96,7 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
     public String readTicket(String payload) {
         JsonNode input;
         try {
-            input = reader.readValue(payload);
+            input = objectReader.readValue(payload);
         } catch (JacksonException invalid) {
             throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
         }
@@ -122,12 +122,12 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
      * @return 合并后的文本消息，整批都无效时返回 null
      */
     private String buildFrame(List<String> batch) {
-        ObjectNode frame = json.createObjectNode();
+        ObjectNode frame = jsonMapper.createObjectNode();
         frame.put("type", "messages");
         ArrayNode messages = frame.putArray("messages");
         for (String payload : batch) {
             try {
-                JsonNode message = reader.readValue(payload);
+                JsonNode message = objectReader.readValue(payload);
                 if (message == null || !message.isObject()) {
                     log.warn("跳过非对象格式的 WebSocket 弹幕");
                     continue;
@@ -140,6 +140,6 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
         if (messages.isEmpty()) {
             return null;
         }
-        return json.writeValueAsString(frame);
+        return jsonMapper.writeValueAsString(frame);
     }
 }

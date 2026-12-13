@@ -12,31 +12,31 @@ import org.junit.jupiter.api.Test;
 /** 验证房间用例在调用仓储前校验并规范化输入。 */
 class RoomServiceTest {
     /** 测试房间的本地存储。 */
-    private final MemoryRooms rooms = new MemoryRooms();
+    private final MemoryRooms memoryRooms = new MemoryRooms();
     /** 当前测试装配的业务组件。 */
-    private final RoomService service = new RoomService(rooms);
+    private final RoomService roomService = new RoomService(memoryRooms);
 
     /** 保存前规范化标题并生成独立房间标识。 */
     @Test
     void createsRoomWithNormalizedTitleAndGeneratedUuid() {
-        Room room = service.create(42, "  游戏直播  ");
+        Room room = roomService.create(42, "  游戏直播  ");
         assertEquals(42, room.ownerUserId());
         assertEquals("游戏直播", room.title());
         assertEquals(4, room.roomId().version());
-        assertEquals(room, service.findByRoomId(room.roomId()));
-        assertNull(service.findByRoomId(UUID.randomUUID()));
+        assertEquals(room, roomService.findByRoomId(room.roomId()));
+        assertNull(roomService.findByRoomId(UUID.randomUUID()));
     }
 
     /** 非法输入不写库，真实仓储错误向调用方传递。 */
     @Test
     void rejectsInvalidInputBeforeWritingAndPropagatesRepositoryFailure() {
         assertEquals(RoomFailure.Code.INVALID_TITLE,
-                assertThrows(RoomFailure.class, () -> service.create(42, "  ")).code());
-        assertThrows(IllegalArgumentException.class, () -> service.create(0, "标题"));
-        assertEquals(0, rooms.writes);
-        rooms.fail = true;
+                assertThrows(RoomFailure.class, () -> roomService.create(42, "  ")).code());
+        assertThrows(IllegalArgumentException.class, () -> roomService.create(0, "标题"));
+        assertEquals(0, memoryRooms.writes);
+        memoryRooms.fail = true;
         assertEquals(RoomFailure.Code.ROOM_ALREADY_EXISTS,
-                assertThrows(RoomFailure.class, () -> service.create(42, "标题")).code());
+                assertThrows(RoomFailure.class, () -> roomService.create(42, "标题")).code());
     }
 
     /** 用内存替身验证编排，数据库唯一约束由 MySQL 集成测试验证。 */

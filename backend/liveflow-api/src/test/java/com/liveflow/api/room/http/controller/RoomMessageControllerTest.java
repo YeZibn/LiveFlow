@@ -37,38 +37,38 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 /** 验证弹幕入口与已有认证过滤器、房间查询和正文校验的衔接。 */
 class RoomMessageControllerTest {
     /** 供测试读写和核对的会话或业务状态。 */
-    private final MemorySessions sessionStore = new MemorySessions();
+    private final MemorySessions memorySessions = new MemorySessions();
     /** 供测试读写和核对的会话或业务状态。 */
-    private final SessionService sessions = new SessionService(sessionStore);
+    private final SessionService sessionService = new SessionService(memorySessions);
     /** 测试房间的本地存储。 */
-    private final MemoryRooms roomStore = new MemoryRooms();
+    private final MemoryRooms memoryRooms = new MemoryRooms();
     /** 控制测试中的额度申请结果。 */
-    private final MemoryRateLimits rateLimits = new MemoryRateLimits();
+    private final MemoryRateLimits memoryRateLimits = new MemoryRateLimits();
     /** 模拟各房间序号分配。 */
-    private final MemorySequences sequences = new MemorySequences();
+    private final MemorySequences memorySequences = new MemorySequences();
     /** 供断言观察的发布端。 */
-    private final FakePublisher publisher = new FakePublisher();
+    private final FakePublisher fakePublisher = new FakePublisher();
     /** 用于核对消息处理结果的测试对象。 */
-    private final RoomMessageService messages = new RoomMessageService(new RoomService(roomStore), rateLimits, sequences, publisher);
+    private final RoomMessageService roomMessageService = new RoomMessageService(new RoomService(memoryRooms), memoryRateLimits, memorySequences, fakePublisher);
     /** 模拟 HTTP 请求并断言状态码和响应体。 */
-    private final MockMvc mvc = MockMvcBuilders.standaloneSetup(new RoomMessageController(messages))
-            .addFilters(new AuthRequestFilter(() -> sessions, "__Host-lf_session")).build();
+    private final MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new RoomMessageController(roomMessageService))
+            .addFilters(new AuthRequestFilter(() -> sessionService, "__Host-lf_session")).build();
 
     /** 身份与内容检查通过后才能创建弹幕。 */
     @Test
     void authenticatesAndValidatesBeforeCreatingMessage() throws Exception {
         UUID roomId = UUID.randomUUID();
         String path = "/api/v1/rooms/" + roomId + "/messages";
-        assertEquals(401, mvc.perform(post(path).servletPath(path).contentType("application/json")
+        assertEquals(401, mockMvc.perform(post(path).servletPath(path).contentType("application/json")
                 .content("{\"content\":\"hello\"}")).andReturn().getResponse().getStatus());
-        SessionService.IssuedSession issued = sessions.issue(42);
+        SessionService.IssuedSession issued = sessionService.issue(42);
         Cookie cookie = new Cookie("__Host-lf_session", issued.credential().value());
-        assertEquals(403, mvc.perform(post(path).servletPath(path).cookie(cookie)
+        assertEquals(403, mockMvc.perform(post(path).servletPath(path).cookie(cookie)
                 .header("X-Session-Id", issued.session().sessionId().toString())
                 .contentType("application/json").content("{\"content\":\"hello\"}"))
                 .andReturn().getResponse().getStatus());
         assertEquals(404, send(path, issued, cookie, "hello").getStatus());
-        roomStore.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
+        memoryRooms.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
         MockHttpServletResponse response = send(path, issued, cookie, "hello");
         assertEquals(202, response.getStatus());
         assertEquals("no-store", response.getHeader("Cache-Control"));
@@ -76,16 +76,16 @@ class RoomMessageControllerTest {
         assertTrue(response.getContentAsString().contains("\"messageId\":"));
         assertTrue(response.getContentAsString().contains("\"roomSeq\":\"1\""));
         assertEquals(429, send(path, issued, cookie, "hello").getStatus());
-        assertEquals(1L, sequences.values.get(roomId));
+        assertEquals(1L, memorySequences.values.get(roomId));
         assertEquals(400, send(path, issued, cookie, " ").getStatus());
         assertEquals(400, send(path, issued, cookie, "x".repeat(101)).getStatus());
-        rateLimits.users.clear();
+        memoryRateLimits.users.clear();
         assertEquals(202, send(path, issued, cookie, "😀".repeat(100)).getStatus());
         String invalidPath = "/api/v1/rooms/not-a-uuid/messages";
         assertEquals(400, send(invalidPath, issued, cookie, "hello").getStatus());
-        rateLimits.users.clear();
+        memoryRateLimits.users.clear();
         Instant beforeSubmit = Instant.now();
-        RoomMessage message = messages.submit(roomId, issued.session().userId(), "  hello  ").join();
+        RoomMessage message = roomMessageService.submit(roomId, issued.session().userId(), "  hello  ").join();
         Instant afterSubmit = Instant.now();
         assertEquals(42, message.senderId());
         assertEquals("hello", message.content());
@@ -93,8 +93,8 @@ class RoomMessageControllerTest {
         assertFalse(message.createdAt().isBefore(beforeSubmit));
         assertFalse(message.createdAt().isAfter(afterSubmit));
         assertEquals(3, message.roomSeq());
-        rateLimits.users.clear();
-        assertNotEquals(message.messageId(), messages.submit(roomId, 42, "hello").join().messageId());
+        memoryRateLimits.users.clear();
+        assertNotEquals(message.messageId(), roomMessageService.submit(roomId, 42, "hello").join().messageId());
     }
 
     /** 切换房间不能绕过账号冷却，限流存储异常时拒绝发送。 */
@@ -102,17 +102,17 @@ class RoomMessageControllerTest {
     void cooldownIsAccountWideAndStorageFailureIsUnavailable() throws Exception {
         UUID firstRoom = UUID.randomUUID();
         UUID secondRoom = UUID.randomUUID();
-        SessionService.IssuedSession issued = sessions.issue(42);
+        SessionService.IssuedSession issued = sessionService.issue(42);
         Cookie cookie = new Cookie("__Host-lf_session", issued.credential().value());
-        roomStore.current = new Room(1, firstRoom, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
+        memoryRooms.current = new Room(1, firstRoom, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
         String firstPath = "/api/v1/rooms/" + firstRoom + "/messages";
         assertEquals(400, send(firstPath, issued, cookie, " ").getStatus());
-        assertTrue(rateLimits.users.isEmpty());
+        assertTrue(memoryRateLimits.users.isEmpty());
         assertEquals(202, send(firstPath, issued, cookie, "hello").getStatus());
-        roomStore.current = new Room(2, secondRoom, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
+        memoryRooms.current = new Room(2, secondRoom, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
         String secondPath = "/api/v1/rooms/" + secondRoom + "/messages";
         assertEquals(429, send(secondPath, issued, cookie, "hello").getStatus());
-        rateLimits.unavailable = true;
+        memoryRateLimits.unavailable = true;
         assertEquals(503, send(secondPath, issued, cookie, "hello").getStatus());
     }
 
@@ -120,43 +120,43 @@ class RoomMessageControllerTest {
     @Test
     void sequenceFailureReturnsUnavailableAndKeepsCooldown() throws Exception {
         UUID roomId = UUID.randomUUID();
-        roomStore.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
-        SessionService.IssuedSession issued = sessions.issue(42);
+        memoryRooms.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
+        SessionService.IssuedSession issued = sessionService.issue(42);
         Cookie cookie = new Cookie("__Host-lf_session", issued.credential().value());
         String path = "/api/v1/rooms/" + roomId + "/messages";
-        sequences.unavailable = true;
+        memorySequences.unavailable = true;
         assertEquals(503, send(path, issued, cookie, "hello").getStatus());
-        sequences.unavailable = false;
+        memorySequences.unavailable = false;
         assertEquals(429, send(path, issued, cookie, "hello").getStatus());
-        assertTrue(sequences.values.isEmpty());
+        assertTrue(memorySequences.values.isEmpty());
     }
 
     /** 检查响应等待 Kafka 确认，并区分未发送与结果未知。 */
     @Test
     void waitsForBrokerConfirmationAndDistinguishesFailures() throws Exception {
         UUID roomId = UUID.randomUUID();
-        roomStore.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
-        SessionService.IssuedSession issued = sessions.issue(42);
+        memoryRooms.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
+        SessionService.IssuedSession issued = sessionService.issue(42);
         Cookie cookie = new Cookie("__Host-lf_session", issued.credential().value());
         String path = "/api/v1/rooms/" + roomId + "/messages";
-        publisher.confirmation = new CompletableFuture<>();
-        MvcResult pending = mvc.perform(post(path).servletPath(path).cookie(cookie)
+        fakePublisher.confirmation = new CompletableFuture<>();
+        MvcResult pending = mockMvc.perform(post(path).servletPath(path).cookie(cookie)
                 .header("X-Session-Id", issued.session().sessionId().toString())
                 .header("X-CSRF-TOKEN", issued.session().csrfToken()).contentType("application/json")
                 .content("{\"content\":\"hello\"}")).andReturn();
         assertTrue(pending.getRequest().isAsyncStarted());
-        assertFalse(publisher.confirmation.isDone());
-        publisher.confirmation.complete(null);
-        assertEquals(202, mvc.perform(asyncDispatch(pending)).andReturn().getResponse().getStatus());
+        assertFalse(fakePublisher.confirmation.isDone());
+        fakePublisher.confirmation.complete(null);
+        assertEquals(202, mockMvc.perform(asyncDispatch(pending)).andReturn().getResponse().getStatus());
 
-        rateLimits.users.clear();
-        publisher.confirmation = CompletableFuture.failedFuture(new RoomMessagePublishException(
+        memoryRateLimits.users.clear();
+        fakePublisher.confirmation = CompletableFuture.failedFuture(new RoomMessagePublishException(
                 RoomMessagePublishException.Code.NOT_SENT, "未发出", null));
         MockHttpServletResponse notSent = send(path, issued, cookie, "hello");
         assertEquals(503, notSent.getStatus());
         assertTrue(notSent.getContentAsString().contains("ROOM_MESSAGE_NOT_SENT"));
-        rateLimits.users.clear();
-        publisher.confirmation = CompletableFuture.failedFuture(new RoomMessagePublishException(
+        memoryRateLimits.users.clear();
+        fakePublisher.confirmation = CompletableFuture.failedFuture(new RoomMessagePublishException(
                 RoomMessagePublishException.Code.UNKNOWN, "未知", null));
         MockHttpServletResponse unknown = send(path, issued, cookie, "hello");
         assertEquals(503, unknown.getStatus());
@@ -167,32 +167,32 @@ class RoomMessageControllerTest {
     @Test
     void httpTimeoutDoesNotCancelPendingPublish() throws Exception {
         UUID roomId = UUID.randomUUID();
-        roomStore.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
-        SessionService.IssuedSession issued = sessions.issue(42);
+        memoryRooms.current = new Room(1, roomId, 42, "房间", Instant.parse("2026-01-01T00:00:00Z"));
+        SessionService.IssuedSession issued = sessionService.issue(42);
         Cookie cookie = new Cookie("__Host-lf_session", issued.credential().value());
         String path = "/api/v1/rooms/" + roomId + "/messages";
-        publisher.confirmation = new CompletableFuture<>();
-        MvcResult pending = mvc.perform(post(path).servletPath(path).cookie(cookie)
+        fakePublisher.confirmation = new CompletableFuture<>();
+        MvcResult pending = mockMvc.perform(post(path).servletPath(path).cookie(cookie)
                 .header("X-Session-Id", issued.session().sessionId().toString())
                 .header("X-CSRF-TOKEN", issued.session().csrfToken()).contentType("application/json")
                 .content("{\"content\":\"hello\"}")).andReturn();
         pending.getAsyncResult(5000);
-        MockHttpServletResponse response = mvc.perform(asyncDispatch(pending)).andReturn().getResponse();
+        MockHttpServletResponse response = mockMvc.perform(asyncDispatch(pending)).andReturn().getResponse();
         assertEquals(503, response.getStatus());
         assertTrue(response.getContentAsString().contains("ROOM_MESSAGE_SUBMISSION_UNKNOWN"));
-        assertFalse(publisher.confirmation.isDone());
-        assertTrue(publisher.confirmation.complete(null));
+        assertFalse(fakePublisher.confirmation.isDone());
+        assertTrue(fakePublisher.confirmation.complete(null));
     }
 
     /** 触发测试消息发送，供后续断言检查实际结果。 */
     private MockHttpServletResponse send(String path, SessionService.IssuedSession issued, Cookie cookie,
             String content) throws Exception {
-        MvcResult result = mvc.perform(post(path).servletPath(path).cookie(cookie)
+        MvcResult result = mockMvc.perform(post(path).servletPath(path).cookie(cookie)
                 .header("X-Session-Id", issued.session().sessionId().toString())
                 .header("X-CSRF-TOKEN", issued.session().csrfToken()).contentType("application/json")
                 .content("{\"content\":\"" + content + "\"}")).andReturn();
         if (result.getRequest().isAsyncStarted()) {
-            return mvc.perform(asyncDispatch(result)).andReturn().getResponse();
+            return mockMvc.perform(asyncDispatch(result)).andReturn().getResponse();
         }
         return result.getResponse();
     }

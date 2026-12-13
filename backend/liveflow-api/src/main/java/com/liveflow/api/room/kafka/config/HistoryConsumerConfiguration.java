@@ -31,11 +31,11 @@ public class HistoryConsumerConfiguration {
     @Bean
     public ConcurrentKafkaListenerContainerFactory<Object, Object> roomMessageHistoryKafkaListenerContainerFactory(
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer, ConsumerFactory<Object, Object> consumerFactory) {
-        ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
-        configurer.configure(factory, consumerFactory);
-        factory.setBatchListener(true);
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
-        factory.getContainerProperties().setSyncCommits(true);
+        ConcurrentKafkaListenerContainerFactory<Object, Object> concurrentKafkaListenerContainerFactory = new ConcurrentKafkaListenerContainerFactory<>();
+        configurer.configure(concurrentKafkaListenerContainerFactory, consumerFactory);
+        concurrentKafkaListenerContainerFactory.setBatchListener(true);
+        concurrentKafkaListenerContainerFactory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        concurrentKafkaListenerContainerFactory.getContainerProperties().setSyncCommits(true);
 
         // recoverer 返回表示按当前约定跳过；不打印原始消息正文。
         DefaultErrorHandler errorHandler = new DefaultErrorHandler((ConsumerRecord<?, ?> consumerRecord, Exception failure) -> {
@@ -47,7 +47,7 @@ public class HistoryConsumerConfiguration {
         errorHandler.setClassifications(Map.of(Exception.class, true), true);
         // MANUAL_IMMEDIATE 下，重试耗尽且恢复处理正常返回后提交该记录的位点。
         errorHandler.setCommitRecovered(true);
-        factory.setCommonErrorHandler(errorHandler);
-        return factory;
+        concurrentKafkaListenerContainerFactory.setCommonErrorHandler(errorHandler);
+        return concurrentKafkaListenerContainerFactory;
     }
 }

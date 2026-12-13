@@ -27,18 +27,18 @@ class SessionServiceTest {
     /** 固定测试时刻，避免会话到期断言依赖实际时间。 */
     private static final Instant NOW = Instant.parse("2026-12-09T12:00:00Z");
     /** 供测试控制读写结果的存储替身。 */
-    private final MemoryStore store = new MemoryStore();
+    private final MemoryStore memoryStore = new MemoryStore();
     /** 当前测试装配的业务组件。 */
-    private final SessionService service = new SessionService(store, Clock.fixed(NOW, ZoneOffset.UTC));
+    private final SessionService sessionService = new SessionService(memoryStore, Clock.fixed(NOW, ZoneOffset.UTC));
 
     /** 新签发的完整凭证可定位并验证当前会话。 */
     @Test
     void issuesAndAuthenticatesCurrentSession() {
-        SessionService.IssuedSession issued = service.issue(42);
+        SessionService.IssuedSession issued = sessionService.issue(42);
         assertEquals(NOW.plus(Duration.ofDays(7)), issued.session().expiresAt());
         assertEquals(issued.credential().digest(), issued.session().credentialHash());
         assertEquals(43, issued.session().csrfToken().length());
-        assertEquals(issued.session(), service.authenticate(issued.credential().value()));
+        assertEquals(issued.session(), sessionService.authenticate(issued.credential().value()));
         assertFalse(issued.toString().contains(issued.credential().value()));
         assertFalse(issued.toString().contains(issued.session().csrfToken()));
     }
@@ -46,49 +46,49 @@ class SessionServiceTest {
     /** 新登录同时替换凭证和 CSRF 令牌。 */
     @Test
     void newLoginReplacesOldCredentialAndGeneratesIndependentToken() {
-        SessionService.IssuedSession first = service.issue(42);
-        SessionService.IssuedSession second = service.issue(42);
+        SessionService.IssuedSession first = sessionService.issue(42);
+        SessionService.IssuedSession second = sessionService.issue(42);
         assertNotEquals(first.session().csrfToken(), second.session().csrfToken());
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
-                assertThrows(SessionFailure.class, () -> service.authenticate(first.credential().value())).code());
-        assertEquals(second.session(), service.authenticate(second.credential().value()));
+                assertThrows(SessionFailure.class, () -> sessionService.authenticate(first.credential().value())).code());
+        assertEquals(second.session(), sessionService.authenticate(second.credential().value()));
     }
 
     /** 拒绝缺失、格式异常及过期的凭证。 */
     @Test
     void handlesMissingMalformedAndExpiredCredentials() {
         assertEquals(SessionFailure.Code.AUTH_REQUIRED,
-                assertThrows(SessionFailure.class, () -> service.authenticate(null)).code());
+                assertThrows(SessionFailure.class, () -> sessionService.authenticate(null)).code());
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
-                assertThrows(SessionFailure.class, () -> service.authenticate("bad")).code());
-        SessionService.IssuedSession issued = service.issue(42);
-        SessionService expired = new SessionService(store, Clock.fixed(issued.session().expiresAt(), ZoneOffset.UTC));
+                assertThrows(SessionFailure.class, () -> sessionService.authenticate("bad")).code());
+        SessionService.IssuedSession issued = sessionService.issue(42);
+        SessionService expiredSessionService = new SessionService(memoryStore, Clock.fixed(issued.session().expiresAt(), ZoneOffset.UTC));
         assertEquals(SessionFailure.Code.AUTH_SESSION_INACTIVE,
-                assertThrows(SessionFailure.class, () -> expired.authenticate(issued.credential().value())).code());
+                assertThrows(SessionFailure.class, () -> expiredSessionService.authenticate(issued.credential().value())).code());
     }
 
     /** 无法确认会话写入时不得返回可用登录结果。 */
     @Test
     void storageFailureDoesNotReturnAUsableIssuedResult() {
-        store.fail = true;
+        memoryStore.fail = true;
         assertEquals(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE,
-                assertThrows(SessionFailure.class, () -> service.issue(42)).code());
+                assertThrows(SessionFailure.class, () -> sessionService.issue(42)).code());
         assertEquals(SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE,
                 assertThrows(SessionFailure.class,
-                        () -> service.authenticate(SessionCredential.issue(42).value())).code());
+                        () -> sessionService.authenticate(SessionCredential.issue(42).value())).code());
     }
 
     /** 模拟验证后撤销前发生新登录，旧请求不能误删新会话。 */
     @Test
     void logoutDoesNotDeleteAReplacementBetweenAuthenticationAndRevoke() {
-        SessionService.IssuedSession first = service.issue(42);
+        SessionService.IssuedSession first = sessionService.issue(42);
         SessionCredential replacement = SessionCredential.issue(42);
-        store.replaceBeforeRevoke = new LoginSession(42, UUID.randomUUID(), replacement.digest(),
+        memoryStore.replaceBeforeRevoke = new LoginSession(42, UUID.randomUUID(), replacement.digest(),
                 "new-token", NOW.plus(Duration.ofDays(7)));
-        assertFalse(service.logout(first.credential().value()));
-        assertEquals(store.replaceBeforeRevoke, service.authenticate(replacement.value()));
-        assertTrue(service.logout(replacement.value()));
-        assertNull(store.findCurrent(42));
+        assertFalse(sessionService.logout(first.credential().value()));
+        assertEquals(memoryStore.replaceBeforeRevoke, sessionService.authenticate(replacement.value()));
+        assertTrue(sessionService.logout(replacement.value()));
+        assertNull(memoryStore.findCurrent(42));
     }
 
     /** 模拟共享存储，允许在核验与条件删除之间插入另一次登录。 */

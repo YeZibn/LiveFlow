@@ -59,22 +59,22 @@ class RoomMessageBroadcastConsumerIntegrationTest {
                     .run("--liveflow.room.message.kafka.accepted-topic=" + topic,
                             "--liveflow.room.message.kafka.broadcast.group-id=" + group,
                             "--spring.kafka.bootstrap-servers=" + bootstrap)) {
-                KafkaTemplate<String, String> kafka = context.getBean(KafkaTemplate.class);
-                JsonMapper json = context.getBean(JsonMapper.class);
+                KafkaTemplate<String, String> kafkaTemplate = context.getBean(KafkaTemplate.class);
+                JsonMapper jsonMapper = context.getBean(JsonMapper.class);
                 PublishProbe probe = context.getBean(PublishProbe.class);
                 TopicPartition partition = new TopicPartition(topic, 0);
                 KafkaListenerEndpointRegistry registry = context.getBean(KafkaListenerEndpointRegistry.class);
                 waitForAssignment(registry, partition);
 
-                RedisMessageListenerContainer listener = new RedisMessageListenerContainer();
-                listener.setConnectionFactory(context.getBean(RedisConnectionFactory.class));
-                listener.afterPropertiesSet();
-                listener.start();
+                RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
+                redisMessageListenerContainer.setConnectionFactory(context.getBean(RedisConnectionFactory.class));
+                redisMessageListenerContainer.afterPropertiesSet();
+                redisMessageListenerContainer.start();
                 Receiver receiver = new Receiver();
                 try {
-                    listener.addMessageListener(receiver, new ChannelTopic("liveflow:room:messages:" + roomId));
+                    redisMessageListenerContainer.addMessageListener(receiver, new ChannelTopic("liveflow:room:messages:" + roomId));
                     assertTrue(receiver.subscribed.await(5, TimeUnit.SECONDS));
-                    send(kafka, topic, roomId, message(json, roomId, 1, "失败批次"));
+                    send(kafkaTemplate, topic, roomId, message(jsonMapper, roomId, 1, "失败批次"));
                     // 发布线程停在第一次 Pipeline 调用之前。此时独立查询 Broker，排除事后提交。
                     assertTrue(probe.entered.await(10, TimeUnit.SECONDS));
                     OffsetAndMetadata committed = admin.listConsumerGroupOffsets(group)
@@ -83,14 +83,14 @@ class RoomMessageBroadcastConsumerIntegrationTest {
                     assertEquals(1, committed.offset());
                     probe.proceed.countDown();
                     assertTrue(probe.failed.await(10, TimeUnit.SECONDS), "首次 Redis 发布必须实际失败");
-                    send(kafka, topic, roomId, message(json, roomId, 2, "后续消息"));
+                    send(kafkaTemplate, topic, roomId, message(jsonMapper, roomId, 2, "后续消息"));
                     String received = receiver.payload.get(10, TimeUnit.SECONDS);
-                    assertEquals("后续消息", json.readTree(received).get("content").asString());
+                    assertEquals("后续消息", jsonMapper.readTree(received).get("content").asString());
                     assertEquals(2, awaitOffset(admin, group, partition, 2));
                     assertEquals(2, probe.attempts.get(), "失败和正常批次各发布一次");
                 } finally {
                     probe.proceed.countDown();
-                    listener.destroy();
+                    redisMessageListenerContainer.destroy();
                 }
             } finally {
                 admin.deleteTopics(List.of(topic)).all().get(15, TimeUnit.SECONDS);
@@ -126,15 +126,15 @@ class RoomMessageBroadcastConsumerIntegrationTest {
     }
 
     /** 构造可追踪的测试弹幕，供批次处理断言使用。 */
-    private static String message(JsonMapper json, UUID roomId, long seq, String content) {
-        return json.writeValueAsString(Map.of("schemaVersion", 1, "messageId", UUID.randomUUID().toString(),
+    private static String message(JsonMapper jsonMapper, UUID roomId, long seq, String content) {
+        return jsonMapper.writeValueAsString(Map.of("schemaVersion", 1, "messageId", UUID.randomUUID().toString(),
                 "roomId", roomId.toString(), "roomSeq", Long.toString(seq), "senderId", "42",
                 "content", content, "createdAt", "2026-01-01T00:00:00Z"));
     }
 
     /** 触发测试消息发送，供后续断言检查实际结果。 */
-    private static void send(KafkaTemplate<String, String> kafka, String topic, UUID roomId, String payload) throws Exception {
-        kafka.send(new ProducerRecord<>(topic, 0, roomId.toString(), payload)).get(10, TimeUnit.SECONDS);
+    private static void send(KafkaTemplate<String, String> kafkaTemplate, String topic, UUID roomId, String payload) throws Exception {
+        kafkaTemplate.send(new ProducerRecord<>(topic, 0, roomId.toString(), payload)).get(10, TimeUnit.SECONDS);
     }
 
     /** 在订阅确认之后收集频道消息，供测试线程断言。 */
@@ -173,15 +173,15 @@ class RoomMessageBroadcastConsumerIntegrationTest {
         @Bean(destroyMethod = "close") BrokenRedis brokenRedis() { return new BrokenRedis(); }
         /** 提供可观察发布行为的测试实现。 */
         @Bean @Primary RoomBroadcastPublisher testBroadcastPublisher(
-                StringRedisTemplate redis,
+                StringRedisTemplate stringRedisTemplate,
                 BrokenRedis brokenRedis,
                 PublishProbe probe) {
-            RedisRoomBroadcastPublisher failing = new RedisRoomBroadcastPublisher(new StringRedisTemplate(brokenRedis.factory));
-            RedisRoomBroadcastPublisher healthy = new RedisRoomBroadcastPublisher(redis);
+            RedisRoomBroadcastPublisher failingRedisRoomBroadcastPublisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(brokenRedis.lettuceConnectionFactory));
+            RedisRoomBroadcastPublisher healthyRedisRoomBroadcastPublisher = new RedisRoomBroadcastPublisher(stringRedisTemplate);
             return messages -> {
                 // 从第二次调用起连接正常 Redis。若错误地重试，订阅者将先收到“失败批次”。
                 if (probe.attempts.incrementAndGet() > 1) {
-                    healthy.publishBatch(messages);
+                    healthyRedisRoomBroadcastPublisher.publishBatch(messages);
                     return;
                 }
                 probe.entered.countDown();
@@ -189,7 +189,7 @@ class RoomMessageBroadcastConsumerIntegrationTest {
                     if (!probe.proceed.await(15, TimeUnit.SECONDS)) {
                         throw new IllegalStateException("等待位点检查超时");
                     }
-                    failing.publishBatch(messages);
+                    failingRedisRoomBroadcastPublisher.publishBatch(messages);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException(interrupted);
@@ -204,10 +204,10 @@ class RoomMessageBroadcastConsumerIntegrationTest {
     /** 用不可达的 Redis 连接观察真实发布失败路径。 */
     static final class BrokenRedis implements AutoCloseable {
         /** 故障场景使用的连接工厂。 */
-        final LettuceConnectionFactory factory = new LettuceConnectionFactory("127.0.0.1", 1);
+        final LettuceConnectionFactory lettuceConnectionFactory = new LettuceConnectionFactory("127.0.0.1", 1);
         /** 启动指向不可用端口的连接工厂，让发布操作触发真实连接错误。 */
-        BrokenRedis() { factory.afterPropertiesSet(); factory.start(); }
+        BrokenRedis() { lettuceConnectionFactory.afterPropertiesSet(); lettuceConnectionFactory.start(); }
         /** 释放故障注入使用的连接资源。 */
-        @Override public void close() { factory.destroy(); }
+        @Override public void close() { lettuceConnectionFactory.destroy(); }
     }
 }

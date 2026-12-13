@@ -30,15 +30,15 @@ class RoomMessageHistoryRepositoryMySqlTest {
     void keepsFirstRecordAndInsertsOtherRows() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("mysql").web(WebApplicationType.NONE).run()) {
-            RoomMessageHistoryRepository repository = context.getBean(RoomMessageHistoryRepository.class);
+            RoomMessageHistoryRepository roomMessageHistoryRepository = context.getBean(RoomMessageHistoryRepository.class);
             JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
             UUID roomId = UUID.randomUUID();
             UUID messageId = UUID.randomUUID();
             Instant createdAt = Instant.parse("2026-12-11T01:02:03.123456789Z");
             RoomMessage roomMessage = new RoomMessage(messageId, roomId, 1, 42, "弹幕😀", createdAt);
             try {
-                repository.saveBatch(List.of());
-                repository.saveBatch(List.of(roomMessage));
+                roomMessageHistoryRepository.saveBatch(List.of());
+                roomMessageHistoryRepository.saveBatch(List.of(roomMessage));
                 // 分别与已有记录的消息 ID、房间序号冲突，中间和末尾的正常行仍应落库。
                 RoomMessage second = new RoomMessage(UUID.randomUUID(), roomId, 2, 42, "第二条", createdAt);
                 RoomMessage third = new RoomMessage(UUID.randomUUID(), roomId, 3, 42, "第三条", createdAt);
@@ -48,8 +48,8 @@ class RoomMessageHistoryRepositoryMySqlTest {
                         new RoomMessage(UUID.randomUUID(), roomId, 1, 42, "其他弹幕", createdAt),
                         new RoomMessage(UUID.randomUUID(), roomId, 2, 42, "批内重复", createdAt),
                         third);
-                repository.saveBatch(batch);
-                repository.saveBatch(batch);
+                roomMessageHistoryRepository.saveBatch(batch);
+                roomMessageHistoryRepository.saveBatch(batch);
                 assertEquals(List.of("弹幕😀", "第二条", "第三条"), jdbcTemplate.queryForList(
                         "SELECT content FROM room_messages WHERE room_uuid = ? ORDER BY room_seq",
                         String.class, roomId.toString()));
@@ -59,7 +59,7 @@ class RoomMessageHistoryRepositoryMySqlTest {
                 // 非重复错误要抛出，且错误行之前的正常行也应回滚。
                 RoomMessage valid = new RoomMessage(UUID.randomUUID(), roomId, 4, 42, "回滚", createdAt);
                 RoomMessage invalid = new RoomMessage(UUID.randomUUID(), roomId, 5, 42, "x".repeat(101), createdAt);
-                assertThrows(HistoryStorageException.class, () -> repository.saveBatch(List.of(valid, invalid)));
+                assertThrows(HistoryStorageException.class, () -> roomMessageHistoryRepository.saveBatch(List.of(valid, invalid)));
                 assertEquals(3, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM room_messages WHERE room_uuid = ?",
                         Integer.class, roomId.toString()));
 
@@ -68,7 +68,7 @@ class RoomMessageHistoryRepositoryMySqlTest {
                 try (ExecutorService executorService = Executors.newFixedThreadPool(2)) {
                     Callable<Void> write = () -> {
                         start.await();
-                        repository.saveBatch(List.of(concurrent, third));
+                        roomMessageHistoryRepository.saveBatch(List.of(concurrent, third));
                         return null;
                     };
                     Future<Void> first = executorService.submit(write);

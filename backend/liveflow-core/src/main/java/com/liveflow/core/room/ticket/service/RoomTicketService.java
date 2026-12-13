@@ -45,7 +45,7 @@ public class RoomTicketService {
     private static final int MAX_ISSUE_ATTEMPTS = 2;
 
     /** 保存和一次性消费 Ticket 绑定信息。 */
-    private final RoomTicketRepository ticketRepository;
+    private final RoomTicketRepository roomTicketRepository;
 
     /** 检查目标房间是否存在。 */
     private final RoomService roomService;
@@ -56,17 +56,17 @@ public class RoomTicketService {
     /**
      * 创建房间 Ticket 服务。
      *
-     * @param ticketRepository Ticket 仓储
+     * @param roomTicketRepository Ticket 仓储
      * @param roomService 房间服务
      * @param sessionService 登录会话服务
      */
     public RoomTicketService(
-            RoomTicketRepository ticketRepository,
+            RoomTicketRepository roomTicketRepository,
             RoomService roomService,
             SessionService sessionService
     ) {
-        this.ticketRepository = Objects.requireNonNull(
-                ticketRepository,
+        this.roomTicketRepository = Objects.requireNonNull(
+                roomTicketRepository,
                 "Ticket 仓储不能为空"
         );
         this.roomService = Objects.requireNonNull(
@@ -120,7 +120,7 @@ public class RoomTicketService {
              * save 返回 false 表示 Ticket 对应的 Key 已存在，
              * 此时重新生成一张 Ticket。
              */
-            boolean saved = ticketRepository.save(
+            boolean saved = roomTicketRepository.save(
                     ticket,
                     binding,
                     TICKET_LIFETIME
@@ -168,7 +168,7 @@ public class RoomTicketService {
          * consume 必须原子读取并删除。
          * 同一张 Ticket 被多个实例并发兑换时，最多一个实例取得绑定。
          */
-        RoomTicketBinding binding = ticketRepository.consume(ticket);
+        RoomTicketBinding binding = roomTicketRepository.consume(ticket);
         if (binding == null) {
             throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
         }

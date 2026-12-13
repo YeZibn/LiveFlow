@@ -44,25 +44,25 @@ public final class WebSocketMessageSender {
      * <p>调用前应已写出认证响应。上一批写入期间产生的积压会在下一轮直接取出，
      * 无需额外等满一个时间窗口。发送失败时不把旧批次重新塞回队列。
      *
-     * @param socket 当前连接独占写入的 WebSocket 会话
-     * @param queue 当前连接独立维护的弹幕队列
+     * @param webSocketTransport 当前连接独占写入的 WebSocket 会话
+     * @param webSocketMessageQueue 当前连接独立维护的弹幕队列
      * @throws IOException 会话已关闭或同步写入失败
      * @throws InterruptedException 等待取批时线程被中断
      */
-    public void sendLoop(WebSocketTransport socket, WebSocketMessageQueue queue)
+    public void sendLoop(WebSocketTransport webSocketTransport, WebSocketMessageQueue webSocketMessageQueue)
             throws IOException, InterruptedException {
-        while (!queue.isClosed()) {
-            List<String> batch = queue.takeBatch(maxBatchMessages, maxBatchWait);
+        while (!webSocketMessageQueue.isClosed()) {
+            List<String> batch = webSocketMessageQueue.takeBatch(maxBatchMessages, maxBatchWait);
             if (batch.isEmpty()) {
                 return;
             }
 
-            if (!socket.isOpen()) {
+            if (!webSocketTransport.isOpen()) {
                 throw new IOException("WebSocket 已关闭");
             }
             // 取批期间房间可能已经退出。写入前再检查一次，尽量避免发送已作废的批次。
-            if (!queue.isClosed()) {
-                socket.sendMessages(batch);
+            if (!webSocketMessageQueue.isClosed()) {
+                webSocketTransport.sendMessages(batch);
             }
         }
     }

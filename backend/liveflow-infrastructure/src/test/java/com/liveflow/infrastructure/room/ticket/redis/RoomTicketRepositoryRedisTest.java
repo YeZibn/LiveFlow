@@ -24,34 +24,34 @@ class RoomTicketRepositoryRedisTest {
     void savesWithoutOverwritingAndConsumesAtMostOnce() throws Exception {
         String host = System.getenv().getOrDefault("LIVEFLOW_REDIS_HOST", "127.0.0.1");
         int port = Integer.parseInt(System.getenv().getOrDefault("LIVEFLOW_REDIS_PORT", "6379"));
-        LettuceConnectionFactory factory = new LettuceConnectionFactory(host, port);
-        factory.afterPropertiesSet();
-        factory.start();
-        StringRedisTemplate redis = new StringRedisTemplate(factory);
-        RedisRoomTicketRepository repository = new RedisRoomTicketRepository(redis);
+        LettuceConnectionFactory lettuceConnectionFactory = new LettuceConnectionFactory(host, port);
+        lettuceConnectionFactory.afterPropertiesSet();
+        lettuceConnectionFactory.start();
+        StringRedisTemplate stringRedisTemplate = new StringRedisTemplate(lettuceConnectionFactory);
+        RedisRoomTicketRepository redisRoomTicketRepository = new RedisRoomTicketRepository(stringRedisTemplate);
         RoomTicket ticket = RoomTicket.issue();
         RoomTicketBinding binding = new RoomTicketBinding(1, UUID.randomUUID(), UUID.randomUUID());
         String key = "liveflow:room:ticket:" + ticket.digest();
         try {
-            assertTrue(repository.save(ticket, binding, Duration.ofSeconds(30)));
-            assertFalse(repository.save(ticket, new RoomTicketBinding(2, UUID.randomUUID(), UUID.randomUUID()),
+            assertTrue(redisRoomTicketRepository.save(ticket, binding, Duration.ofSeconds(30)));
+            assertFalse(redisRoomTicketRepository.save(ticket, new RoomTicketBinding(2, UUID.randomUUID(), UUID.randomUUID()),
                     Duration.ofSeconds(30)));
-            assertTrue(redis.getExpire(key) > 0);
+            assertTrue(stringRedisTemplate.getExpire(key) > 0);
             assertFalse(key.contains(ticket.value()));
             CountDownLatch start = new CountDownLatch(1);
             try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-                Future<RoomTicketBinding> first = executor.submit(() -> { start.await(); return repository.consume(ticket); });
-                Future<RoomTicketBinding> second = executor.submit(() -> { start.await(); return repository.consume(ticket); });
+                Future<RoomTicketBinding> first = executor.submit(() -> { start.await(); return redisRoomTicketRepository.consume(ticket); });
+                Future<RoomTicketBinding> second = executor.submit(() -> { start.await(); return redisRoomTicketRepository.consume(ticket); });
                 start.countDown();
                 RoomTicketBinding one = first.get(3, TimeUnit.SECONDS);
                 RoomTicketBinding two = second.get(3, TimeUnit.SECONDS);
                 assertEquals(1, (one != null ? 1 : 0) + (two != null ? 1 : 0));
                 assertEquals(binding, one != null ? one : two);
             }
-            assertNull(repository.consume(ticket));
+            assertNull(redisRoomTicketRepository.consume(ticket));
         } finally {
-            redis.delete(key);
-            factory.destroy();
+            stringRedisTemplate.delete(key);
+            lettuceConnectionFactory.destroy();
         }
     }
 }

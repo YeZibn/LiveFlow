@@ -20,11 +20,11 @@ public class RoomMessageHistoryService {
     /** 记录故障和定位信息，避免输出凭证及消息正文。 */
     private static final Logger log = LoggerFactory.getLogger(RoomMessageHistoryService.class);
     /** 将已解码的弹幕持久化到历史存储。 */
-    private final RoomMessageHistoryRepository repository;
+    private final RoomMessageHistoryRepository roomMessageHistoryRepository;
 
-    /** @param repository 支持幂等批量写入的历史仓储 */
-    public RoomMessageHistoryService(RoomMessageHistoryRepository repository) {
-        this.repository = repository;
+    /** @param roomMessageHistoryRepository 支持幂等批量写入的历史仓储 */
+    public RoomMessageHistoryService(RoomMessageHistoryRepository roomMessageHistoryRepository) {
+        this.roomMessageHistoryRepository = roomMessageHistoryRepository;
     }
 
     /**
@@ -39,7 +39,7 @@ public class RoomMessageHistoryService {
             return;
         }
         try {
-            repository.saveBatch(messages);
+            roomMessageHistoryRepository.saveBatch(messages);
             return;
         } catch (HistoryStorageException failure) {
             // 单条失败已经能精确定位，避免在同一次调用中重复写入。
@@ -51,7 +51,7 @@ public class RoomMessageHistoryService {
 
         for (int index = 0; index < messages.size(); index++) {
             try {
-                repository.saveBatch(List.of(messages.get(index)));
+                roomMessageHistoryRepository.saveBatch(List.of(messages.get(index)));
             } catch (HistoryStorageException failure) {
                 throw new HistorySaveException(index, failure);
             }

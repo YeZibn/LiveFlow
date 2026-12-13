@@ -31,8 +31,8 @@ class RedisRoomBroadcastPublisherTest {
     /** 空批次无需取得 Redis 连接。 */
     @Test
     void emptyBatchDoesNotRequireRedisConnection() {
-        RedisRoomBroadcastPublisher publisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate());
-        assertDoesNotThrow(() -> publisher.publishBatch(List.of()));
+        RedisRoomBroadcastPublisher redisRoomBroadcastPublisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate());
+        assertDoesNotThrow(() -> redisRoomBroadcastPublisher.publishBatch(List.of()));
     }
 
     /** Redis 不可用时整批发布应报告失败。 */
@@ -40,17 +40,17 @@ class RedisRoomBroadcastPublisherTest {
     void unavailableRedisFailsTheBatch() throws Exception {
         int unusedPort;
         try (ServerSocket socket = new ServerSocket(0)) { unusedPort = socket.getLocalPort(); }
-        LettuceConnectionFactory factory = new LettuceConnectionFactory(
+        LettuceConnectionFactory lettuceConnectionFactory = new LettuceConnectionFactory(
                 new RedisStandaloneConfiguration("127.0.0.1", unusedPort),
                 LettuceClientConfiguration.builder().commandTimeout(Duration.ofSeconds(1)).build());
-        factory.afterPropertiesSet();
-        factory.start();
+        lettuceConnectionFactory.afterPropertiesSet();
+        lettuceConnectionFactory.start();
         try {
-            RedisRoomBroadcastPublisher publisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(factory));
-            assertThrows(RoomBroadcastException.class, () -> publisher.publishBatch(
+            RedisRoomBroadcastPublisher redisRoomBroadcastPublisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(lettuceConnectionFactory));
+            assertThrows(RoomBroadcastException.class, () -> redisRoomBroadcastPublisher.publishBatch(
                     List.of(new RoomBroadcastMessage(UUID.randomUUID(), "{}"))));
         } finally {
-            factory.destroy();
+            lettuceConnectionFactory.destroy();
         }
     }
 
@@ -59,24 +59,24 @@ class RedisRoomBroadcastPublisherTest {
     @EnabledIfEnvironmentVariable(named = "LIVEFLOW_BROADCAST_REDIS_TEST", matches = "true")
     void pipelinePublishesToCorrectChannelsInCommandOrder() throws Exception {
         int port = Integer.parseInt(System.getenv().getOrDefault("LIVEFLOW_REDIS_PORT", "16379"));
-        LettuceConnectionFactory factory = new LettuceConnectionFactory("127.0.0.1", port);
-        factory.afterPropertiesSet();
-        factory.start();
-        RedisMessageListenerContainer container = new RedisMessageListenerContainer();
+        LettuceConnectionFactory lettuceConnectionFactory = new LettuceConnectionFactory("127.0.0.1", port);
+        lettuceConnectionFactory.afterPropertiesSet();
+        lettuceConnectionFactory.start();
+        RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        container.setConnectionFactory(factory);
-        container.setTaskExecutor(executor);
-        container.afterPropertiesSet();
-        container.start();
+        redisMessageListenerContainer.setConnectionFactory(lettuceConnectionFactory);
+        redisMessageListenerContainer.setTaskExecutor(executor);
+        redisMessageListenerContainer.afterPropertiesSet();
+        redisMessageListenerContainer.start();
         UUID roomA = UUID.randomUUID(), roomB = UUID.randomUUID(), noListener = UUID.randomUUID();
         Receiver a = new Receiver(2), b = new Receiver(1);
         try {
-            container.addMessageListener(a, new ChannelTopic("liveflow:room:messages:" + roomA));
-            container.addMessageListener(b, new ChannelTopic("liveflow:room:messages:" + roomB));
+            redisMessageListenerContainer.addMessageListener(a, new ChannelTopic("liveflow:room:messages:" + roomA));
+            redisMessageListenerContainer.addMessageListener(b, new ChannelTopic("liveflow:room:messages:" + roomB));
             assertTrue(a.subscribed.await(3, TimeUnit.SECONDS));
             assertTrue(b.subscribed.await(3, TimeUnit.SECONDS));
-            RedisRoomBroadcastPublisher publisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(factory));
-            publisher.publishBatch(List.of(
+            RedisRoomBroadcastPublisher redisRoomBroadcastPublisher = new RedisRoomBroadcastPublisher(new StringRedisTemplate(lettuceConnectionFactory));
+            redisRoomBroadcastPublisher.publishBatch(List.of(
                     new RoomBroadcastMessage(roomA, "第一条"),
                     new RoomBroadcastMessage(roomB, "房间B"),
                     new RoomBroadcastMessage(roomA, "第二条"),
@@ -86,9 +86,9 @@ class RedisRoomBroadcastPublisherTest {
             assertEquals(List.of("第一条", "第二条"), a.messages);
             assertEquals(List.of("房间B"), b.messages);
         } finally {
-            container.destroy();
+            redisMessageListenerContainer.destroy();
             executor.shutdownNow();
-            factory.destroy();
+            lettuceConnectionFactory.destroy();
         }
     }
 

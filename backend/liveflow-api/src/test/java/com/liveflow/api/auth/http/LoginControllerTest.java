@@ -40,31 +40,31 @@ class LoginControllerTest {
     /** 测试账号及对应的凭证数据。 */
     private final Accounts accounts = new Accounts();
     /** 供测试控制读写结果的存储替身。 */
-    private final Sessions store = new Sessions();
+    private final Sessions sessions = new Sessions();
     /** 供测试读写和核对的会话或业务状态。 */
-    private final SessionService sessions = new SessionService(store);
+    private final SessionService sessionService = new SessionService(sessions);
     /** 当前测试装配的业务组件。 */
-    private final LoginService login = new LoginService(new AccountService(accounts, new TestHasher()), sessions);
+    private final LoginService loginService = new LoginService(new AccountService(accounts, new TestHasher()), sessionService);
     /** 供测试控制读写结果的存储替身。 */
-    private final TestCaptchaStore captchaStore = new TestCaptchaStore(CaptchaPurpose.LOGIN);
+    private final TestCaptchaStore testCaptchaStore = new TestCaptchaStore(CaptchaPurpose.LOGIN);
     /** 当前测试装配的业务组件。 */
-    private final CaptchaService captcha = new CaptchaService(captchaStore);
+    private final CaptchaService captchaService = new CaptchaService(testCaptchaStore);
     /** 控制测试中的额度申请结果。 */
-    private final MemoryLimit limit = new MemoryLimit();
+    private final MemoryLimit memoryLimit = new MemoryLimit();
     /** 控制测试中的额度申请结果。 */
-    private final LoginRateLimitService limiter = new LoginRateLimitService(limit, 60, 5);
+    private final LoginRateLimitService loginRateLimitService = new LoginRateLimitService(memoryLimit, 60, 5);
     /** 当前测试装配的业务组件。 */
-    private final LoginController controller = new LoginController(login, captcha, limiter, "__Host-lf_session", true);
+    private final LoginController loginController = new LoginController(loginService, captchaService, loginRateLimitService, "__Host-lf_session", true);
     /** 模拟 HTTP 请求并断言状态码和响应体。 */
-    private final org.springframework.test.web.servlet.MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+    private final org.springframework.test.web.servlet.MockMvc mockMvc = MockMvcBuilders.standaloneSetup(loginController)
             .setControllerAdvice(new CaptchaExceptionHandler(), new LoginRateLimitExceptionHandler())
-            .addFilters(new AuthRequestFilter(() -> sessions, "__Host-lf_session"))
+            .addFilters(new AuthRequestFilter(() -> sessionService, "__Host-lf_session"))
             .build();
 
     /** 验证码失败不能创建登录会话。 */
     @Test
     void invalidCaptchaRejectsLoginBeforeCreatingSession() throws Exception {
-        org.springframework.mock.web.MockHttpServletResponse response = mvc.perform(
+        org.springframework.mock.web.MockHttpServletResponse response = mockMvc.perform(
                 post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                         .contentType("application/json").header("X-Requested-By", "LiveFlow")
                         .content("{\"username\":\"Alice_01\",\"password\":\"correct\","
@@ -74,14 +74,14 @@ class LoginControllerTest {
         assertEquals(400, response.getStatus());
         assertTrue(response.getContentAsString().contains("AUTH_CAPTCHA_INVALID"));
         assertNull(response.getHeader(HttpHeaders.SET_COOKIE));
-        assertNull(store.current);
-        assertEquals(0, limit.calls);
+        assertNull(sessions.current);
+        assertEquals(0, memoryLimit.calls);
     }
 
     /** 账号输入不合法时保留验证码及限流额度。 */
     @Test
     void invalidAccountInputDoesNotConsumeCaptchaOrLimit() throws Exception {
-        org.springframework.mock.web.MockHttpServletResponse response = mvc.perform(
+        org.springframework.mock.web.MockHttpServletResponse response = mockMvc.perform(
                 post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                         .contentType("application/json").header("X-Requested-By", "LiveFlow")
                         .content("{\"username\":\"a\",\"password\":\"correct\","
@@ -89,30 +89,30 @@ class LoginControllerTest {
                                 + "\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(400, response.getStatus());
-        assertEquals(0, limit.calls);
-        assertEquals(0, captchaStore.consumes);
-        assertNull(store.current);
+        assertEquals(0, memoryLimit.calls);
+        assertEquals(0, testCaptchaStore.consumes);
+        assertNull(sessions.current);
     }
 
     /** 超限或无法判断额度时不得进入密码核验。 */
     @Test
     void rejectsExceededAndUnavailableLimitsBeforePasswordCheck() throws Exception {
-        limit.waitMillis = 1001;
+        memoryLimit.waitMillis = 1001;
         org.springframework.mock.web.MockHttpServletResponse limited = validLogin();
         assertEquals(429, limited.getStatus());
         assertEquals("2", limited.getHeader(HttpHeaders.RETRY_AFTER));
         assertTrue(limited.getContentAsString().contains("AUTH_RATE_LIMITED"));
-        assertNull(store.current);
-        limit.fail = true;
+        assertNull(sessions.current);
+        memoryLimit.fail = true;
         org.springframework.mock.web.MockHttpServletResponse unavailable = validLogin();
         assertEquals(503, unavailable.getStatus());
         assertTrue(unavailable.getContentAsString().contains("AUTH_SERVICE_UNAVAILABLE"));
-        assertNull(store.current);
+        assertNull(sessions.current);
     }
 
     /** 构造符合协议的登录请求，便于隔离单个失败条件。 */
     private org.springframework.mock.web.MockHttpServletResponse validLogin() throws Exception {
-        return mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        return mockMvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"correct\","
                         + "\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
@@ -138,7 +138,7 @@ class LoginControllerTest {
     /** 验证登录 Cookie 与返回的 CSRF 令牌属于同一会话。 */
     @Test
     void successfulLoginReturnsCookieAndCurrentCsrfToken() throws Exception {
-        MockHttpServletResponse response = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        MockHttpServletResponse response = mockMvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
@@ -153,23 +153,23 @@ class LoginControllerTest {
         assertFalse(cookie.contains("Domain="));
         assertEquals("no-store", response.getHeader(HttpHeaders.CACHE_CONTROL));
         String credential = cookie.substring(cookie.indexOf('=') + 1, cookie.indexOf(';'));
-        assertEquals(store.current, sessions.authenticate(credential));
+        assertEquals(sessions.current, sessionService.authenticate(credential));
         String body = response.getContentAsString();
-        ObjectMapper mapper = new ObjectMapper();
-        JsonNode loginBody = mapper.readTree(body);
+        ObjectMapper objectMapper = new ObjectMapper();
+        JsonNode loginBody = objectMapper.readTree(body);
         assertEquals("Alice_01", loginBody.get("username").asString());
-        assertEquals(store.current.sessionId().toString(), loginBody.get("sessionId").asString());
-        assertEquals(store.current.csrfToken(), loginBody.get("csrfToken").asString());
+        assertEquals(sessions.current.sessionId().toString(), loginBody.get("sessionId").asString());
+        assertEquals(sessions.current.csrfToken(), loginBody.get("csrfToken").asString());
         assertFalse(body.contains(credential));
 
         // 模拟页面刷新，仅携带登录 Cookie 恢复同一会话的标识和令牌。
-        MockHttpServletResponse restored = mvc.perform(get("/api/v1/auth/csrf")
+        MockHttpServletResponse restored = mockMvc.perform(get("/api/v1/auth/csrf")
                         .servletPath("/api/v1/auth/csrf")
                         .param("scope", "session")
                         .cookie(new Cookie("__Host-lf_session", credential)))
                 .andReturn().getResponse();
         assertEquals(200, restored.getStatus());
-        JsonNode restoredBody = mapper.readTree(restored.getContentAsString());
+        JsonNode restoredBody = objectMapper.readTree(restored.getContentAsString());
         assertEquals(loginBody.get("sessionId"), restoredBody.get("sessionId"));
         assertEquals(loginBody.get("csrfToken"), restoredBody.get("csrfToken"));
     }
@@ -177,15 +177,15 @@ class LoginControllerTest {
     /** 凭证无效或写入结果不明时不得下发登录 Cookie。 */
     @Test
     void rejectsInvalidCredentialsAndUncertainStorageWithoutCookie() throws Exception {
-        MockHttpServletResponse bad = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        MockHttpServletResponse bad = mockMvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"bad\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(401, bad.getStatus());
         assertTrue(bad.getContentAsString().contains("INVALID_CREDENTIALS"));
         assertNull(bad.getHeader(HttpHeaders.SET_COOKIE));
-        store.fail = true;
-        MockHttpServletResponse unavailable = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        sessions.fail = true;
+        MockHttpServletResponse unavailable = mockMvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
@@ -196,13 +196,13 @@ class LoginControllerTest {
     /** 核对登录前置条件与 Cookie 安全配置。 */
     @Test
     void validatesCookieSecurityAndLoginPrecondition() throws Exception {
-        assertThrows(IllegalArgumentException.class, () -> new LoginController(login, captcha, limiter, "__Host-lf_session", false));
-        assertDoesNotThrow(() -> new LoginController(login, captcha, limiter, "lf_session", false));
-        MockHttpServletResponse rejected = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
+        assertThrows(IllegalArgumentException.class, () -> new LoginController(loginService, captchaService, loginRateLimitService, "__Host-lf_session", false));
+        assertDoesNotThrow(() -> new LoginController(loginService, captchaService, loginRateLimitService, "lf_session", false));
+        MockHttpServletResponse rejected = mockMvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
                 .andReturn().getResponse();
         assertEquals(403, rejected.getStatus());
-        assertNull(store.current);
+        assertNull(sessions.current);
     }
 
     /** 用受控账号数据替代持久化，观察凭证查询或写入。 */

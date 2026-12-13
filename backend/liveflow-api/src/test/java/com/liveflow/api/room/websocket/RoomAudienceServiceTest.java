@@ -45,18 +45,18 @@ class RoomAudienceServiceTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "LIVEFLOW_SUBSCRIPTION_REDIS_TEST", matches = "true")
     void realRedisConfirmsSharedSubscriptionAndDelayedUnsubscribe() throws Exception {
-        LettuceConnectionFactory factory = new LettuceConnectionFactory(
+        LettuceConnectionFactory lettuceConnectionFactory = new LettuceConnectionFactory(
                 System.getenv().getOrDefault("LIVEFLOW_REDIS_HOST", "127.0.0.1"),
                 Integer.parseInt(System.getenv().getOrDefault("LIVEFLOW_REDIS_PORT", "6379"))
         );
-        factory.afterPropertiesSet();
-        factory.start();
-        RedisMessageListenerContainer redis = new RedisMessageListenerContainer();
-        redis.setConnectionFactory(factory);
-        redis.afterPropertiesSet();
-        redis.start();
-        RoomSubscriptionRedis subscriber = new RoomSubscriptionRedis(redis);
-        RoomAudienceService registry = new RoomAudienceService(subscriptionService(subscriber), Duration.ofMillis(100));
+        lettuceConnectionFactory.afterPropertiesSet();
+        lettuceConnectionFactory.start();
+        RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
+        redisMessageListenerContainer.setConnectionFactory(lettuceConnectionFactory);
+        redisMessageListenerContainer.afterPropertiesSet();
+        redisMessageListenerContainer.start();
+        RoomSubscriptionRedis roomSubscriptionRedis = new RoomSubscriptionRedis(redisMessageListenerContainer);
+        RoomAudienceService roomAudienceService = new RoomAudienceService(subscriptionService(roomSubscriptionRedis), Duration.ofMillis(100));
         try {
             UUID room = UUID.randomUUID();
             byte[] channel = (RoomMessageChannel.of(room)).getBytes(StandardCharsets.UTF_8);
@@ -64,251 +64,251 @@ class RoomAudienceServiceTest {
                 CountDownLatch start = new CountDownLatch(1);
                 Future<Boolean> first = executor.submit(() -> {
                     start.await();
-                    return registry.join(binding(room), authenticating("a"), TIMEOUT);
+                    return roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT);
                 });
                 Future<Boolean> second = executor.submit(() -> {
                     start.await();
-                    return registry.join(binding(room), authenticating("b"), TIMEOUT);
+                    return roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT);
                 });
                 start.countDown();
                 assertTrue(first.get(6, TimeUnit.SECONDS));
                 assertTrue(second.get(6, TimeUnit.SECONDS));
             }
-            assertEquals(2, registry.getConnectionCount(room));
-            try (RedisConnection connection = factory.getConnection()) {
+            assertEquals(2, roomAudienceService.getConnectionCount(room));
+            try (RedisConnection connection = lettuceConnectionFactory.getConnection()) {
                 assertEquals(1L, connection.publish(channel, new byte[0]));
-                registry.leave(room, "a");
-                assertEquals(1, registry.getConnectionCount(room));
+                roomAudienceService.leave(room, "a");
+                assertEquals(1, roomAudienceService.getConnectionCount(room));
                 assertEquals(1L, connection.publish(channel, new byte[0]));
-                registry.leave(room, "b");
-                assertTrue(registry.isEmpty(room));
+                roomAudienceService.leave(room, "b");
+                assertTrue(roomAudienceService.isEmpty(room));
                 awaitUntil(() -> connection.publish(channel, new byte[0]) == 0L, Duration.ofSeconds(3));
             }
         } finally {
-            registry.shutdown();
-            subscriber.shutdown();
-            redis.destroy();
-            factory.destroy();
+            roomAudienceService.shutdown();
+            roomSubscriptionRedis.shutdown();
+            redisMessageListenerContainer.destroy();
+            lettuceConnectionFactory.destroy();
         }
     }
 
     /** 并发进房共享确认，只有认证响应已写出的成员接收广播。 */
     @Test
     void concurrentJoinsToSameRoomShareOneSubscriptionAndBroadcastOnlyReady() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        redis.holdSubscribe = new CountDownLatch(1);
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.holdSubscribe = new CountDownLatch(1);
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try {
             UUID room = UUID.randomUUID();
             WebSocketConnection first = authenticating("first");
             WebSocketConnection second = authenticating("second");
             try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-                Future<Boolean> f1 = executor.submit(() -> registry.join(binding(room), first, TIMEOUT));
-                assertTrue(redis.subscribeStarted.await(2, TimeUnit.SECONDS));
-                Future<Boolean> f2 = executor.submit(() -> registry.join(binding(room), second, TIMEOUT));
-                awaitUntil(() -> registry.getConnectionCount(room) == 2, Duration.ofSeconds(2));
+                Future<Boolean> f1 = executor.submit(() -> roomAudienceService.join(binding(room), first, TIMEOUT));
+                assertTrue(fakeContainer.subscribeStarted.await(2, TimeUnit.SECONDS));
+                Future<Boolean> f2 = executor.submit(() -> roomAudienceService.join(binding(room), second, TIMEOUT));
+                awaitUntil(() -> roomAudienceService.getConnectionCount(room) == 2, Duration.ofSeconds(2));
 
-                redis.holdSubscribe.countDown();
+                fakeContainer.holdSubscribe.countDown();
                 assertTrue(f1.get(2, TimeUnit.SECONDS));
                 assertTrue(f2.get(2, TimeUnit.SECONDS));
             }
-            assertEquals(1, redis.adds.get());
+            assertEquals(1, fakeContainer.adds.get());
 
             // 只有 READY 的连接能收到消息，JOINED 连接丢弃弹幕。
             assertTrue(first.markReady());
-            redis.publish(room, "{\"id\":1}");
+            fakeContainer.publish(room, "{\"id\":1}");
             assertEquals(1, first.messageSnapshot().size());
             assertTrue(second.messageSnapshot().isEmpty());
             first.markClosed();
             second.markClosed();
-            registry.leave(room, "first");
-            registry.leave(room, "second");
-            awaitUntil(() -> redis.removes.get() == 1, Duration.ofSeconds(2));
+            roomAudienceService.leave(room, "first");
+            roomAudienceService.leave(room, "second");
+            awaitUntil(() -> fakeContainer.removes.get() == 1, Duration.ofSeconds(2));
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 阻塞一个频道的注册，验证另一房间可以独立完成进房。 */
     @Test
     void differentRoomsNeverBlockEachOther() throws Exception {
-        FakeContainer redis = new FakeContainer();
+        FakeContainer fakeContainer = new FakeContainer();
         UUID slowRoom = new UUID(0, 1);
         UUID fastRoom = new UUID(0, 2);
-        redis.blockedChannel = RoomMessageChannel.of(slowRoom);
-        redis.holdSubscribe = new CountDownLatch(1);
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        fakeContainer.blockedChannel = RoomMessageChannel.of(slowRoom);
+        fakeContainer.holdSubscribe = new CountDownLatch(1);
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-            Future<Boolean> slowJoin = executor.submit(() -> registry.join(binding(slowRoom), authenticating("slow"), TIMEOUT));
-            assertTrue(redis.subscribeStarted.await(2, TimeUnit.SECONDS));
-            Future<Boolean> fastJoin = executor.submit(() -> registry.join(binding(fastRoom), authenticating("fast"), TIMEOUT));
+            Future<Boolean> slowJoin = executor.submit(() -> roomAudienceService.join(binding(slowRoom), authenticating("slow"), TIMEOUT));
+            assertTrue(fakeContainer.subscribeStarted.await(2, TimeUnit.SECONDS));
+            Future<Boolean> fastJoin = executor.submit(() -> roomAudienceService.join(binding(fastRoom), authenticating("fast"), TIMEOUT));
             assertTrue(fastJoin.get(1, TimeUnit.SECONDS));
             assertFalse(slowJoin.isDone());
-            redis.holdSubscribe.countDown();
+            fakeContainer.holdSubscribe.countDown();
             assertTrue(slowJoin.get(2, TimeUnit.SECONDS));
         } finally {
-            redis.holdSubscribe.countDown();
-            registry.shutdown();
+            fakeContainer.holdSubscribe.countDown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 注册异常应唤醒等待者并允许清除成员。 */
     @Test
     void failedSubscriptionFailsFastAndCleansUpOnLeave() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        redis.failSubscribe = true;
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.failSubscribe = true;
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try {
             UUID room = UUID.randomUUID();
             WebSocketConnection conn = authenticating("a");
-            assertThrows(RoomSubscribeException.class, () -> registry.join(binding(room), conn, TIMEOUT));
+            assertThrows(RoomSubscribeException.class, () -> roomAudienceService.join(binding(room), conn, TIMEOUT));
             conn.markClosed();
-            registry.leave(room, "a");
-            assertTrue(registry.isEmpty(room));
-            assertFalse(registry.hasActiveSubscription(room));
+            roomAudienceService.leave(room, "a");
+            assertTrue(roomAudienceService.isEmpty(room));
+            assertFalse(roomAudienceService.hasActiveSubscription(room));
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 不发送频道确认，验证等待超时后可以离房退订。 */
     @Test
     void subscriptionTimeoutThrowsAndAllowsCleanup() {
-        FakeContainer redis = new FakeContainer();
-        redis.autoConfirm = false;
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.autoConfirm = false;
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try {
             UUID room = UUID.randomUUID();
             WebSocketConnection conn = authenticating("a");
-            assertThrows(RoomSubscribeException.class, () -> registry.join(binding(room), conn, Duration.ofMillis(100)));
+            assertThrows(RoomSubscribeException.class, () -> roomAudienceService.join(binding(room), conn, Duration.ofMillis(100)));
             conn.markClosed();
-            registry.leave(room, "a");
-            awaitUntil(() -> redis.removes.get() == 1, Duration.ofSeconds(2));
+            roomAudienceService.leave(room, "a");
+            awaitUntil(() -> fakeContainer.removes.get() == 1, Duration.ofSeconds(2));
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 未确认的空房应立即退出，新成员需要新订阅。 */
     @Test
     void unconfirmedEmptyRoomIsNotReusedDuringRetention() {
-        FakeContainer redis = new FakeContainer();
-        redis.autoConfirm = false;
-        RoomAudienceService registry = createRegistry(redis, Duration.ofSeconds(30));
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.autoConfirm = false;
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ofSeconds(30));
         UUID room = UUID.randomUUID();
         try {
             WebSocketConnection first = authenticating("a");
-            assertThrows(RoomSubscribeException.class, () -> registry.join(binding(room), first, Duration.ofMillis(80)));
+            assertThrows(RoomSubscribeException.class, () -> roomAudienceService.join(binding(room), first, Duration.ofMillis(80)));
             first.markClosed();
-            registry.leave(room, "a");
-            redis.autoConfirm = true;
-            assertTrue(registry.join(binding(room), authenticating("b"), TIMEOUT));
-            assertEquals(2, redis.adds.get());
-            assertEquals(1, redis.removes.get());
+            roomAudienceService.leave(room, "a");
+            fakeContainer.autoConfirm = true;
+            assertTrue(roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT));
+            assertEquals(2, fakeContainer.adds.get());
+            assertEquals(1, fakeContainer.removes.get());
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 在注册调用返回前关闭连接，验证等待先结束且注册返回后仍执行清理。 */
     @Test
     void closingWhileWaitingWakesImmediatelyAndSchedulesRetireAfterSubscribeReturns() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        redis.holdSubscribe = new CountDownLatch(1);
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.holdSubscribe = new CountDownLatch(1);
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
             WebSocketConnection conn = authenticating("a");
-            Future<Boolean> join = executor.submit(() -> registry.join(binding(room), conn, Duration.ofSeconds(5)));
-            assertTrue(redis.subscribeStarted.await(2, TimeUnit.SECONDS));
+            Future<Boolean> join = executor.submit(() -> roomAudienceService.join(binding(room), conn, Duration.ofSeconds(5)));
+            assertTrue(fakeContainer.subscribeStarted.await(2, TimeUnit.SECONDS));
 
             // 订阅尚未返回时连接断开，等待线程应立即唤醒返回 false，而不是等 5 秒。
             conn.markClosed();
-            registry.leave(room, "a");
+            roomAudienceService.leave(room, "a");
             assertFalse(join.get(1, TimeUnit.SECONDS));
-            assertEquals(0, redis.removes.get());
+            assertEquals(0, fakeContainer.removes.get());
 
             // 订阅返回后发现房间已空，才安排退订，不留孤儿订阅。
-            redis.holdSubscribe.countDown();
-            awaitUntil(() -> redis.removes.get() == 1, Duration.ofSeconds(2));
+            fakeContainer.holdSubscribe.countDown();
+            awaitUntil(() -> fakeContainer.removes.get() == 1, Duration.ofSeconds(2));
         } finally {
-            redis.holdSubscribe.countDown();
-            registry.shutdown();
+            fakeContainer.holdSubscribe.countDown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 已确认的空房在保留期内接收新成员时复用原订阅。 */
     @Test
     void rejoinWithinEmptyRetireDelayReusesSubscription() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        RoomAudienceService registry = createRegistry(redis, Duration.ofMillis(150));
+        FakeContainer fakeContainer = new FakeContainer();
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ofMillis(150));
         try {
             UUID room = UUID.randomUUID();
-            assertTrue(registry.join(binding(room), authenticating("a"), TIMEOUT));
-            registry.leave(room, "a");
+            assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
+            roomAudienceService.leave(room, "a");
             Thread.sleep(40);
 
             // 在 150ms 保留期内新人加入，应复用已有订阅，且旧定时任务失效。
-            assertTrue(registry.join(binding(room), authenticating("b"), TIMEOUT));
+            assertTrue(roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT));
             Thread.sleep(220);
-            assertEquals(1, redis.adds.get());
-            assertEquals(0, redis.removes.get());
-            assertEquals(1, registry.getConnectionCount(room));
+            assertEquals(1, fakeContainer.adds.get());
+            assertEquals(0, fakeContainer.removes.get());
+            assertEquals(1, roomAudienceService.getConnectionCount(room));
 
-            registry.leave(room, "b");
-            awaitUntil(() -> redis.removes.get() == 1, Duration.ofSeconds(2));
+            roomAudienceService.leave(room, "b");
+            awaitUntil(() -> fakeContainer.removes.get() == 1, Duration.ofSeconds(2));
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 退订期间加入的观众等待旧房移除后再建立新订阅。 */
     @Test
     void joinDuringRetiringAutomaticallyResubscribesAfterUnsubscribeFinishes() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        redis.holdUnsubscribe = new CountDownLatch(1);
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.holdUnsubscribe = new CountDownLatch(1);
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
-            assertTrue(registry.join(binding(room), authenticating("a"), TIMEOUT));
-            registry.leave(room, "a");
-            assertTrue(redis.unsubscribeStarted.await(2, TimeUnit.SECONDS));
+            assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
+            roomAudienceService.leave(room, "a");
+            assertTrue(fakeContainer.unsubscribeStarted.await(2, TimeUnit.SECONDS));
 
             // 退订正在执行期间，新人加入并等待。
-            Future<Boolean> secondJoin = executor.submit(() -> registry.join(binding(room), authenticating("b"), TIMEOUT));
+            Future<Boolean> secondJoin = executor.submit(() -> roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT));
             // 退订中的旧房间不再接受登记，等待它退出后再创建新房间。
             assertFalse(secondJoin.isDone());
-            assertTrue(registry.isEmpty(room));
+            assertTrue(roomAudienceService.isEmpty(room));
 
             // 放行退订后，房间应自动重新发起新订阅并唤醒新人。
-            redis.holdUnsubscribe.countDown();
+            fakeContainer.holdUnsubscribe.countDown();
             assertTrue(secondJoin.get(2, TimeUnit.SECONDS));
-            assertEquals(2, redis.adds.get());
-            assertEquals(1, redis.removes.get());
+            assertEquals(2, fakeContainer.adds.get());
+            assertEquals(1, fakeContainer.removes.get());
         } finally {
-            redis.holdUnsubscribe.countDown();
-            registry.shutdown();
+            fakeContainer.holdUnsubscribe.countDown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 退订失败残留的旧回调不能确认新一代房间。 */
     @Test
     void staleConfirmationFromOldSubscriptionIsIgnoredAfterUnsubscribeFailure() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        redis.failUnsubscribe = true;
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.failUnsubscribe = true;
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
-            assertTrue(registry.join(binding(room), authenticating("a"), TIMEOUT));
-            MessageListener oldListener = redis.lastAddedListener;
-            registry.leave(room, "a");
-            awaitUntil(() -> redis.removes.get() == 2, Duration.ofSeconds(2));
+            assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
+            MessageListener oldListener = fakeContainer.lastAddedListener;
+            roomAudienceService.leave(room, "a");
+            awaitUntil(() -> fakeContainer.removes.get() == 2, Duration.ofSeconds(2));
 
             // 退订虽然抛异常，但房间仍能继续新订阅；新订阅暂不自动确认。
-            redis.autoConfirm = false;
+            fakeContainer.autoConfirm = false;
             WebSocketConnection second = authenticating("b");
-            Future<Boolean> secondJoin = executor.submit(() -> registry.join(binding(room), second, TIMEOUT));
-            awaitUntil(() -> redis.adds.get() == 2, Duration.ofSeconds(2));
+            Future<Boolean> secondJoin = executor.submit(() -> roomAudienceService.join(binding(room), second, TIMEOUT));
+            awaitUntil(() -> fakeContainer.adds.get() == 2, Duration.ofSeconds(2));
 
             // 旧监听器发来迟到确认，不能把新订阅误标为就绪。
             String channel = RoomMessageChannel.of(room);
@@ -317,101 +317,101 @@ class RoomAudienceServiceTest {
             assertFalse(secondJoin.isDone());
 
             // 只有新监听器确认才放行。
-            ((SubscriptionListener) redis.lastAddedListener)
+            ((SubscriptionListener) fakeContainer.lastAddedListener)
                     .onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
             assertTrue(secondJoin.get(2, TimeUnit.SECONDS));
             // 旧监听器仍留在容器里，广播一次也只能收到一条弹幕。
             assertTrue(second.markReady());
-            redis.publish(room, "{\"id\":1}");
+            fakeContainer.publish(room, "{\"id\":1}");
             assertEquals(1, second.messageSnapshot().size());
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 停机跳过空房保留期并验证首次移除失败后再次尝试。 */
     @Test
     void shutdownStopsRoomThreadAndRetriesFailedRemoval() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        redis.failFirstRemoval = true;
-        RoomAudienceService registry = createRegistry(redis, Duration.ofSeconds(30));
+        FakeContainer fakeContainer = new FakeContainer();
+        fakeContainer.failFirstRemoval = true;
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ofSeconds(30));
         UUID room = UUID.randomUUID();
-        assertTrue(registry.join(binding(room), authenticating("a"), TIMEOUT));
-        registry.leave(room, "a");
-        registry.shutdown();
-        assertTrue(redis.roomThread.isVirtual());
-        assertFalse(redis.roomThread.isAlive());
-        assertEquals(2, redis.removes.get());
-        assertTrue(redis.listenersByChannel.get(RoomMessageChannel.of(room)).isEmpty());
+        assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
+        roomAudienceService.leave(room, "a");
+        roomAudienceService.shutdown();
+        assertTrue(fakeContainer.roomThread.isVirtual());
+        assertFalse(fakeContainer.roomThread.isAlive());
+        assertEquals(2, fakeContainer.removes.get());
+        assertTrue(fakeContainer.listenersByChannel.get(RoomMessageChannel.of(room)).isEmpty());
     }
 
     /** 模拟订阅断线，重新确认前不得放行新观众。 */
     @Test
     void connectionLostRevokesReadinessUntilResubscribeConfirms() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        RoomSubscriptionRedis subscriber = new RoomSubscriptionRedis(redis);
-        RoomAudienceService registry = new RoomAudienceService(subscriptionService(subscriber), Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        RoomSubscriptionRedis roomSubscriptionRedis = new RoomSubscriptionRedis(fakeContainer);
+        RoomAudienceService roomAudienceService = new RoomAudienceService(subscriptionService(roomSubscriptionRedis), Duration.ZERO);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
-            assertTrue(registry.join(binding(room), authenticating("a"), TIMEOUT));
-            MessageListener listener = redis.lastAddedListener;
+            assertTrue(roomAudienceService.join(binding(room), authenticating("a"), TIMEOUT));
+            MessageListener messageListener = fakeContainer.lastAddedListener;
 
             // 模拟 Pub/Sub 连接断开：撤销就绪状态。
-            subscriber.notifyConnectionLost();
+            roomSubscriptionRedis.notifyConnectionLost();
 
             // 断线期间新人加入，必须等待重新订阅确认。
-            Future<Boolean> secondJoin = executor.submit(() -> registry.join(binding(room), authenticating("b"), TIMEOUT));
+            Future<Boolean> secondJoin = executor.submit(() -> roomAudienceService.join(binding(room), authenticating("b"), TIMEOUT));
             Thread.sleep(60);
             assertFalse(secondJoin.isDone());
 
             // 模拟重连后容器重新确认该频道。
             String channel = RoomMessageChannel.of(room);
-            ((SubscriptionListener) listener).onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
+            ((SubscriptionListener) messageListener).onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
             assertTrue(secondJoin.get(2, TimeUnit.SECONDS));
-            assertEquals(1, redis.adds.get());
+            assertEquals(1, fakeContainer.adds.get());
         } finally {
-            registry.shutdown();
-            subscriber.shutdown();
+            roomAudienceService.shutdown();
+            roomSubscriptionRedis.shutdown();
         }
     }
 
     /** 让最后一人离开与新成员登记竞争，验证新成员仍有有效订阅。 */
     @Test
     void lastLeaveRacingWithJoinKeepsNewConnectionSubscribed() throws Exception {
-        FakeContainer redis = new FakeContainer();
-        RoomAudienceService registry = createRegistry(redis, Duration.ZERO);
+        FakeContainer fakeContainer = new FakeContainer();
+        RoomAudienceService roomAudienceService = createRegistry(fakeContainer, Duration.ZERO);
         UUID room = UUID.randomUUID();
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             for (int i = 0; i < 100; i++) {
-                assertTrue(registry.join(binding(room), authenticating("old"), TIMEOUT));
+                assertTrue(roomAudienceService.join(binding(room), authenticating("old"), TIMEOUT));
                 CountDownLatch start = new CountDownLatch(1);
                 Future<?> leave = executor.submit(() -> {
                     start.await();
-                    registry.leave(room, "old");
+                    roomAudienceService.leave(room, "old");
                     return null;
                 });
                 Future<Boolean> join = executor.submit(() -> {
                     start.await();
-                    return registry.join(binding(room), authenticating("new"), TIMEOUT);
+                    return roomAudienceService.join(binding(room), authenticating("new"), TIMEOUT);
                 });
                 start.countDown();
                 leave.get(2, TimeUnit.SECONDS);
                 assertTrue(join.get(2, TimeUnit.SECONDS));
-                assertEquals(1, registry.getConnectionCount(room));
-                assertEquals("new", registry.snapshot(room).getFirst().connectionId());
-                assertTrue(registry.hasActiveSubscription(room));
+                assertEquals(1, roomAudienceService.getConnectionCount(room));
+                assertEquals("new", roomAudienceService.snapshot(room).getFirst().connectionId());
+                assertTrue(roomAudienceService.hasActiveSubscription(room));
 
-                registry.leave(room, "new");
-                awaitUntil(() -> !registry.hasActiveSubscription(room), Duration.ofSeconds(2));
+                roomAudienceService.leave(room, "new");
+                awaitUntil(() -> !roomAudienceService.hasActiveSubscription(room), Duration.ofSeconds(2));
             }
         } finally {
-            registry.shutdown();
+            roomAudienceService.shutdown();
         }
     }
 
     /** 使用可控监听容器和指定空房保留期构建观众服务。 */
-    private static RoomAudienceService createRegistry(FakeContainer redis, Duration retireDelay) {
-        return new RoomAudienceService(subscriptionService(new RoomSubscriptionRedis(redis)), retireDelay);
+    private static RoomAudienceService createRegistry(FakeContainer fakeContainer, Duration retireDelay) {
+        return new RoomAudienceService(subscriptionService(new RoomSubscriptionRedis(fakeContainer)), retireDelay);
     }
 
     /** 构造指向指定房间的已兑换身份。 */
@@ -420,13 +420,13 @@ class RoomAudienceServiceTest {
     }
 
     /** 组装真实仓储适配链，保留监听器的注册与移除语义。 */
-    private static RoomSubscriptionService subscriptionService(RoomSubscriptionRedis redis) {
-        return new RoomSubscriptionService(new RoomSubscriptionRepositoryImpl(redis), new WebSocketLifecycleService());
+    private static RoomSubscriptionService subscriptionService(RoomSubscriptionRedis roomSubscriptionRedis) {
+        return new RoomSubscriptionService(new RoomSubscriptionRepositoryImpl(roomSubscriptionRedis), new WebSocketLifecycleService());
     }
 
     /** 构造已交首帧但尚未绑定房间的连接。 */
     private static WebSocketConnection authenticating(String id) {
-        WebSocketTransport socket = (WebSocketTransport) Proxy.newProxyInstance(
+        WebSocketTransport webSocketTransport = (WebSocketTransport) Proxy.newProxyInstance(
                 WebSocketTransport.class.getClassLoader(),
                 new Class<?>[] { WebSocketTransport.class },
                 (proxy, method, args) -> switch (method.getName()) {
@@ -436,7 +436,7 @@ class RoomAudienceServiceTest {
                 }
         );
         WebSocketConnection connection = new WebSocketConnection(
-                socket, 100, Duration.ofSeconds(5)
+                webSocketTransport, 100, Duration.ofSeconds(5)
         );
         assertTrue(connection.submitFrame("auth"));
         return connection;
@@ -491,10 +491,10 @@ class RoomAudienceServiceTest {
 
         /** 按测试开关控制注册阻塞、失败和确认顺序。 */
         @Override
-        public void addMessageListener(MessageListener listener, Topic topic) {
+        public void addMessageListener(MessageListener messageListener, Topic topic) {
             roomThread = Thread.currentThread();
             adds.incrementAndGet();
-            lastAddedListener = listener;
+            lastAddedListener = messageListener;
             String channel = topic.getTopic();
             if (blockedChannel == null || blockedChannel.equals(channel)) {
                 subscribeStarted.countDown();
@@ -510,15 +510,15 @@ class RoomAudienceServiceTest {
                     throw new IllegalStateException(e);
                 }
             }
-            listenersByChannel.computeIfAbsent(channel, k -> new CopyOnWriteArrayList<>()).add(listener);
-            if (autoConfirm && listener instanceof SubscriptionListener sub) {
-                sub.onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
+            listenersByChannel.computeIfAbsent(channel, k -> new CopyOnWriteArrayList<>()).add(messageListener);
+            if (autoConfirm && messageListener instanceof SubscriptionListener subscriptionListener) {
+                subscriptionListener.onChannelSubscribed(channel.getBytes(StandardCharsets.UTF_8), 1);
             }
         }
 
         /** 模拟退订时的阻塞和异常，并记录移除次数。 */
         @Override
-        public void removeMessageListener(MessageListener listener, Topic topic) {
+        public void removeMessageListener(MessageListener messageListener, Topic topic) {
             int attempt = removes.incrementAndGet();
             if (failFirstRemoval && attempt == 1) {
                 throw new IllegalStateException("首次退订未执行");
@@ -536,7 +536,7 @@ class RoomAudienceServiceTest {
             }
             List<MessageListener> list = listenersByChannel.get(topic.getTopic());
             if (list != null) {
-                list.remove(listener);
+                list.remove(messageListener);
             }
         }
 
@@ -546,8 +546,8 @@ class RoomAudienceServiceTest {
             List<MessageListener> list = listenersByChannel.getOrDefault(channel, List.of());
             byte[] channelBytes = channel.getBytes(StandardCharsets.UTF_8);
             byte[] bodyBytes = payload.getBytes(StandardCharsets.UTF_8);
-            for (MessageListener listener : list) {
-                listener.onMessage(new DefaultMessage(channelBytes, bodyBytes), null);
+            for (MessageListener messageListener : list) {
+                messageListener.onMessage(new DefaultMessage(channelBytes, bodyBytes), null);
             }
         }
     }

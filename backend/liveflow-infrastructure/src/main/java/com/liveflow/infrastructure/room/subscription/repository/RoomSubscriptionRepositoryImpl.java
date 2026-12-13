@@ -16,18 +16,18 @@ import org.springframework.stereotype.Repository;
 @Profile("mysql & redis")
 public class RoomSubscriptionRepositoryImpl implements RoomSubscriptionRepository {
     /** 管理 Redis 频道监听器的注册与移除。 */
-    private final RoomSubscriptionRedis subscriptionRedis;
+    private final RoomSubscriptionRedis roomSubscriptionRedis;
 
     /** 注入 Redis 频道操作组件，监听器身份在注册和移除之间保持一致。 */
-    public RoomSubscriptionRepositoryImpl(RoomSubscriptionRedis subscriptionRedis) {
-        this.subscriptionRedis = subscriptionRedis;
+    public RoomSubscriptionRepositoryImpl(RoomSubscriptionRedis roomSubscriptionRedis) {
+        this.roomSubscriptionRedis = roomSubscriptionRedis;
     }
 
     /** 注册失败时保留原始异常，供订阅服务记录原因并清理可能已登记的监听器。 */
     @Override
-    public void subscribe(UUID roomId, RoomChannelListener listener) {
+    public void subscribe(UUID roomId, RoomChannelListener roomChannelListener) {
         try {
-            subscriptionRedis.subscribe(roomId, listener);
+            roomSubscriptionRedis.subscribe(roomId, roomChannelListener);
         } catch (RuntimeException failure) {
             throw new RoomSubscribeException("注册房间频道失败", failure);
         }
@@ -35,9 +35,9 @@ public class RoomSubscriptionRepositoryImpl implements RoomSubscriptionRepositor
 
     /** Redis 层先停用回调，再有限次尝试移除监听器。 */
     @Override
-    public void unsubscribe(UUID roomId, RoomChannelListener listener) {
+    public void unsubscribe(UUID roomId, RoomChannelListener roomChannelListener) {
         try {
-            subscriptionRedis.unsubscribe(roomId, listener);
+            roomSubscriptionRedis.unsubscribe(roomId, roomChannelListener);
         } catch (RuntimeException failure) {
             throw new RoomSubscribeException("移除房间频道失败", failure);
         }
@@ -46,6 +46,6 @@ public class RoomSubscriptionRepositoryImpl implements RoomSubscriptionRepositor
     /** 所有房间共享订阅连接，只需注册一次断线通知。 */
     @Override
     public void setConnectionLostCallback(Runnable callback) {
-        subscriptionRedis.setConnectionLostCallback(callback);
+        roomSubscriptionRedis.setConnectionLostCallback(callback);
     }
 }

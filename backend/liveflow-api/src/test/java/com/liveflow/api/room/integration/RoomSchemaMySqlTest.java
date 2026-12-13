@@ -21,7 +21,7 @@ class RoomSchemaMySqlTest {
     void enforcesUniqueRoomAndOwnerAndValidOwner() {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("mysql").web(WebApplicationType.NONE).run()) {
-            JdbcTemplate jdbc = context.getBean(JdbcTemplate.class);
+            JdbcTemplate jdbcTemplate = context.getBean(JdbcTemplate.class);
             String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             String firstUser = "room_a_" + suffix;
             String secondUser = "room_b_" + suffix;
@@ -29,32 +29,32 @@ class RoomSchemaMySqlTest {
             long firstId = 0;
             long secondId = 0;
             try {
-                jdbc.update("INSERT INTO users(username, password_hash, created_at, updated_at) "
+                jdbcTemplate.update("INSERT INTO users(username, password_hash, created_at, updated_at) "
                         + "VALUES (?, 'test-hash', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))", firstUser);
-                jdbc.update("INSERT INTO users(username, password_hash, created_at, updated_at) "
+                jdbcTemplate.update("INSERT INTO users(username, password_hash, created_at, updated_at) "
                         + "VALUES (?, 'test-hash', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))", secondUser);
-                firstId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, firstUser);
-                secondId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, secondUser);
+                firstId = jdbcTemplate.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, firstUser);
+                secondId = jdbcTemplate.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, secondUser);
                 long ownerId = firstId;
                 long otherId = secondId;
-                jdbc.update("INSERT INTO rooms(room_uuid, owner_user_id, title, created_at) "
+                jdbcTemplate.update("INSERT INTO rooms(room_uuid, owner_user_id, title, created_at) "
                         + "VALUES (?, ?, ?, UTC_TIMESTAMP(3))", roomId, ownerId, "直播😀");
-                assertEquals("直播😀", jdbc.queryForObject("SELECT title FROM rooms WHERE room_uuid = ?", String.class, roomId));
-                assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                assertEquals("直播😀", jdbcTemplate.queryForObject("SELECT title FROM rooms WHERE room_uuid = ?", String.class, roomId));
+                assertThrows(DataIntegrityViolationException.class, () -> jdbcTemplate.update(
                         "INSERT INTO rooms(room_uuid, owner_user_id, title, created_at) VALUES (?, ?, 'x', UTC_TIMESTAMP(3))",
                         UUID.randomUUID().toString(), ownerId));
-                assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                assertThrows(DataIntegrityViolationException.class, () -> jdbcTemplate.update(
                         "INSERT INTO rooms(room_uuid, owner_user_id, title, created_at) VALUES (?, ?, 'x', UTC_TIMESTAMP(3))",
                         roomId, otherId));
-                assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                assertThrows(DataIntegrityViolationException.class, () -> jdbcTemplate.update(
                         "INSERT INTO rooms(room_uuid, owner_user_id, title, created_at) VALUES (?, ?, 'x', UTC_TIMESTAMP(3))",
                         UUID.randomUUID().toString(), Long.MAX_VALUE));
                 assertThrows(DataIntegrityViolationException.class,
-                        () -> jdbc.update("DELETE FROM users WHERE id = ?", ownerId));
+                        () -> jdbcTemplate.update("DELETE FROM users WHERE id = ?", ownerId));
             } finally {
-                jdbc.update("DELETE FROM rooms WHERE room_uuid = ?", roomId);
-                if (firstId != 0) jdbc.update("DELETE FROM users WHERE id = ?", firstId);
-                if (secondId != 0) jdbc.update("DELETE FROM users WHERE id = ?", secondId);
+                jdbcTemplate.update("DELETE FROM rooms WHERE room_uuid = ?", roomId);
+                if (firstId != 0) jdbcTemplate.update("DELETE FROM users WHERE id = ?", firstId);
+                if (secondId != 0) jdbcTemplate.update("DELETE FROM users WHERE id = ?", secondId);
             }
         }
     }

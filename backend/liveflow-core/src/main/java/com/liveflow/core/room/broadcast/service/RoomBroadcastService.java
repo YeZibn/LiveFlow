@@ -16,11 +16,11 @@ public class RoomBroadcastService {
     /** 记录故障和定位信息，避免输出凭证及消息正文。 */
     private static final Logger log = LoggerFactory.getLogger(RoomBroadcastService.class);
     /** 向房间频道批量发布实时消息。 */
-    private final RoomBroadcastPublisher publisher;
+    private final RoomBroadcastPublisher roomBroadcastPublisher;
 
-    /** @param publisher 将消息发送至各自房间频道的发布器 */
-    public RoomBroadcastService(RoomBroadcastPublisher publisher) {
-        this.publisher = publisher;
+    /** @param roomBroadcastPublisher 将消息发送至各自房间频道的发布器 */
+    public RoomBroadcastService(RoomBroadcastPublisher roomBroadcastPublisher) {
+        this.roomBroadcastPublisher = roomBroadcastPublisher;
     }
 
     /**
@@ -34,7 +34,7 @@ public class RoomBroadcastService {
             return;
         }
         try {
-            publisher.publishBatch(messages);
+            roomBroadcastPublisher.publishBatch(messages);
         } catch (RoomBroadcastException failure) {
             log.error("实时广播失败，本批不重试，数量={}，原因={}",
                     messages.size(), failure.getCause().getClass().getSimpleName());

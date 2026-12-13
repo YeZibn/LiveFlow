@@ -23,7 +23,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** 用可控制提交结果的 Kafka 客户端检查多分区位点和失败边界。 */
 class RoomMessageBroadcastConsumerTest {
     /** 负责业务消息和传输载荷之间的转换。 */
-    private final JacksonRoomMessageCodec codec = new JacksonRoomMessageCodec(JsonMapper.builder().build());
+    private final JacksonRoomMessageCodec jacksonRoomMessageCodec = new JacksonRoomMessageCodec(JsonMapper.builder().build());
     /** 参与跨分区位点断言的测试分区。 */
     private final TopicPartition first = new TopicPartition("messages", 0);
     /** 参与跨分区位点断言的测试分区。 */
@@ -37,7 +37,7 @@ class RoomMessageBroadcastConsumerTest {
         RoomMessage message = new RoomMessage(UUID.randomUUID(), UUID.randomUUID(), 1, 42, "测试", Instant.now());
         ConsumerRecord<String, String> invalid = new ConsumerRecord<>("messages", 0, 4, "bad", "{broken");
         ConsumerRecord<String, String> valid = new ConsumerRecord<>(
-                "messages", 1, 9, message.roomId().toString(), codec.encode(message));
+                "messages", 1, 9, message.roomId().toString(), jacksonRoomMessageCodec.encode(message));
         return new ConsumerRecords<>(Map.of(first, List.of(invalid), second, List.of(valid)), offsets);
     }
 
@@ -51,7 +51,7 @@ class RoomMessageBroadcastConsumerTest {
                 throw new CommitFailedException();
             }
         }) {
-            var listener = new RoomMessageBroadcastConsumer(new RoomMessageBatchDecoder(codec),
+            var listener = new RoomMessageBroadcastConsumer(new RoomMessageBatchDecoder(jacksonRoomMessageCodec),
                     new RoomBroadcastService(messages -> fail("提交失败后不能广播")));
             assertThrows(CommitFailedException.class, () -> listener.consume(batch(), consumer));
         }
@@ -63,7 +63,7 @@ class RoomMessageBroadcastConsumerTest {
         try (var consumer = new MockConsumer<String, String>("latest")) {
             consumer.assign(List.of(first, second));
             AtomicInteger calls = new AtomicInteger();
-            var listener = new RoomMessageBroadcastConsumer(new RoomMessageBatchDecoder(codec),
+            var listener = new RoomMessageBroadcastConsumer(new RoomMessageBatchDecoder(jacksonRoomMessageCodec),
                     new RoomBroadcastService(messages -> {
                         assertEquals(offsets, consumer.committed(offsets.keySet()));
                         assertEquals(1, messages.size());

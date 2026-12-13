@@ -14,17 +14,17 @@ import org.springframework.stereotype.Component;
 @Profile("redis & kafka")
 public class RoomMessageBroadcastConsumer {
     /** 两个消费组共用的批次校验与解码逻辑。 */
-    private final RoomMessageBatchDecoder decoder;
+    private final RoomMessageBatchDecoder roomMessageBatchDecoder;
     /** 提交位点后执行实时分发。 */
-    private final RoomBroadcastService broadcastService;
+    private final RoomBroadcastService roomBroadcastService;
 
     /**
-     * @param decoder 解析原始批次并过滤坏消息
-     * @param broadcastService 处理有效弹幕的核心业务服务
+     * @param roomMessageBatchDecoder 解析原始批次并过滤坏消息
+     * @param roomBroadcastService 处理有效弹幕的核心业务服务
      */
-    public RoomMessageBroadcastConsumer(RoomMessageBatchDecoder decoder, RoomBroadcastService broadcastService) {
-        this.decoder = decoder;
-        this.broadcastService = broadcastService;
+    public RoomMessageBroadcastConsumer(RoomMessageBatchDecoder roomMessageBatchDecoder, RoomBroadcastService roomBroadcastService) {
+        this.roomMessageBatchDecoder = roomMessageBatchDecoder;
+        this.roomBroadcastService = roomBroadcastService;
     }
 
     /**
@@ -47,7 +47,7 @@ public class RoomMessageBroadcastConsumer {
     )
     public void consume(ConsumerRecords<String, String> records, Consumer<String, String> consumer) {
         consumer.commitSync(records.nextOffsets());
-        DecodedBatch batch = decoder.decodeBatch(records);
-        broadcastService.broadcast(batch.broadcastMessages());
+        DecodedBatch batch = roomMessageBatchDecoder.decodeBatch(records);
+        roomBroadcastService.broadcast(batch.broadcastMessages());
     }
 }

@@ -35,18 +35,18 @@ import org.springframework.stereotype.Component;
 public class RedisRoomBroadcastPublisher implements RoomBroadcastPublisher {
 
     /** 用于执行 Redis Pipeline。 */
-    private final StringRedisTemplate redisTemplate;
+    private final StringRedisTemplate stringRedisTemplate;
 
     /**
      * 创建 Redis 房间广播发布器。
      *
-     * @param redisTemplate 字符串 Redis 客户端
+     * @param stringRedisTemplate 字符串 Redis 客户端
      */
     public RedisRoomBroadcastPublisher(
-            StringRedisTemplate redisTemplate
+            StringRedisTemplate stringRedisTemplate
     ) {
-        this.redisTemplate = Objects.requireNonNull(
-                redisTemplate,
+        this.stringRedisTemplate = Objects.requireNonNull(
+                stringRedisTemplate,
                 "Redis 客户端不能为空"
         );
     }
@@ -94,7 +94,7 @@ public class RedisRoomBroadcastPublisher implements RoomBroadcastPublisher {
         }
 
         try {
-            List<Object> results = redisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+            List<Object> results = stringRedisTemplate.executePipelined((RedisCallback<Object>) connection -> {
                 // 每条弹幕仍然单独发布。Pipeline 只合并网络往返，执行结果在回调结束后读取。
                 for (RoomBroadcastMessage message : messages) {
                     connection.publish(channelOf(message), message.payload().getBytes(StandardCharsets.UTF_8));

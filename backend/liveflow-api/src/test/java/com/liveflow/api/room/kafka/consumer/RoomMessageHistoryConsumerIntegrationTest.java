@@ -116,7 +116,7 @@ class RoomMessageHistoryConsumerIntegrationTest {
         @Bean
         @Primary
         RoomMessageHistoryRepository historyTestRepository(
-                @Qualifier("roomMessageHistoryRepositoryImpl") RoomMessageHistoryRepository delegate,
+                @Qualifier("roomMessageHistoryRepositoryImpl") RoomMessageHistoryRepository roomMessageHistoryRepository,
                 AtomicInteger historyFailureCount) {
             return messages -> {
                 for (RoomMessage message : messages) {
@@ -128,7 +128,7 @@ class RoomMessageHistoryConsumerIntegrationTest {
                         throw new HistoryStorageException(new DataAccessResourceFailureException("测试数据库异常"));
                     }
                 }
-                delegate.saveBatch(messages);
+                roomMessageHistoryRepository.saveBatch(messages);
             };
         }
     }

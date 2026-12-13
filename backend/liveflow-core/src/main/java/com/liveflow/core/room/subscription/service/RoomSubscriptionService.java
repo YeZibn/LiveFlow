@@ -25,19 +25,19 @@ public class RoomSubscriptionService {
     /** 记录故障和定位信息，避免输出凭证及消息正文。 */
     private static final Logger log = LoggerFactory.getLogger(RoomSubscriptionService.class);
     /** 管理连接工作线程及幂等资源释放。 */
-    private final WebSocketLifecycleService lifecycle;
+    private final WebSocketLifecycleService webSocketLifecycleService;
     /** 按监听器身份登记和移除频道订阅。 */
-    private final RoomSubscriptionRepository repository;
+    private final RoomSubscriptionRepository roomSubscriptionRepository;
 
     /** 共享订阅仓储和连接生命周期服务，每个房间的状态单独保存。 */
-    public RoomSubscriptionService(RoomSubscriptionRepository repository, WebSocketLifecycleService lifecycle) {
-        this.lifecycle = lifecycle;
-        this.repository = repository;
+    public RoomSubscriptionService(RoomSubscriptionRepository roomSubscriptionRepository, WebSocketLifecycleService webSocketLifecycleService) {
+        this.webSocketLifecycleService = webSocketLifecycleService;
+        this.roomSubscriptionRepository = roomSubscriptionRepository;
     }
 
     /** 断线时由观众服务遍历当前实例的房间，撤销各房间的就绪状态。 */
     public void setConnectionLostCallback(Runnable callback) {
-        repository.setConnectionLostCallback(callback);
+        roomSubscriptionRepository.setConnectionLostCallback(callback);
     }
 
     /** 首位观众登记时持有房间锁，只启动线程，网络注册由新线程完成。 */
@@ -64,16 +64,16 @@ public class RoomSubscriptionService {
 
     /** 每代房间独享一个监听器，注册中途失败也要用原对象退订。 */
     private void runSubscription(LocalRoom room, Duration emptyDelay, Runnable removeRoom) {
-        RoomChannelListener listener = createListener(room);
+        RoomChannelListener roomChannelListener = createListener(room);
         try {
-            repository.subscribe(room.id(), listener);
+            roomSubscriptionRepository.subscribe(room.id(), roomChannelListener);
             awaitRetirement(room, emptyDelay.toNanos());
         } catch (InterruptedException stopped) {
             // 停机中断等待，仍然需要退订。
         } catch (RuntimeException failure) {
             log.warn("房间 {} 订阅失败", room.id(), failure);
         } finally {
-            retire(room, listener, removeRoom);
+            retire(room, roomChannelListener, removeRoom);
         }
     }
 
@@ -135,7 +135,7 @@ public class RoomSubscriptionService {
     }
 
     /** 先禁止新成员加入，释放锁后停止发送并退订，最后移除索引并通知等待者。 */
-    private void retire(LocalRoom room, RoomChannelListener listener, Runnable removeRoom) {
+    private void retire(LocalRoom room, RoomChannelListener roomChannelListener, Runnable removeRoom) {
         room.lock().lock();
         try {
             room.retire();
@@ -145,13 +145,13 @@ public class RoomSubscriptionService {
         }
         try {
             for (WebSocketConnection connection : room.members()) {
-                lifecycle.stopSending(connection);
+                webSocketLifecycleService.stopSending(connection);
             }
         } finally {
             // 清除停机中断标志，保证客户端仍能执行退订。
             Thread.interrupted();
             try {
-                repository.unsubscribe(room.id(), listener);
+                roomSubscriptionRepository.unsubscribe(room.id(), roomChannelListener);
             } catch (RuntimeException failure) {
                 log.warn("房间 {} 退订失败", room.id(), failure);
             } finally {

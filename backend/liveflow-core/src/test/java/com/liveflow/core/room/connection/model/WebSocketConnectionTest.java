@@ -20,11 +20,11 @@ import org.junit.jupiter.api.Test;
 /** 验证单连接状态流转、队列隔离与虚拟线程退出。 */
 class WebSocketConnectionTest {
     /** 管理连接工作线程及幂等资源释放。 */
-    private final WebSocketLifecycleService lifecycle = new WebSocketLifecycleService();
+    private final WebSocketLifecycleService webSocketLifecycleService = new WebSocketLifecycleService();
     /** 兑换成功后绑定的身份，关闭后保留供离房清理。 */
     private final RoomTicketBinding binding = new RoomTicketBinding(7L, UUID.randomUUID(), UUID.randomUUID());
     /** 模拟处于打开状态的传输通道。 */
-    private final WebSocketTransport openSocket = proxySocket("conn-1", true);
+    private final WebSocketTransport openWebSocketTransport = proxySocket("conn-1", true);
 
     /** 校验身份绑定、就绪与关闭各阶段的弹幕接收边界。 */
     @Test
@@ -50,8 +50,8 @@ class WebSocketConnectionTest {
         assertTrue(connection.isReady());
         assertTrue(connection.offerMessage("{\"messageId\":1}"));
 
-        assertTrue(lifecycle.close(connection));
-        assertFalse(lifecycle.close(connection));
+        assertTrue(webSocketLifecycleService.close(connection));
+        assertFalse(webSocketLifecycleService.close(connection));
         assertTrue(connection.isClosed());
         assertTrue(connection.messageSnapshot().isEmpty());
         assertFalse(connection.offerMessage("late"));
@@ -63,21 +63,21 @@ class WebSocketConnectionTest {
     void closingBeforeWorkerStartsDiscardsPendingTicket() {
         WebSocketConnection connection = createConnection();
         assertTrue(connection.submitFrame("ticket"));
-        assertTrue(lifecycle.close(connection));
-        assertThrows(InterruptedException.class, () -> lifecycle.awaitFrame(connection));
+        assertTrue(webSocketLifecycleService.close(connection));
+        assertThrows(InterruptedException.class, () -> webSocketLifecycleService.awaitFrame(connection));
         assertNull(connection.takeFrame());
-        assertTrue(connection.queue().isClosed());
+        assertTrue(connection.webSocketMessageQueue().isClosed());
     }
 
     /** 验证首帧等待与兑换共用同一截止时间。 */
     @Test
     void expirationRejectsLateFrameAndLateRedemption() throws Exception {
-        WebSocketConnection waiting = new WebSocketConnection(openSocket, 3, Duration.ofMillis(50));
-        WebSocketConnection redeeming = new WebSocketConnection(openSocket, 3, Duration.ofMillis(50));
+        WebSocketConnection waiting = new WebSocketConnection(openWebSocketTransport, 3, Duration.ofMillis(50));
+        WebSocketConnection redeeming = new WebSocketConnection(openWebSocketTransport, 3, Duration.ofMillis(50));
         assertTrue(redeeming.submitFrame("ticket"));
-        assertEquals("ticket", lifecycle.awaitFrame(redeeming));
+        assertEquals("ticket", webSocketLifecycleService.awaitFrame(redeeming));
         Thread.sleep(80);
-        assertThrows(TimeoutException.class, () -> lifecycle.awaitFrame(waiting));
+        assertThrows(TimeoutException.class, () -> webSocketLifecycleService.awaitFrame(waiting));
         assertFalse(waiting.submitFrame("late"));
         assertFalse(redeeming.tryJoin(binding));
     }
@@ -98,7 +98,7 @@ class WebSocketConnectionTest {
                 });
                 Future<Boolean> close = executor.submit(() -> {
                     start.await();
-                    return lifecycle.close(connection);
+                    return webSocketLifecycleService.close(connection);
                 });
                 start.countDown();
                 offer.get(2, TimeUnit.SECONDS);
@@ -114,16 +114,16 @@ class WebSocketConnectionTest {
     void closingInterruptsWorkerWaitingForFirstFrame() throws Exception {
         WebSocketConnection connection = createConnection();
         CompletableFuture<Boolean> interrupted = new CompletableFuture<>();
-        lifecycle.start(connection, () -> {
+        webSocketLifecycleService.start(connection, () -> {
             try {
-                lifecycle.awaitFrame(connection);
+                webSocketLifecycleService.awaitFrame(connection);
             } catch (InterruptedException expected) {
                 interrupted.complete(Thread.currentThread().isVirtual());
             } catch (TimeoutException failure) {
                 interrupted.completeExceptionally(failure);
             }
         });
-        lifecycle.close(connection);
+        webSocketLifecycleService.close(connection);
         assertTrue(connection.worker().join(Duration.ofSeconds(1)));
         assertTrue(interrupted.get(1, TimeUnit.SECONDS));
     }
@@ -134,35 +134,35 @@ class WebSocketConnectionTest {
         WebSocketConnection connection = createConnection();
         assertTrue(connection.submitFrame("ticket"));
         assertTrue(connection.tryJoin(binding));
-        lifecycle.stopSending(connection);
+        webSocketLifecycleService.stopSending(connection);
         assertFalse(connection.markReady());
         assertFalse(connection.offerMessage("late"));
-        assertTrue(connection.queue().isClosed());
+        assertTrue(connection.webSocketMessageQueue().isClosed());
     }
 
     /** 模拟写入不响应中断，要求回收时主动关闭底层通道。 */
     @Test
     void retiringRoomClosesReadyTransportAndStopsWorker() throws Exception {
         CompletableFuture<WebSocketTransport.CloseReason> closed = new CompletableFuture<>();
-        WebSocketTransport transport = (WebSocketTransport) Proxy.newProxyInstance(
+        WebSocketTransport webSocketTransport = (WebSocketTransport) Proxy.newProxyInstance(
                 WebSocketTransport.class.getClassLoader(), new Class<?>[] {WebSocketTransport.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "connectionId" -> "blocked";
                     case "close" -> closed.complete((WebSocketTransport.CloseReason) args[0]);
                     default -> null;
                 });
-        WebSocketConnection connection = new WebSocketConnection(transport, 3, Duration.ofSeconds(5));
+        WebSocketConnection connection = new WebSocketConnection(webSocketTransport, 3, Duration.ofSeconds(5));
         assertTrue(connection.submitFrame("ticket"));
         assertTrue(connection.tryJoin(binding));
         assertTrue(connection.markReady());
         CountDownLatch writing = new CountDownLatch(1);
-        lifecycle.start(connection, () -> {
+        webSocketLifecycleService.start(connection, () -> {
             writing.countDown();
             // 模拟已经进入网络写入、仅靠线程中断无法唤醒的连接。
             closed.join();
         });
         assertTrue(writing.await(1, TimeUnit.SECONDS));
-        lifecycle.stopSending(connection);
+        webSocketLifecycleService.stopSending(connection);
         assertEquals(WebSocketTransport.CloseReason.SERVICE_OVERLOAD, closed.get(1, TimeUnit.SECONDS));
         assertTrue(connection.worker().join(Duration.ofSeconds(1)));
         assertTrue(connection.isClosed());
@@ -171,7 +171,7 @@ class WebSocketConnectionTest {
 
     /** 构造小容量连接以观察队列和状态变化。 */
     private WebSocketConnection createConnection() {
-        return new WebSocketConnection(openSocket, 3, Duration.ofSeconds(5));
+        return new WebSocketConnection(openWebSocketTransport, 3, Duration.ofSeconds(5));
     }
 
     /** 仅模拟连接标识和开关状态，无需真实握手。 */

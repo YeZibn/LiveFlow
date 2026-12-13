@@ -75,8 +75,8 @@ public class AuthHttpConfiguration {
             ObjectProvider<SessionService> sessions,
             @Value("${liveflow.auth.session-cookie-name:__Host-lf_session}") String cookieName) {
         // ObjectProvider 延迟查找服务：未启用 Redis 时仍能启动，实际鉴权时才返回 503。
-        AuthRequestFilter filter = new AuthRequestFilter(sessions::getIfAvailable, cookieName);
-        FilterRegistrationBean<AuthRequestFilter> registration = new FilterRegistrationBean<>(filter);
+        AuthRequestFilter authRequestFilter = new AuthRequestFilter(sessions::getIfAvailable, cookieName);
+        FilterRegistrationBean<AuthRequestFilter> registration = new FilterRegistrationBean<>(authRequestFilter);
         registration.setOrder(-100);
         return registration;
     }

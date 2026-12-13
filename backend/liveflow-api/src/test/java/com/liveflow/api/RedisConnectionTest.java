@@ -25,13 +25,13 @@ class RedisConnectionTest {
                 .profiles("redis")
                 .web(WebApplicationType.NONE)
                 .run()) {
-            StringRedisTemplate redis = context.getBean(StringRedisTemplate.class);
+            StringRedisTemplate stringRedisTemplate = context.getBean(StringRedisTemplate.class);
             String key = "liveflow:test:redis-connection:" + UUID.randomUUID();
             try {
-                redis.opsForValue().set(key, "connected", Duration.ofSeconds(30));
-                assertEquals("connected", redis.opsForValue().get(key));
+                stringRedisTemplate.opsForValue().set(key, "connected", Duration.ofSeconds(30));
+                assertEquals("connected", stringRedisTemplate.opsForValue().get(key));
             } finally {
-                redis.delete(key);
+                stringRedisTemplate.delete(key);
             }
         }
     }

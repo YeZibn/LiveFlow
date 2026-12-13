@@ -17,17 +17,17 @@ import org.springframework.stereotype.Component;
 @Profile("mysql & kafka")
 public class RoomMessageHistoryConsumer {
     /** 两个消费组共用的批次校验与解码逻辑。 */
-    private final RoomMessageBatchDecoder decoder;
+    private final RoomMessageBatchDecoder roomMessageBatchDecoder;
     /** 在确认消费位点前完成历史持久化。 */
-    private final RoomMessageHistoryService historyService;
+    private final RoomMessageHistoryService roomMessageHistoryService;
 
     /**
-     * @param decoder 解析原始批次并过滤坏消息
-     * @param historyService 处理有效弹幕的核心业务服务
+     * @param roomMessageBatchDecoder 解析原始批次并过滤坏消息
+     * @param roomMessageHistoryService 处理有效弹幕的核心业务服务
      */
-    public RoomMessageHistoryConsumer(RoomMessageBatchDecoder decoder, RoomMessageHistoryService historyService) {
-        this.decoder = decoder;
-        this.historyService = historyService;
+    public RoomMessageHistoryConsumer(RoomMessageBatchDecoder roomMessageBatchDecoder, RoomMessageHistoryService roomMessageHistoryService) {
+        this.roomMessageBatchDecoder = roomMessageBatchDecoder;
+        this.roomMessageHistoryService = roomMessageHistoryService;
     }
 
     /**
@@ -49,9 +49,9 @@ public class RoomMessageHistoryConsumer {
             }
     )
     public void consume(List<ConsumerRecord<String, String>> records, Acknowledgment acknowledgment) {
-        DecodedBatch batch = decoder.decodeBatch(records);
+        DecodedBatch batch = roomMessageBatchDecoder.decodeBatch(records);
         try {
-            historyService.save(batch.messages());
+            roomMessageHistoryService.save(batch.messages());
         } catch (HistorySaveException failure) {
             throw new BatchListenerFailedException(
                     "历史弹幕写入失败", failure, batch.recordAt(failure.failedIndex()));

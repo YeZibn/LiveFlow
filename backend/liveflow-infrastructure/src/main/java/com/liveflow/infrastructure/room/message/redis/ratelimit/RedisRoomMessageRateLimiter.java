@@ -17,11 +17,11 @@ public class RedisRoomMessageRateLimiter implements RoomMessageRateLimiter {
     /** 隔离当前业务的 Redis 键空间。 */
     private static final String KEY_PREFIX = "liveflow:room:message:cooldown:";
     /** 访问 Redis 的客户端。 */
-    private final StringRedisTemplate redis;
+    private final StringRedisTemplate stringRedisTemplate;
 
-    /** @param redis 弹幕冷却 Redis 操作组件 */
-    public RedisRoomMessageRateLimiter(StringRedisTemplate redis) {
-        this.redis = Objects.requireNonNull(redis, "弹幕冷却 Redis 组件不能为空");
+    /** @param stringRedisTemplate 弹幕冷却 Redis 操作组件 */
+    public RedisRoomMessageRateLimiter(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = Objects.requireNonNull(stringRedisTemplate, "弹幕冷却 Redis 组件不能为空");
     }
 
     /** 申请账号发送资格；无法确认结果时拒绝放行。 */
@@ -33,7 +33,7 @@ public class RedisRoomMessageRateLimiter implements RoomMessageRateLimiter {
         }
         Boolean acquired;
         try {
-            acquired = redis.opsForValue().setIfAbsent(KEY_PREFIX + userId, "1", cooldown);
+            acquired = stringRedisTemplate.opsForValue().setIfAbsent(KEY_PREFIX + userId, "1", cooldown);
         } catch (DataAccessException failure) {
             // 命令可能已执行但响应丢失，不能假定冷却申请成功或失败。
             throw new RoomMessageRateLimitStorageException("弹幕冷却存储不可用", failure);

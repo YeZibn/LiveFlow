@@ -34,7 +34,7 @@ public class RoomAudienceService {
     /** 同一个房间 ID 在本实例只对应一个当前房间，退订结束前仍保留索引。 */
     private final Map<UUID, LocalRoom> rooms = new ConcurrentHashMap<>();
     /** 协调频道注册、断线恢复和退订。 */
-    private final RoomSubscriptionService subscriptionService;
+    private final RoomSubscriptionService roomSubscriptionService;
     /** 已确认订阅在空房后的保留时间。 */
     private final Duration emptyRoomDelay;
     /** 停机标志，设置后拒绝创建新房间。 */
@@ -42,25 +42,25 @@ public class RoomAudienceService {
 
     /** 从配置读取空房保留时间，默认在最后一人离开后保留已确认订阅 30 秒。 */
     @Autowired
-    public RoomAudienceService(RoomSubscriptionService subscriptionService,
+    public RoomAudienceService(RoomSubscriptionService roomSubscriptionService,
             @Value("${liveflow.room.websocket.empty-room-retire-delay-ms:30000}") long delayMillis) {
-        this(subscriptionService, Duration.ofMillis(delayMillis));
+        this(roomSubscriptionService, Duration.ofMillis(delayMillis));
     }
 
     /**
      * 设置空房保留时间并注册断线通知。传入零表示最后一人离开后立即开始回收。
      *
-     * @param subscriptionService 本实例共享的 房间订阅服务
+     * @param roomSubscriptionService 本实例共享的 房间订阅服务
      * @param emptyRoomDelay 已确认订阅的空房保留时长
      * @throws IllegalArgumentException 保留时长为负数
      */
-    public RoomAudienceService(RoomSubscriptionService subscriptionService, Duration emptyRoomDelay) {
+    public RoomAudienceService(RoomSubscriptionService roomSubscriptionService, Duration emptyRoomDelay) {
         if (emptyRoomDelay.isNegative()) {
             throw new IllegalArgumentException("空房保留时间不能小于 0");
         }
-        this.subscriptionService = subscriptionService;
+        this.roomSubscriptionService = roomSubscriptionService;
         this.emptyRoomDelay = emptyRoomDelay;
-        subscriptionService.setConnectionLostCallback(this::onConnectionLost);
+        roomSubscriptionService.setConnectionLostCallback(this::onConnectionLost);
     }
 
     /**
@@ -98,7 +98,7 @@ public class RoomAudienceService {
                     }
                     room.add(connection);
                     if (room.worker() == null) {
-                        subscriptionService.start(room, emptyRoomDelay, () -> removeRoom(room));
+                        roomSubscriptionService.start(room, emptyRoomDelay, () -> removeRoom(room));
                     }
                     room.changed().signalAll();
                     while (room.state() == State.SUBSCRIBING && !connection.isClosed()) {
@@ -183,7 +183,7 @@ public class RoomAudienceService {
     /** Lettuce 负责重连。再次收到确认之前，新连接不能收到 authenticated。 */
     private void onConnectionLost() {
         for (LocalRoom room : rooms.values()) {
-            subscriptionService.onConnectionLost(room);
+            roomSubscriptionService.onConnectionLost(room);
         }
     }
 
