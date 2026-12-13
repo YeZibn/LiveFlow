@@ -68,6 +68,6 @@
 
 跨源前端必须在 `LIVEFLOW_AUTH_ALLOWED_ORIGINS` 中按完整来源配置，例如 `https://app.example.com`，多个来源以英文逗号分隔。不允许通配符；默认不允许跨源访问，允许凭证的 CORS 响应只返回匹配的来源。不带 Origin 的请求仍可进入后续校验，因此这不是对非浏览器调用方的身份认证，也不能取代验证码和限流。反向代理需要正确保留来源和协议语义。固定请求头与严格 CORS 的组合用于浏览器 CSRF 防护，其边界参见 [OWASP CSRF 防护建议](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)。
 
-认证后，客户端携带会话 Cookie 请求 `GET /api/v1/auth/csrf?scope=session`，取得 `csrfToken` 和 `sessionId`，响应禁止缓存。后续写请求同时提交 Cookie、`X-Session-Id` 和 `X-CSRF-TOKEN`。服务端先核验 Cookie 对应的当前会话，再核验会话标识和 Token；另一个设备登录替换了会话后，旧 Cookie 将无法通过核验。登录接口调用核心用例签发会话，确认存储成功后设置 Cookie，响应体不含凭证。
+登录成功后，响应体直接返回 `userId`、`username`、`sessionId` 和 `csrfToken`。页面刷新或打开新标签页时，客户端可携带会话 Cookie 请求 `GET /api/v1/auth/csrf?scope=session`，取得 `csrfToken` 和 `sessionId`，响应禁止缓存。后续写请求同时提交 Cookie、`X-Session-Id` 和 `X-CSRF-TOKEN`。服务端先核验 Cookie 对应的当前会话，再核验会话标识和 Token；另一个设备登录替换了会话后，旧 Cookie 将无法通过核验。登录接口调用核心用例签发会话，确认存储成功后设置 Cookie，响应体不含凭证。
 
 默认 Cookie 名称为 `__Host-lf_session`，生产设置 Cookie 时应使用 HTTPS、`Secure`、`HttpOnly`、`Path=/` 且不设置 `Domain`；本地 HTTP 联调可显式设置 `LIVEFLOW_AUTH_SESSION_COOKIE_NAME=lf_session`，未来签发 Cookie 的代码也必须使用同一个配置。未启用 `redis` profile 时健康检查仍可访问，依赖会话的请求返回服务不可用。Spring Security 认证集成尚未实现，当前 HTTP 校验由 Servlet Filter 执行；后续接入 Spring Security 时需要迁移或协调该过滤顺序，避免重复或遗漏校验。

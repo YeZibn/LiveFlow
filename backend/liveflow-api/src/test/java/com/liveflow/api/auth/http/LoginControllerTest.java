@@ -1,8 +1,8 @@
 package com.liveflow.api.auth.http;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-
 import com.liveflow.api.auth.controller.LoginController;
 import com.liveflow.api.auth.exception.CaptchaExceptionHandler;
 import com.liveflow.api.auth.exception.LoginRateLimitExceptionHandler;
@@ -24,6 +24,9 @@ import com.liveflow.core.auth.session.model.LoginSession;
 import com.liveflow.core.auth.session.persistence.SessionRepository;
 import com.liveflow.core.auth.session.service.SessionService;
 
+import jakarta.servlet.http.Cookie;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.UUID;
 
@@ -114,7 +117,7 @@ class LoginControllerTest {
     }
 
     @Test
-    void successfulLoginReturnsCookieAndNonSecretResponse() throws Exception {
+    void successfulLoginReturnsCookieAndCurrentCsrfToken() throws Exception {
         MockHttpServletResponse response = mvc.perform(post("/api/v1/auth/login").servletPath("/api/v1/auth/login")
                 .contentType("application/json").header("X-Requested-By", "LiveFlow")
                 .content("{\"username\":\"Alice_01\",\"password\":\"correct\",\"captchaId\":\"550e8400-e29b-41d4-a716-446655440000\",\"captchaAnswer\":\"1\"}"))
@@ -132,10 +135,23 @@ class LoginControllerTest {
         String credential = cookie.substring(cookie.indexOf('=') + 1, cookie.indexOf(';'));
         assertEquals(store.current, sessions.authenticate(credential));
         String body = response.getContentAsString();
-        assertTrue(body.contains("Alice_01"));
-        assertTrue(body.contains(store.current.sessionId().toString()));
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode loginBody = mapper.readTree(body);
+        assertEquals("Alice_01", loginBody.get("username").asString());
+        assertEquals(store.current.sessionId().toString(), loginBody.get("sessionId").asString());
+        assertEquals(store.current.csrfToken(), loginBody.get("csrfToken").asString());
         assertFalse(body.contains(credential));
-        assertFalse(body.contains(store.current.csrfToken()));
+
+        // 模拟页面刷新，仅携带登录 Cookie 恢复同一会话的标识和令牌。
+        MockHttpServletResponse restored = mvc.perform(get("/api/v1/auth/csrf")
+                        .servletPath("/api/v1/auth/csrf")
+                        .param("scope", "session")
+                        .cookie(new Cookie("__Host-lf_session", credential)))
+                .andReturn().getResponse();
+        assertEquals(200, restored.getStatus());
+        JsonNode restoredBody = mapper.readTree(restored.getContentAsString());
+        assertEquals(loginBody.get("sessionId"), restoredBody.get("sessionId"));
+        assertEquals(loginBody.get("csrfToken"), restoredBody.get("csrfToken"));
     }
 
     @Test

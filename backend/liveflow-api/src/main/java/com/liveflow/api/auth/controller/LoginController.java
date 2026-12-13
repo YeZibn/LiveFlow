@@ -75,7 +75,7 @@ public class LoginController {
      * 只有会话存储确认写入成功，才设置 Cookie 并返回账号信息。
      *
      * @param request 用户提交的用户名和密码
-     * @return 账号摘要、会话 ID 和包含浏览器凭证的 Set-Cookie 响应头
+     * @return 账号摘要、会话 ID、CSRF Token 和包含浏览器凭证的 Set-Cookie 响应头
      */
     @PostMapping(value = "/login", consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.APPLICATION_JSON_VALUE)
@@ -110,9 +110,9 @@ public class LoginController {
                 .maxAge(remaining)
                 .build();
 
-        // 页面保存 sessionId 用于后续请求校验；会话凭证只通过 Cookie 交付。
+        // 页面保存 sessionId 和 csrfToken 用于后续写请求校验；会话凭证只通过 Cookie 交付。
         LoginResponse response = new LoginResponse(result.account().id(), result.account().username().value(),
-                issuedSession.session().sessionId().toString());
+                issuedSession.session().sessionId().toString(), issuedSession.session().csrfToken());
         return ResponseEntity.ok()
                 .header(HttpHeaders.SET_COOKIE, cookie.toString())
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
