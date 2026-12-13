@@ -12,6 +12,15 @@ spring:
       properties:
         # 避免同一 Producer 内部重试重复写入；不等于 HTTP 请求幂等。
         enable.idempotence: true
+        # 限制 send() 同步拉取元数据或等待缓冲区的阻塞时间，避免拖死 HTTP 线程。
+        max.block.ms: 2000
+        # 轻微攒批窗口，兼顾低延迟与吞吐。
+        linger.ms: 5
+        # 单次发往 Broker 等待 ACK 的超时时间。
+        request.timeout.ms: 3000
+        # 从 send() 返回到放弃投递的总时长上限（须 >= linger.ms + request.timeout.ms），
+        # 避免 HTTP 3 秒超时后很久才把过期弹幕重试写入。
+        delivery.timeout.ms: 5000
     consumer:
       # 字符串序列化与生产者一致；历史组位点策略由专用监听器设置。
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
