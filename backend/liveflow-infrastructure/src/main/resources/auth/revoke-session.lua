@@ -1,8 +1,32 @@
--- KEYS[1]：账号的当前会话 Hash。
--- ARGV[1..2]：期望删除的会话 ID 和凭证摘要。
--- 返回 1 表示删除成功，0 表示会话不存在或字段不匹配。
+-- 退出登录时删除当前会话。
+-- KEYS[1]：会话 Key
+-- ARGV[1]：请求携带的会话 ID
+-- ARGV[2]：请求对应的凭证摘要
+--
+-- 返回 1 表示删除成功，0 表示会话不存在或不匹配。
 
--- 检查和删除在同一脚本内执行，防止旧会话退出时删除新会话。
-if redis.call('HGET', KEYS[1], 'sessionId') ~= ARGV[1] then return 0 end
-if redis.call('HGET', KEYS[1], 'credentialHash') ~= ARGV[2] then return 0 end
-return redis.call('DEL', KEYS[1])
+local key = KEYS[1]
+local sessionId = ARGV[1]
+local credentialHash = ARGV[2]
+
+-- 获取 Redis 中当前会话的信息。
+local currentSession = redis.call('HMGET', key,
+    'sessionId',
+    'credentialHash'
+)
+
+local currentSessionId = currentSession[1]
+local currentCredentialHash = currentSession[2]
+
+-- 旧会话不能删除后来登录产生的新会话。
+if currentSessionId ~= sessionId then
+    return 0
+end
+
+-- 确认凭证摘要与当前会话一致。
+if currentCredentialHash ~= credentialHash then
+    return 0
+end
+
+-- 会话匹配，执行删除。
+return redis.call('DEL', key)
