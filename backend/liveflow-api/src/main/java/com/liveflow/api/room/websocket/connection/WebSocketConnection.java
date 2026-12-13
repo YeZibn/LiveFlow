@@ -1,352 +1,253 @@
 package com.liveflow.api.room.websocket.connection;
 
 import com.liveflow.api.room.websocket.message.WebSocketMessageQueue;
-import com.liveflow.api.room.websocket.message.WebSocketMessageSender;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.springframework.web.socket.WebSocketSession;
-import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 服务端的一条房间 WebSocket 连接。
+ * 单条连接持有自己的身份、首帧、待发队列和工作线程。
+ * 连接锁只保护状态变化，网络操作和房间操作都在锁外执行。
  *
- * <p>保存服务端确认的身份，管理连接状态、认证计时和独立的弹幕队列与发送器。
- * 正常状态流转：WAITING → AUTHENTICATING → AUTHENTICATED → JOINED → READY → CLOSED。
+ * <p>容器线程提交认证首帧，连接线程取出首帧并完成鉴权，Redis 回调线程只向队列追加弹幕。
  *
- * <p>连接管理器收到首帧时调用 tryBeginAuthentication，兑换 Ticket 后调用
- * tryCompleteAuthentication。此时只确认了连接资格，订阅和房间登记仍可能失败。
- * 登记后 Redis 回调就可能找到这条连接，因此要等连接管理器写出 authenticated，
- * 再由 markReady 启动发送线程并允许弹幕入队。此前到达的弹幕直接丢弃。
- *
- * <p>任何未关闭状态都可能因断开或异常进入 CLOSED。关闭后，迟到的认证结果、
- * 订阅确认或写出回调都不能让连接重新进入 READY。
- * 状态锁只保护短暂的内存操作，不在锁内执行 Redis、MySQL 或 WebSocket 网络 I/O。
+ * <p>同一连接的状态变更由 synchronized 串行处理。需要同时操作房间和连接时，先取得房间锁，
+ * 再调用连接的同步方法。关闭连接后先释放连接锁，再由工作线程离房。
  */
 public final class WebSocketConnection {
-    /** 一条连接的生命周期状态。 */
-    private enum State {
-        /** 已握手，等待认证首帧。 */
-        WAITING,
-        /** 已收到认证首帧，正在检查 Ticket 和连接资格。 */
-        AUTHENTICATING,
-        /** Ticket、Session 和房间检查通过，但还不能接收弹幕。 */
-        AUTHENTICATED,
-        /** Redis 订阅已确认，房间成员已登记，等待 authenticated 写出。 */
-        JOINED,
-        /** 已登记房间且调用方已成功发送 authenticated，可以接收弹幕。 */
-        READY,
-        /** 连接已经结束，不能再次认证或接收弹幕。 */
-        CLOSED
-    }
-
     /**
-     * 连接管理器接收的生命周期事件。回调在连接锁外执行，
-     * 避免清理房间时与持有房间锁的加入线程反向等待。
-     */
-    public interface Listener {
-        /** 超时线程已经关闭队列并将连接标记为 CLOSED，管理器负责移除记录和关闭网络连接。 */
-        void onAuthenticationTimeout(WebSocketConnection connection);
-
-        /** 发送失败或意外中断时，由管理器发起统一关闭流程。 */
-        void onMessageSendFailure(WebSocketConnection connection);
-    }
-
-    /** 这条连接对应的底层 WebSocket。 */
-    private final WebSocketSession socket;
-    /** 这条连接自己的待发弹幕队列。 */
-    private final WebSocketMessageQueue messageQueue;
-    /** 当前连接独占的微批发送器。 */
-    private final WebSocketMessageSender messageSender;
-    /** 基于单调时钟的 Ticket 鉴权截止时间，不覆盖后续 Redis 订阅等待。 */
-    private final long authenticationDeadlineNanos;
-
-    /** 由创建该连接的管理器接收超时和发送失败事件。 */
-    private final Listener listener;
-
-    /** 登记连接后才启动。引用为空表示尚未启动，后续在连接锁内检查，避免重复创建。 */
-    private Thread authenticationTimeoutThread;
-
-    /** 当前连接状态；由连接对象的状态锁保护。 */
-    private State state = State.WAITING;
-
-    /** 服务端兑换 Ticket 后确认的用户、会话和目标房间。认证前为空，不保存 Ticket 原文。 */
-    private RoomTicketBinding binding;
-
-    /**
-     * 仅在本地成员登记成功后记录。关闭后仍保留，供管理器在锁外移除成员。
-     * 仅有目标房间而尚未登记时，不能据此执行离房清理。
-     */
-    private UUID joinedRoomId;
-
-    /**
-     * 创建连接及独立的消息队列和发送器。登记连接后启动超时检查，
-     * 认证响应写出后才启动弹幕发送线程。
+     * 正常顺序为等待首帧、开始鉴权、登记入房、允许接收弹幕。任一阶段均可进入 CLOSED。
      *
-     * @param socket 底层 WebSocket 会话
-     * @param authenticationTimeout 等待首帧和兑换 Ticket 共用的时限
-     * @param queueCapacity 本连接最多保留的待发弹幕数量
-     * @param jsonMapper 发送器使用的 JSON 映射器
-     * @param batchMaxMessages 单批弹幕数量上限
-     * @param batchMaxWait 等到首条弹幕后允许继续合批的最长时间
-     * @param listener 处理认证超时和弹幕发送失败的监听器
-     * @throws IllegalArgumentException 认证时限、队列容量或微批参数不合法
+     * <p>WAITING 等待首帧。AUTHENTICATING 表示首帧已提交，Ticket 仍需核验。
+     *
+     * <p>JOINED 只表示身份已绑定，可能仍在等 Redis 确认或写出认证响应。
+     *
+     * <p>READY 才允许弹幕入队。CLOSED 是终态，迟到的确认不能重新开启连接。
      */
-    public WebSocketConnection(
-            WebSocketSession socket,
-            Duration authenticationTimeout,
-            int queueCapacity,
-            JsonMapper jsonMapper,
-            int batchMaxMessages,
-            Duration batchMaxWait,
-            Listener listener
-    ) {
-        this.socket = Objects.requireNonNull(socket, "WebSocket 连接不能为空");
-        this.listener = Objects.requireNonNull(listener, "连接事件监听器不能为空");
-        Objects.requireNonNull(authenticationTimeout, "认证超时时间不能为空");
-        if (authenticationTimeout.isZero() || authenticationTimeout.isNegative()) {
-            throw new IllegalArgumentException("认证超时时间必须大于 0");
-        }
+    private enum State {
+        WAITING, AUTHENTICATING, JOINED, READY, CLOSED
+    }
 
-        // 从创建连接开始计时，超时线程等待调度的时间也包含在内。
-        this.authenticationDeadlineNanos = System.nanoTime() + authenticationTimeout.toNanos();
-        this.messageQueue = new WebSocketMessageQueue(queueCapacity);
-        this.messageSender = new WebSocketMessageSender(
-                socket, messageQueue, jsonMapper, batchMaxMessages, batchMaxWait,
-                this::handleMessageSendFailure
-        );
+    private final WebSocketSession socket;
+    /** 每条连接独占一个有界队列，慢客户端只会丢弃自己的待发弹幕。 */
+    private final WebSocketMessageQueue queue;
+    /** 基于单调时钟的截止时间。等待首帧和登记身份共用这一期限。 */
+    private final long authDeadlineNanos;
+    // 只传递一次客户端首帧，取出后释放引用，避免连接长期持有 Ticket。
+    private CompletableFuture<String> firstFrame = new CompletableFuture<>();
+    private State state = State.WAITING;
+    /** 登记成功后保留身份信息，便于关闭时找到所属房间，无需保留 Ticket 原文。 */
+    private RoomTicketBinding binding;
+    /** 连接管理器启动的唯一工作线程，负责首帧鉴权和后续串行发送。 */
+    private Thread worker;
+
+    /**
+     * 从创建连接开始计算首帧和 Ticket 兑换共用的时限。
+     *
+     * @param socket 已完成握手的底层会话
+     * @param capacity 本连接最多缓存的单条弹幕数，不包含已取出的批次
+     * @param authTimeout 从构建连接开始计算的鉴权时长
+     * @throws IllegalArgumentException 队列容量不为正数
+     */
+    public WebSocketConnection(WebSocketSession socket, int capacity, Duration authTimeout) {
+        this.socket = Objects.requireNonNull(socket);
+        this.queue = new WebSocketMessageQueue(capacity);
+        this.authDeadlineNanos = System.nanoTime() + authTimeout.toNanos();
     }
 
     /**
-     * 登记到连接表后启动一次认证超时检查。
-     * 首帧可能先于本方法到达，正在兑换 Ticket 的连接也需要超时保护。
+     * 管理器先登记连接再启动线程，避免关闭事件遗漏尚未启动的线程。
+     *
+     * <p>先保存线程引用再启动，使关闭路径能找到正在等待首帧的线程。每条连接只调用一次。
+     *
+     * @param lifecycle 从等待首帧到退出房间的完整处理流程
      */
-    public synchronized void startAuthenticationTimeout() {
-        if (authenticationTimeoutThread != null) {
-            return;
-        }
-        if (state != State.WAITING && state != State.AUTHENTICATING) {
-            return;
-        }
-
-        authenticationTimeoutThread = Thread.ofVirtual()
-                .name("room-auth-timeout")
-                .start(this::waitForAuthenticationTimeout);
+    synchronized void start(Runnable lifecycle) {
+        worker = Thread.ofVirtual().name("room-ws-" + connectionId()).unstarted(lifecycle);
+        worker.start();
     }
 
     /**
-     * 检查首帧资格并切换状态，避免重复兑换 Ticket。
-     * @return 尚在期限内且首次进入认证流程时返回 true
+     * 容器线程只投递一次首帧。重复提交或超时都按协议错误处理。
+     *
+     * <p>状态检查和首帧交接在同一把锁内完成，后续文本帧不能覆盖之前提交的 Ticket。
+     *
+     * @param payload 客户端发来的完整文本，尚未解析
+     * @return 成功交给工作线程时返回 true。重复提交、连接关闭或超时均返回 false
      */
-    public synchronized boolean tryBeginAuthentication() {
-        if (state != State.WAITING) {
-            return false;
-        }
-        // 即使超时线程尚未被调度，也要拒绝迟到的首帧。
-        if (isAuthenticationExpired()) {
+    public synchronized boolean submitFrame(String payload) {
+        if (state != State.WAITING || firstFrame == null || authenticationExpired()) {
             return false;
         }
         state = State.AUTHENTICATING;
+        firstFrame.complete(payload);
         return true;
     }
 
     /**
-     * 原子保存认证身份并结束 Ticket 计时。Redis 订阅使用独立的等待期限。
-     * @param binding 服务端兑换 Ticket 得到的身份和目标房间
-     * @return 连接仍在认证且未超时时返回 true，迟到的结果不会写入连接
-     */
-    public synchronized boolean tryCompleteAuthentication(RoomTicketBinding binding) {
-        Objects.requireNonNull(binding, "Ticket 身份绑定信息不能为空");
-        // 兑换期间没有持有连接锁，客户端可能已经断开。
-        if (state != State.AUTHENTICATING) {
-            return false;
-        }
-        if (isAuthenticationExpired()) {
-            return false;
-        }
-
-        this.binding = binding;
-        state = State.AUTHENTICATED;
-        stopAuthenticationTimeout();
-        return true;
-    }
-
-    /**
-     * Redis 订阅确认后，在连接锁内完成成员登记、记录房间 ID 和切换状态。
-     * 关闭线程只能看到登记前或登记后的完整结果，避免遗漏房间清理。
+     * 等待时不能持有连接锁，否则容器线程无法提交首帧。
      *
-     * @param roomId 准备登记的房间，必须与 Ticket 绑定一致
-     * @param registerMember 仅更新本地成员表，禁止在此回调中执行网络或数据库操作
-     * @return 成功进入 JOINED 时返回 true，重复登记或房间不匹配时返回 false
+     * <p>即使首帧在线程开始等待前就已提交，也能直接取得结果。等待结束后清除连接对首帧的引用。
+     *
+     * @return 待解析的认证文本
+     * @throws InterruptedException 等待期间连接被关闭或线程被中断
+     * @throws TimeoutException 在剩余鉴权时间内未收到首帧
      */
-    public synchronized boolean joinIfAuthenticated(UUID roomId, Runnable registerMember) {
-        Objects.requireNonNull(roomId, "房间 ID 不能为空");
-        Objects.requireNonNull(registerMember, "房间成员登记动作不能为空");
-        if (state != State.AUTHENTICATED) {
-            return false;
+    String awaitFrame() throws InterruptedException, TimeoutException {
+        try {
+            long remaining = authDeadlineNanos - System.nanoTime();
+            return firstFrame.get(remaining, TimeUnit.NANOSECONDS);
+        } catch (ExecutionException failure) {
+            throw new IllegalStateException("接收认证首帧失败", failure);
+        } finally {
+            synchronized (this) {
+                firstFrame = null;
+            }
         }
-        if (!binding.roomId().equals(roomId)) {
-            return false;
-        }
+    }
 
-        registerMember.run();
-        joinedRoomId = roomId;
+    /** 检查是否已超过鉴权期限。该检查不会强制中止正在执行的 Ticket 兑换。 */
+    boolean authenticationExpired() {
+        return System.nanoTime() - authDeadlineNanos >= 0;
+    }
+
+    /**
+     * 仅在房间锁内绑定身份。此时订阅可能仍未确认，暂不允许弹幕入队。
+     *
+     * @param binding 兑换 Ticket 得到的用户、登录会话及房间信息
+     * @return 仍处于鉴权阶段且未超时时绑定成功，其他情况不改变原状态
+     */
+    public synchronized boolean tryJoin(RoomTicketBinding binding) {
+        if (!canJoin()) {
+            return false;
+        }
+        this.binding = Objects.requireNonNull(binding);
         state = State.JOINED;
         return true;
     }
 
     /**
-     * authenticated 成功发送后标记 ready；调用方必须先完成订阅确认与房间登记。
-     * 网络写出由调用方在锁外完成；写出期间连接已关闭时不能重新标记 ready。
-     * @return 成功进入 READY 为 true，状态不允许或尚未登记房间为 false
+     * 只有 authenticated 写出成功后才能开始接收弹幕。
+     *
+     * <p>这里以服务端同步写入返回为准，协议没有额外的客户端确认帧。
+     *
+     * @return 从 JOINED 转入 READY 时返回 true。写入期间若已关闭，返回 false
      */
     public synchronized boolean markReady() {
         if (state != State.JOINED) {
             return false;
         }
         state = State.READY;
-        // 启动和关闭由同一把锁协调，重复调用 markReady 不会再次启动线程。
-        messageSender.start();
         return true;
     }
 
     /**
-     * 将单条房间弹幕放入当前连接队列；只有 READY 状态允许入队。
-     * 队列满时先删除一条最旧的待发弹幕。本方法不发送 WebSocket。
-     * @param payload 单条弹幕的 JSON 字符串
-     * @return 入队成功为 true；连接未 ready 或已经关闭为 false
+     * 仅 READY 状态接受弹幕。认证响应写出前到达的消息直接丢弃，不会在认证后补发。
+     *
+     * @param payload Redis 收到的单条弹幕 JSON
+     * @return 成功入队时返回 true。队满会先淘汰最旧的一条，未就绪或队列关闭时返回 false
      */
     public synchronized boolean offerMessage(String payload) {
-        Objects.requireNonNull(payload, "弹幕消息不能为空");
-        if (state != State.READY) {
-            return false;
-        }
-        // 保持连接锁直到入队结束，避免通过状态检查后与关闭清空队列交错。
-        return messageQueue.offer(payload);
+        return state == State.READY && queue.offer(payload);
     }
 
     /**
-     * 首次标记连接关闭并清空队列；底层 Socket 和房间清理由调用方在锁外负责。
-     * @return 首次标记关闭为 true；之前已关闭为 false
+     * 房间订阅失效时停止发送，工作线程负责离房及关闭底层连接。
+     *
+     * <p>关闭队列会清空待发消息并唤醒取批线程。已经开始的同步写入需要等网络调用返回。
+     *
+     * <p>此方法不取得房间锁，也不直接移除成员，避免由房间线程代替连接线程执行离房流程。
+     */
+    public void stopSending() {
+        queue.close();
+    }
+
+    /**
+     * 关闭队列并中断其他线程上的等待。仅首次关闭返回 true，离房和移除索引由工作线程完成。
+     *
+     * <p>由工作线程自己执行清理时跳过自我中断，保留已绑定的房间信息供随后离房使用。
+     *
+     * @return 首次进入 CLOSED 时返回 true。重复调用返回 false，避免多个调用方同时关闭会话
      */
     public synchronized boolean markClosed() {
         if (state == State.CLOSED) {
             return false;
         }
         state = State.CLOSED;
-        messageQueue.close();
-        stopAuthenticationTimeout();
+        queue.close();
+        if (worker != null && worker != Thread.currentThread()) {
+            worker.interrupt();
+        }
         return true;
     }
 
-    /** 等待认证截止时间；确定超时后在状态锁外调用连接管理器清理动作。 */
-    private void waitForAuthenticationTimeout() {
-        try {
-            // 只等待截止时间之前剩余的时长，避免把调度延迟再加到超时时间上。
-            long remainingNanos = authenticationDeadlineNanos - System.nanoTime();
-            if (remainingNanos > 0) {
-                TimeUnit.NANOSECONDS.sleep(remainingNanos);
-            }
-        } catch (InterruptedException interrupted) {
-            // 认证完成或连接关闭都会打断等待。恢复中断标记后退出，不再触发超时回调。
-            Thread.currentThread().interrupt();
-            return;
-        }
-        // 先在锁内确认超时并切换状态，再在锁外让连接管理器移除连接并关闭网络通道。
-        if (tryMarkAuthenticationTimedOut()) {
-            listener.onAuthenticationTimeout(this);
-        }
+    /**
+     * 停机时在连接锁外限时等待工作线程真正退出。
+     *
+     * @param timeout 本次还能用于等待的时长
+     * @return 工作线程已退出时返回 true，等待超时返回 false
+     * @throws InterruptedException 发起停机的线程在等待期间被中断
+     */
+    boolean awaitExit(Duration timeout) throws InterruptedException {
+        return worker.join(timeout);
     }
 
-    /** 与认证完成和关闭使用同一把锁裁决；成功超时时清空队列。 */
-    private synchronized boolean tryMarkAuthenticationTimedOut() {
-        if (state != State.WAITING && state != State.AUTHENTICATING) {
-            return false;
-        }
-        // synchronized 支持同一线程重入，检查状态和关闭之间不会插入认证操作。
-        return markClosed();
-    }
-
-    /** 在连接锁内停止超时等待。尚未启动或由超时线程自身关闭时无需中断。 */
-    private void stopAuthenticationTimeout() {
-        if (authenticationTimeoutThread == null) {
-            return;
-        }
-        if (Thread.currentThread() == authenticationTimeoutThread) {
-            return;
-        }
-        authenticationTimeoutThread.interrupt();
-    }
-
-    /** 使用单调时钟比较时间差，避免系统时间调整影响超时判断。调用方须持有连接锁。 */
-    private boolean isAuthenticationExpired() {
-        return System.nanoTime() - authenticationDeadlineNanos >= 0;
-    }
-
-    /** 发送器只报告故障，房间和连接表由管理器统一清理。 */
-    private void handleMessageSendFailure() {
-        listener.onMessageSendFailure(this);
-    }
-
-    /** @return 当前连接的底层 WebSocketSession */
+    /** 返回底层会话，供连接管理器写入认证响应或关闭连接。 */
     public WebSocketSession socket() {
         return socket;
     }
 
-    /** @return WebSocket 连接 ID */
+    /** 返回本次 WebSocket 连接的 ID。同一登录会话可对应多个连接。 */
     public String connectionId() {
         return socket.getId();
     }
 
-    /** @return 已认证的用户 ID，尚未认证时返回 null */
+    /** 供本连接的发送循环取批，广播入口统一使用 {@link #offerMessage(String)}。 */
+    WebSocketMessageQueue queue() {
+        return queue;
+    }
+
+    /** 返回 Ticket 绑定的用户 ID，尚未登记时返回 null。 */
     public synchronized Long userId() {
-        if (binding == null) {
-            return null;
-        }
-        return binding.userId();
+        return binding == null ? null : binding.userId();
     }
 
-    /** @return 登录会话标识，尚未认证时返回 null */
+    /** 返回签发 Ticket 时的登录会话 ID，尚未登记时返回 null。 */
     public synchronized UUID sessionId() {
-        if (binding == null) {
-            return null;
-        }
-        return binding.sessionId();
+        return binding == null ? null : binding.sessionId();
     }
 
-    /** @return Ticket 指定的目标房间，尚未认证时返回 null。此值不代表已登记。 */
+    /** 未登记时返回 null，关闭后保留房间 ID 用于清理。 */
     public synchronized UUID roomId() {
-        if (binding == null) {
-            return null;
-        }
-        return binding.roomId();
+        return binding == null ? null : binding.roomId();
     }
 
-    /** @return 实际登记的房间，未登记时返回 null。关闭后仍可用于清理。 */
-    public synchronized UUID joinedRoomId() {
-        return joinedRoomId;
+    /** 仅已提交首帧、尚未绑定房间且未超时的连接可以尝试登记。 */
+    public synchronized boolean canJoin() {
+        return state == State.AUTHENTICATING && !authenticationExpired();
     }
 
-    /** @return 处于 READY 状态时为 true */
+    /** 判断认证响应是否已写出且连接仍处于 READY 状态。 */
     public synchronized boolean isReady() {
         return state == State.READY;
     }
 
-    /** @return 连接已进入终态时返回 true */
+    /** 判断是否已经发起关闭。工作线程可能仍在离房和释放资源。 */
     public synchronized boolean isClosed() {
         return state == State.CLOSED;
     }
 
-    /**
-     * 获取尚未被发送线程取出的待发队列快照，用于测试和观察。
-     * @return 按入队顺序排列的不可修改快照
-     */
+    /** 查看尚未取出的弹幕，不移除消息，也不包含已经取出的发送批次。 */
     public List<String> messageSnapshot() {
-        return messageQueue.snapshot();
+        return queue.snapshot();
     }
 }

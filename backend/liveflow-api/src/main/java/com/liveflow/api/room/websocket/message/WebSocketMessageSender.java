@@ -25,10 +25,6 @@ import tools.jackson.databind.node.ObjectNode;
 public final class WebSocketMessageSender {
     /** 仅记录故障类型和定位连接所需的信息。 */
     private static final Logger log = LoggerFactory.getLogger(WebSocketMessageSender.class);
-    /** 写出 authenticated 后交给当前发送线程使用的连接。 */
-    private final WebSocketSession socket;
-    /** 与连接共享的待发队列，关闭时通知发送循环退出。 */
-    private final WebSocketMessageQueue queue;
     /** 构造批量消息并序列化为 WebSocket 文本。 */
     private final JsonMapper json;
     /** 拒绝重复字段和尾随内容，确保每条输入只有一个 JSON 值。 */
@@ -37,24 +33,16 @@ public final class WebSocketMessageSender {
     private final int maxBatchMessages;
     /** 从空队列等到首条弹幕后，允许继续合批的最长时间。 */
     private final Duration maxBatchWait;
-    /** 通知连接管理器清理异常连接及其房间登记。 */
-    private final Runnable failureAction;
-    /** 认证响应写出成功后才启动，避免弹幕抢在认证响应之前写出。 */
-    private final Thread senderThread;
 
     /**
-     * 创建但不启动发送线程；应在 authenticated 写出成功后启动。
-     * @param socket 底层 WebSocket 连接
-     * @param queue 当前连接的待发队列
-     * @param json JSON 映射器
-     * @param maxBatchMessages 单批最多消息数
-     * @param maxBatchWait 空队列等到第一条后的最长合批时间
-     * @param failureAction 发送失败或线程意外中断后的连接清理动作
+     * 只保存可共享的 JSON 工具和批次配置，每次调用使用连接自己的队列。
+     *
+     * @param json 用于解析单条弹幕和序列化整批消息
+     * @param maxBatchMessages 单帧最多包含的弹幕条数
+     * @param maxBatchWait 空队列收到首条弹幕后允许的合批时间，零表示立即取出
+     * @throws IllegalArgumentException 批次条数不为正数或等待时间为负数
      */
-    public WebSocketMessageSender(WebSocketSession socket, WebSocketMessageQueue queue, JsonMapper json,
-            int maxBatchMessages, Duration maxBatchWait, Runnable failureAction) {
-        this.socket = Objects.requireNonNull(socket, "WebSocket 连接不能为空");
-        this.queue = Objects.requireNonNull(queue, "弹幕队列不能为空");
+    public WebSocketMessageSender(JsonMapper json, int maxBatchMessages, Duration maxBatchWait) {
         this.json = Objects.requireNonNull(json, "JSON 映射器不能为空");
         if (maxBatchMessages <= 0) {
             throw new IllegalArgumentException("单批弹幕数量必须大于 0");
@@ -64,48 +52,42 @@ public final class WebSocketMessageSender {
         if (maxBatchWait.isNegative()) {
             throw new IllegalArgumentException("微批等待时间不能小于 0");
         }
-        this.failureAction = Objects.requireNonNull(failureAction, "发送失败处理动作不能为空");
         this.messageReader = json.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-        this.senderThread = Thread.ofVirtual().name("room-websocket-sender").unstarted(this::sendLoop);
     }
 
-    /** 启动当前连接唯一的发送线程，只能调用一次。 */
-    public void start() {
-        senderThread.start();
-    }
+    /**
+     * 直接在连接线程中串行发送。队列关闭时返回，网络故障和中断交给调用方统一清理。
+     * 队列锁在取批后就释放，慢客户端不会阻塞 Redis 回调入队。
+     *
+     * <p>调用前应已写出认证响应。上一批写入期间产生的积压会在下一轮直接取出，
+     * 无需额外等满一个时间窗口。发送失败时不把旧批次重新塞回队列。
+     *
+     * @param socket 当前连接独占写入的 WebSocket 会话
+     * @param queue 当前连接独立维护的弹幕队列
+     * @throws IOException 会话已关闭或同步写入失败
+     * @throws InterruptedException 等待取批时线程被中断
+     */
+    public void sendLoop(WebSocketSession socket, WebSocketMessageQueue queue)
+            throws IOException, InterruptedException {
+        while (!queue.isClosed()) {
+            List<String> batch = queue.takeBatch(maxBatchMessages, maxBatchWait);
+            if (batch.isEmpty()) {
+                return;
+            }
 
-    /** 在队列锁外构建和发送帧，避免网络阻塞影响入队。 */
-    private void sendLoop() {
-        try {
-            while (true) {
-                List<String> batch = queue.takeBatch(maxBatchMessages, maxBatchWait);
-                // 队列关闭是正常退出路径，不触发发送失败回调。
-                if (batch.isEmpty()) {
-                    return;
-                }
-                String payload = buildFrame(batch);
-                // 整批都被过滤时继续取下一批，不发送空数组。
-                if (payload == null) {
-                    continue;
-                }
-                // 组帧期间连接可能已关闭。检查通过后仍可能断开，由下方异常分支处理。
-                if (!socket.isOpen()) {
-                    throw new IOException("WebSocket 已关闭");
-                }
-                // 同步写出完成后才进入下一轮，发送失败的批次不重新入队。
+            String payload = buildFrame(batch);
+            if (payload == null) {
+                continue;
+            }
+            if (!socket.isOpen()) {
+                throw new IOException("WebSocket 已关闭");
+            }
+            // 组帧期间房间可能已经退出。写入前再检查一次，尽量避免发送已作废的批次。
+            if (!queue.isClosed()) {
                 socket.sendMessage(new TextMessage(payload));
             }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            // 队列已关闭说明清理已经开始，只有意外中断才需要通知连接管理器。
-            if (!queue.isClosed()) {
-                failureAction.run();
-            }
-        } catch (IOException | RuntimeException failure) {
-            log.warn("WebSocket 弹幕发送失败，连接 ID：{}，异常类型：{}", socket.getId(), failure.getClass().getSimpleName());
-            failureAction.run();
         }
     }
 

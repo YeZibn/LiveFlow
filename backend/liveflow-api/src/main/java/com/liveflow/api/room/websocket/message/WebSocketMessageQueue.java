@@ -37,6 +37,11 @@ public final class WebSocketMessageQueue {
 
     /**
      * 加入一条弹幕；容量已满时先丢弃最旧的一条。
+     *
+     * <p>例如容量为三条，队列依次存有 A、B、C。收到 D 时移除 A，队列变为 B、C、D。
+     *
+     * <p>淘汰与追加在同一把锁下执行，发送线程不会取到操作一半的队列。
+     *
      * @param payload 单条弹幕的 JSON 字符串
      * @return 队列未关闭且加入成功时为 true
      */
@@ -63,10 +68,16 @@ public final class WebSocketMessageQueue {
     /**
      * 取出一批待发弹幕。已有积压时立即取出；空队列先等待第一条，
      * 再等待数量达到上限或等待时间结束。关闭时返回空列表。
+     *
+     * <p>例如上限为 30 条、等待 30 毫秒。空队列收到第一条后开始计时，第 30 条到达就提前取出。
+     *
+     * <p>如果上一次写入期间已经积压 8 条，下一次调用会立即取出这 8 条。
+     *
      * @param maxMessages 单批最多条数，必须大于零
      * @param maxWait 第一条到达后的最长等待时间，不能为负
      * @return 按入队顺序取出的弹幕；关闭时为空
      * @throws InterruptedException 等待期间线程被中断
+     * @throws IllegalArgumentException 单批条数不为正数或等待时间为负数
      */
     public List<String> takeBatch(int maxMessages, Duration maxWait) throws InterruptedException {
         if (maxMessages <= 0) {
@@ -130,7 +141,11 @@ public final class WebSocketMessageQueue {
         }
     }
 
-    /** 关闭队列、清除待发消息，并唤醒等待中的发送线程；允许重复调用。 */
+    /**
+     * 关闭队列、清除待发消息，并唤醒等待中的发送线程；允许重复调用。
+     *
+     * <p>这里只能清除仍在队列中的消息，发送器已经取出的批次由发送循环自行处理。
+     */
     public void close() {
         lock.lock();
         try {

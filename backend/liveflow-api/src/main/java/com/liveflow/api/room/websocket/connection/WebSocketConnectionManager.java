@@ -1,314 +1,282 @@
 package com.liveflow.api.room.websocket.connection;
 
-import com.liveflow.api.room.websocket.room.RoomManager;
+import com.liveflow.api.room.websocket.message.WebSocketMessageSender;
+import com.liveflow.api.room.websocket.room.RoomRegistry;
+import com.liveflow.api.room.websocket.room.RoomSubscribeException;
 import com.liveflow.core.auth.session.exception.SessionFailure;
-import com.liveflow.core.room.exception.RoomFailure;
 import com.liveflow.core.room.ticket.exception.RoomTicketFailure;
-import com.liveflow.core.room.ticket.exception.RoomTicketStorageException;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import com.liveflow.core.room.ticket.service.RoomTicketService;
 import jakarta.annotation.PreDestroy;
+
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeoutException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * 管理本实例从握手到断开的所有 WebSocket 连接，包括尚未认证的连接。
+ * 一条连接只启动一个虚拟线程，按顺序完成首帧鉴权、进房、发送和离房。
  *
- * <p>连接对象负责自身状态和队列，RoomManager 负责房间成员与 Redis 订阅。
- * 两个索引引用同一个连接对象，登记房间后仍要等认证响应写出才能开始发送弹幕。
+ * <p>握手成功后先按连接 ID 登记，便于 Spring 回调立即找到连接。只有 Ticket 兑换成功后，
+ * 连接才会登记到所属房间。两个索引引用同一个连接对象，关闭时按相反顺序清理。
  */
 @Component
 @Profile("mysql & redis")
-public class WebSocketConnectionManager implements WebSocketConnection.Listener {
-    /** 从连接建立起，必须在 5 秒内完成 Ticket 兑换。 */
+public class WebSocketConnectionManager {
+    private static final Logger log = LoggerFactory.getLogger(WebSocketConnectionManager.class);
+    /** 从创建连接到登记房间身份的期限，包含等待首帧的时间。 */
     private static final Duration AUTH_TIMEOUT = Duration.ofSeconds(5);
-    /** 兑换一次性 Ticket 并复查会话与房间。 */
-    private final RoomTicketService roomTicketService;
-    /** 协调本实例的 Redis 订阅和房间成员登记。 */
-    private final RoomManager roomManager;
-    /** 解析弹幕并生成发送帧。 */
-    private final JsonMapper jsonMapper;
-    /** 每条连接的待发弹幕队列容量。 */
-    private final int messageQueueCapacity;
-    /** 每次从单连接队列取出的最大弹幕条数。 */
-    private final int batchMaxMessages;
-    /** 空队列等到首条弹幕后允许继续合批的时间。 */
-    private final Duration batchMaxWait;
-    /** 按连接 ID 跟踪所有本机连接，包含尚未加入 RoomMemberRegistry 的待认证连接。 */
-    private final Map<String, WebSocketConnection> connectionsById = new ConcurrentHashMap<>();
-    /** 应用停止时拒绝新连接，并用于处理建连与停止之间的竞态。 */
-    private final AtomicBoolean stopping = new AtomicBoolean(false);
+    /** 进入房间流程后，等待旧订阅退出和新订阅确认共用的时长。 */
+    private static final Duration SUBSCRIBE_TIMEOUT = Duration.ofSeconds(5);
+
+    private final RoomTicketService ticketService;
+    private final RoomRegistry rooms;
+    private final WebSocketMessageSender sender;
+    private final ObjectReader authenticationReader;
+    private final int capacity;
+    /** 按底层连接 ID 索引所有连接，包括尚未鉴权、还未登记到房间的连接。 */
+    private final Map<String, WebSocketConnection> connections = new ConcurrentHashMap<>();
+    /** 由管理器自身的锁保护，防止停机取得快照后又启动新的连接线程。 */
+    private boolean stopping;
 
     /**
-     * 创建连接管理器。
+     * 各连接共用首帧解析器和发送器。队列容量按条数配置，合批等待时间按毫秒配置。
      *
-     * <p>队列容量从配置读取，默认每条连接最多积压 100 条弹幕。
-     * @param roomTicketService 兑换 Ticket 并复查会话的服务
-     * @param roomManager 本实例的房间订阅管理组件
-     * @param jsonMapper 传递给弹幕发送器的 JSON 映射器
-     * @param messageQueueCapacity 每条连接的待发弹幕队列容量
-     * @param batchMaxMessages 单批最多弹幕条数
-     * @param batchMaxWaitMillis 第一条弹幕到达后的最长等待毫秒数
+     * @param ticketService 兑换一次性 Ticket 并校验关联会话
+     * @param rooms 保存当前实例的房间及其成员
+     * @param json 创建首帧解析器和弹幕发送器所用的 JSON 工具
+     * @param capacity 单连接可缓存的弹幕条数
+     * @param batchSize 单个下行文本帧允许包含的最大弹幕条数
+     * @param batchWaitMillis 从空队列拿到第一条消息后，最多继续等待的毫秒数
+     * @throws IllegalArgumentException 容量或批次条数不为正数，或等待时间为负数
      */
     public WebSocketConnectionManager(
-            RoomTicketService roomTicketService,
-            RoomManager roomManager,
-            JsonMapper jsonMapper,
-            @Value("${liveflow.room.websocket.queue-capacity:100}") int messageQueueCapacity,
-            @Value("${liveflow.room.websocket.batch-max-messages:30}") int batchMaxMessages,
-            @Value("${liveflow.room.websocket.batch-max-wait-ms:30}") long batchMaxWaitMillis) {
-        this.roomTicketService = roomTicketService;
-        this.roomManager = roomManager;
-        if (messageQueueCapacity <= 0) {
-            throw new IllegalArgumentException("WebSocket 弹幕队列容量必须大于 0");
+            RoomTicketService ticketService,
+            RoomRegistry rooms,
+            JsonMapper json,
+            @Value("${liveflow.room.websocket.queue-capacity:100}") int capacity,
+            @Value("${liveflow.room.websocket.batch-max-messages:30}") int batchSize,
+            @Value("${liveflow.room.websocket.batch-max-wait-ms:30}") long batchWaitMillis
+    ) {
+        if (capacity <= 0) {
+            throw new IllegalArgumentException("弹幕队列容量必须大于 0");
         }
-        this.messageQueueCapacity = messageQueueCapacity;
-        if (batchMaxMessages <= 0) {
-            throw new IllegalArgumentException("单批弹幕数量必须大于 0");
-        }
-        if (batchMaxWaitMillis < 0) {
-            throw new IllegalArgumentException("微批等待时间不能小于 0");
-        }
-        this.batchMaxMessages = batchMaxMessages;
-        this.batchMaxWait = Duration.ofMillis(batchMaxWaitMillis);
-        this.jsonMapper = jsonMapper;
+        this.capacity = capacity;
+        this.ticketService = ticketService;
+        this.rooms = rooms;
+        this.sender = new WebSocketMessageSender(json, batchSize, Duration.ofMillis(batchWaitMillis));
+        // 拒绝同名字段和拼接的多个 JSON 值，避免一条消息出现多个候选 Ticket。
+        this.authenticationReader = json.readerFor(JsonNode.class)
+                .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     /**
-     * 握手后创建连接与待发队列，登记到本机连接表并启动认证超时等待。
-     * 此时连接尚未认证，不能接收弹幕。
-     * @param socket 新建立的 WebSocket 连接
+     * 登记和启动与停机快照互斥，锁内不等待首帧或网络操作。
+     *
+     * <p>停机开始后到达的握手会直接关闭，不再创建线程。
+     *
+     * @param socket 由 Spring 交给处理器的新会话
      */
     public void open(WebSocketSession socket) {
-        if (stopping.get()) {
-            closeSocketAsync(socket, CloseStatus.GOING_AWAY);
-            return;
+        synchronized (this) {
+            if (!stopping) {
+                WebSocketConnection connection = new WebSocketConnection(socket, capacity, AUTH_TIMEOUT);
+                connections.put(socket.getId(), connection);
+                connection.start(() -> runConnection(connection));
+                return;
+            }
         }
-        WebSocketConnection connection = new WebSocketConnection(
-                socket, AUTH_TIMEOUT, messageQueueCapacity, jsonMapper,
-                batchMaxMessages, batchMaxWait,
-                this
-        );
-        // 先登记再启动虚拟线程，使超时回调可以通过 ID 移除连接。
-        connectionsById.put(socket.getId(), connection);
-        // 登记期间如果服务正在停止，不留下没有超时保护的连接。
-        if (stopping.get()) {
-            close(connection, CloseStatus.GOING_AWAY);
-            return;
-        }
-        // 启动后再次检查停止标记，覆盖服务在登记连接期间开始关闭的情况。
-        connection.startAuthenticationTimeout();
-        if (stopping.get()) {
-            close(connection, CloseStatus.GOING_AWAY);
-        }
+        closeSocket(socket, CloseStatus.GOING_AWAY);
     }
 
     /**
-     * 仅允许尚未超时的 WAITING 连接取得一次认证资格。
-     * @param socket 提交首帧的会话
-     * @return 正在认证的连接，找不到或状态不允许时关闭连接并返回 null
-     */
-    public WebSocketConnection beginAuthentication(WebSocketSession socket) {
-        WebSocketConnection connection = connectionsById.get(socket.getId());
-        if (connection == null) {
-            closeSocketAsync(socket, CloseStatus.POLICY_VIOLATION);
-            return null;
-        }
-        // 重复首帧、已关闭或已超过截止时间都不能重新开始鉴权。
-        if (!connection.tryBeginAuthentication()) {
-            close(connection, CloseStatus.POLICY_VIOLATION);
-            return null;
-        }
-        return connection;
-    }
-
-    /**
-     * 兑换 Ticket，完成房间订阅和成员登记，最后发送认证结果并启动弹幕发送。
-     * 失败时关闭连接并清理已登记的成员，已消费的 Ticket 不可重用。
+     * Spring 回调只负责交接首帧，重复消息不能再次兑换 Ticket。
      *
-     * @param connection 已进入 AUTHENTICATING 状态的连接
-     * @param ticket 从首帧提取的一次性 Ticket
+     * @param socket 发送消息的会话
+     * @param message 已通过大小检查的文本消息
      */
-    public void authenticate(WebSocketConnection connection, String ticket) {
+    public void handleTextMessage(WebSocketSession socket, TextMessage message) {
+        WebSocketConnection connection = connections.get(socket.getId());
+        if (connection == null || !connection.submitFrame(message.getPayload())) {
+            close(socket, CloseStatus.POLICY_VIOLATION);
+        }
+    }
+
+    /**
+     * 认证响应与弹幕由同一线程串行写出。所有退出路径都在 finally 中释放成员关系。
+     *
+     * <p>进入房间后仍有一段时间不能接收弹幕。此时连接已在成员表中，Redis 回调能找到它，
+     * 但只有订阅确认并成功写出 authenticated 后，连接才会接受新的弹幕。
+     *
+     * <p>无论是鉴权失败、等待超时、正常断开还是写入失败，都从同一个 finally 退出。
+     *
+     * @param connection 已登记且由当前虚拟线程独占写入的连接
+     */
+    private void runConnection(WebSocketConnection connection) {
+        // 未明确分类的故障默认按服务端错误关闭，避免把存储故障归因于客户端。
+        CloseStatus status = CloseStatus.SERVER_ERROR;
         WebSocketSession socket = connection.socket();
         try {
-            // 兑换可能访问 Redis 与 MySQL，始终在单连接状态锁外执行。
-            RoomTicketBinding binding = roomTicketService.redeem(ticket);
-            if (!connection.tryCompleteAuthentication(binding)) {
-                // 兑换期间超时或断开，丢弃迟到结果；已消费的 Ticket 不能重用。
-                close(connection, CloseStatus.POLICY_VIOLATION);
+            // 等待首帧期间连接可能被关闭。兑换前再次检查，尽量避免消耗已失效连接的 Ticket。
+            String ticket = readTicket(connection.awaitFrame());
+            if (connection.isClosed() || connection.authenticationExpired()) {
+                status = CloseStatus.POLICY_VIOLATION;
                 return;
             }
-            if (!socket.isOpen()) {
-                close(connection, CloseStatus.GOING_AWAY);
+            // 兑换会访问存储，返回时客户端可能已经断开。
+            RoomTicketBinding binding = ticketService.redeem(ticket);
+            if (connection.isClosed() || !socket.isOpen()) {
                 return;
             }
-            // 订阅在连接状态锁外等待，登记与关闭仍由单连接状态锁协调。
-            boolean joined = roomManager.join(binding.roomId(), connection);
-            if (!joined) {
-                close(connection, CloseStatus.GOING_AWAY);
+            // 登记后等待 Redis 确认。即使后续失败，已绑定的房间 ID 仍可用于离房。
+            if (!rooms.join(binding, connection, SUBSCRIBE_TIMEOUT)) {
+                status = CloseStatus.POLICY_VIOLATION;
                 return;
             }
-            // 仅在 Redis 订阅确认且本机登记完成后回复。
-            sendAuthenticated(connection, binding.roomId());
-            // 认证消息写出成功后才允许弹幕进入该连接队列。
-            // 写出期间可能收到关闭事件，只有仍处于已认证状态的连接才能启动发送线程。
-            if (!connection.markReady()) {
-                close(connection, CloseStatus.GOING_AWAY);
+
+            // 先同步写出认证响应，再允许弹幕入队。期间若连接已关闭，markReady 会拒绝启动发送。
+            String response = "{\"type\":\"authenticated\",\"roomId\":\"" + binding.roomId() + "\"}";
+            socket.sendMessage(new TextMessage(response));
+            if (connection.markReady()) {
+                sender.sendLoop(socket, connection.queue());
             }
-        } catch (RoomTicketFailure failure) {
-            // Ticket 不可用或房间不存在，均终止本次认证。
-            close(connection, CloseStatus.POLICY_VIOLATION);
+        } catch (TimeoutException | JacksonException | RoomTicketFailure failure) {
+            status = CloseStatus.POLICY_VIOLATION;
         } catch (SessionFailure failure) {
-            handleSessionFailure(connection, failure);
-        } catch (RoomTicketStorageException | RoomFailure failure) {
-            close(connection, CloseStatus.SERVER_ERROR);
-        } catch (IOException failure) {
-            close(connection, CloseStatus.SERVER_ERROR);
-        } catch (RuntimeException failure) {
-            // 意外故障也要关闭连接，避免保留已结束的鉴权状态。
-            close(connection, CloseStatus.SERVER_ERROR);
+            // 会话服务不可用时保留服务端错误。会话失效等认证问题按协议违规关闭。
+            if (failure.code() != SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE) {
+                status = CloseStatus.POLICY_VIOLATION;
+            }
+        } catch (RoomSubscribeException failure) {
+            // Ticket 可能已经消费，订阅失败后客户端重连需要重新申请 Ticket。
+            status = CloseStatus.SERVICE_OVERLOAD;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            status = CloseStatus.GOING_AWAY;
+        } catch (IOException | RuntimeException failure) {
+            if (!connection.isClosed()) {
+                log.warn("连接 {} 处理失败，异常类型 {}", socket.getId(), failure.getClass().getSimpleName());
+            }
+        } finally {
+            // 外部关闭回调可能先一步标记连接。当前线程仍要清理索引，但无需重复关闭底层会话。
+            boolean shouldCloseSocket = connection.markClosed();
+            try {
+                if (connection.roomId() != null) {
+                    rooms.leave(connection.roomId(), connection.connectionId());
+                }
+            } finally {
+                // 仅移除本次登记的连接，离房异常也不能跳过此步骤。
+                connections.remove(socket.getId(), connection);
+                if (shouldCloseSocket) {
+                    closeSocket(socket, status);
+                }
+            }
         }
     }
 
     /**
-     * 同步写出认证响应。此时发送线程尚未启动，不会与弹幕并发写入。
-     * @throws IOException 底层连接写出失败
+     * 首帧只允许 type 和 ticket 两个字段。此处检查消息结构，Ticket 的有效性由兑换服务判断。
+     *
+     * @param payload 客户端提交的首帧文本
+     * @return ticket 字段的字符串原值
+     * @throws JacksonException JSON 无法解析、字段重复或存在尾随内容
+     * @throws RoomTicketFailure 消息结构、消息类型或 ticket 字段类型不符合协议
      */
-    private void sendAuthenticated(WebSocketConnection connection, UUID roomId) throws IOException {
-        String payload = "{\"type\":\"authenticated\",\"roomId\":\"" + roomId + "\"}";
-        connection.socket().sendMessage(new TextMessage(payload));
-    }
-
-    /** 会话失效按策略拒绝，认证服务故障则按服务器错误关闭。 */
-    private void handleSessionFailure(WebSocketConnection connection, SessionFailure failure) {
-        if (failure.code() == SessionFailure.Code.AUTH_SERVICE_UNAVAILABLE) {
-            close(connection, CloseStatus.SERVER_ERROR);
-            return;
+    private String readTicket(String payload) {
+        JsonNode input = authenticationReader.readValue(payload);
+        if (input == null || !input.isObject() || input.size() != 2) {
+            throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
         }
-        close(connection, CloseStatus.POLICY_VIOLATION);
+        JsonNode typeNode = input.path("type");
+        if (!typeNode.isString() || !"auth".equals(typeNode.asString())) {
+            throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
+        }
+        JsonNode ticketNode = input.path("ticket");
+        if (!ticketNode.isString()) {
+            throw new RoomTicketFailure(RoomTicketFailure.Code.TICKET_INVALID);
+        }
+        return ticketNode.asString();
     }
 
     /**
-     * 由当前连接的超时虚拟线程调用；状态已先被标记为关闭。
-     * @param connection 已超时的连接对象
-     */
-    @Override
-    public void onAuthenticationTimeout(WebSocketConnection connection) {
-        // 超时线程已将状态改为 CLOSED，不能再走依赖 markClosed 成功的关闭路径。
-        removeConnection(connection);
-        closeSocket(connection.socket(), CloseStatus.POLICY_VIOLATION);
-    }
-
-    /** 发送失败时复用连接关闭与房间清理流程。 */
-    @Override
-    public void onMessageSendFailure(WebSocketConnection connection) {
-        close(connection, CloseStatus.SERVER_ERROR);
-    }
-
-    /**
-     * 根据连接状态关闭，状态缺失时仍尽力关闭 Socket。
-     * @param socket 目标连接
-     * @param status WebSocket 关闭状态
+     * 外部故障要同时关闭底层 Socket，避免仅靠中断无法解除阻塞写入。
+     *
+     * @param socket 由服务端主动终止的会话
+     * @param status 告知客户端的关闭原因
      */
     public void close(WebSocketSession socket, CloseStatus status) {
-        WebSocketConnection connection = connectionsById.get(socket.getId());
-        if (connection == null) {
-            closeSocketAsync(socket, status);
-        } else {
-            close(connection, status);
+        WebSocketConnection connection = connections.get(socket.getId());
+        if (connection == null || connection.markClosed()) {
+            closeSocket(socket, status);
         }
     }
 
     /**
-     * 首次终止状态的调用方负责清理并关闭，避免并发路径重复处理。
-     * 超时回调已单独负责关闭；若状态已经 CLOSED，此处不重复关闭。
-     * @param connection 连接状态对象
-     * @param status WebSocket 关闭状态
+     * 底层已关闭，只需唤醒工作线程让它执行 finally。
+     *
+     * @param socket Spring 已通知关闭的会话。若连接已从索引移除，则无需再次清理
      */
-    public void close(WebSocketConnection connection, CloseStatus status) {
-        // 认证失败、发送故障和服务停止可能同时到达，只有首次关闭的调用方继续。
-        if (!connection.markClosed()) {
-            return;
-        }
-        try {
-            removeConnection(connection);
-        } finally {
-            // 房间清理出错时，仍需尝试关闭底层连接。
-            closeSocketAsync(connection.socket(), status);
-        }
-    }
-
-    /** 底层连接已断开，只需释放本地资源。主动关闭可能已移除对应记录。 */
     public void onDisconnected(WebSocketSession socket) {
-        WebSocketConnection connection = connectionsById.remove(socket.getId());
-        if (connection == null) {
-            return;
-        }
-        connection.markClosed();
-        leaveRoom(connection);
-    }
-
-    /** 按连接 ID 和对象引用移除记录，避免迟到的回调删除其他连接。 */
-    private void removeConnection(WebSocketConnection connection) {
-        connectionsById.remove(connection.connectionId(), connection);
-        leaveRoom(connection);
-    }
-
-    /**
-     * 将已登记连接从所属房间移除；登记前断开的连接不需要处理。
-     * @param connection 待清理的连接对象
-     */
-    private void leaveRoom(WebSocketConnection connection) {
-        UUID roomId = connection.joinedRoomId();
-        if (roomId != null) {
-            roomManager.leave(roomId, connection.connectionId());
+        WebSocketConnection connection = connections.get(socket.getId());
+        if (connection != null) {
+            connection.markClosed();
         }
     }
 
-    /**
-     * 在单独的虚拟线程执行可能等待的网络关闭。
-     * 虚拟线程不消除关闭操作本身的等待，也不限制并发关闭任务的数量。
-     * @param socket 待关闭的连接
-     * @param status WebSocket 关闭状态
-     */
-    private void closeSocketAsync(WebSocketSession socket, CloseStatus status) {
-        Thread.startVirtualThread(() -> closeSocket(socket, status));
-    }
-
-    /**
-     * 尽力关闭；对端可能已断开，状态由调用方预先清理。
-     * @param socket 待关闭的连接
-     * @param status WebSocket 关闭状态
-     */
+    /** 尝试关闭仍然打开的会话。对端可能在检查之后断开，关闭失败只记录连接 ID。 */
     private void closeSocket(WebSocketSession socket, CloseStatus status) {
         try {
             if (socket.isOpen()) {
                 socket.close(status);
             }
-        } catch (IOException ignored) {
-            // 不输出消息正文或 Ticket，避免泄漏认证凭证。
+        } catch (IOException failure) {
+            log.debug("连接 {} 已断开", socket.getId());
         }
     }
 
-    /** 应用停止时禁止新连接，并结束当前管理器维护的连接。 */
+    /**
+     * 先停止接收连接，再统一请求关闭。所有线程共享等待预算。
+     *
+     * <p>先向所有连接发出关闭请求，再从这一刻开始共用五秒等待时间。
+     *
+     * <p>等待到期只记录仍在运行的连接，不能强制终止正在进行的网络操作。
+     */
     @PreDestroy
     public void shutdown() {
-        // 标记后，新建连接路径会拒绝继续进入鉴权流程。
-        stopping.set(true);
-        for (WebSocketConnection connection : connectionsById.values()) {
-            close(connection, CloseStatus.GOING_AWAY);
+        List<WebSocketConnection> active;
+        synchronized (this) {
+            stopping = true;
+            active = List.copyOf(connections.values());
+        }
+        for (WebSocketConnection connection : active) {
+            close(connection.socket(), CloseStatus.GOING_AWAY);
+        }
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        for (WebSocketConnection connection : active) {
+            try {
+                if (!connection.awaitExit(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())))) {
+                    log.warn("连接线程未及时退出 {}", connection.connectionId());
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
         }
     }
 }

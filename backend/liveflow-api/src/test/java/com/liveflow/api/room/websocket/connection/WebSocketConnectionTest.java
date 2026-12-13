@@ -3,71 +3,86 @@ package com.liveflow.api.room.websocket.connection;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
+
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.web.socket.WebSocketSession;
-import tools.jackson.databind.json.JsonMapper;
+import java.util.concurrent.TimeoutException;
 
-/** 验证超时、鉴权完成和客户端关闭之间的状态裁决。 */
+/** 验证单连接状态流转、队列隔离与虚拟线程退出。 */
 class WebSocketConnectionTest {
     private final RoomTicketBinding binding = new RoomTicketBinding(7L, UUID.randomUUID(), UUID.randomUUID());
-    private final WebSocketSession socket = (WebSocketSession) Proxy.newProxyInstance(
-            WebSocketSession.class.getClassLoader(), new Class<?>[] { WebSocketSession.class },
-            (proxy, method, args) -> {
-                if (method.getName().equals("isOpen")) {
-                    return true;
-                }
-                return null;
-            });
+    private final WebSocketSession openSocket = proxySocket("conn-1", true);
 
     @Test
-    void acceptsOnlyReadyMessagesAndClosesQueue() {
-        WebSocketConnection connection = new WebSocketConnection(socket, Duration.ofSeconds(5), 3, JsonMapper.builder().build(), 30, Duration.ofMillis(30), new RecordingConnectionListener());
+    void acceptsOnlyReadyMessages() {
+        WebSocketConnection connection = createConnection();
         assertNull(connection.userId());
         assertNull(connection.sessionId());
         assertNull(connection.roomId());
         assertFalse(connection.offerMessage("before"));
-        assertTrue(connection.tryBeginAuthentication());
-        assertTrue(connection.tryCompleteAuthentication(binding));
+        assertFalse(connection.markReady());
+
+        assertTrue(connection.submitFrame("ticket"));
+        assertFalse(connection.submitFrame("ticket"));
+        assertTrue(connection.tryJoin(binding));
+        assertFalse(connection.tryJoin(binding));
+
         assertEquals(binding.userId(), connection.userId());
         assertEquals(binding.sessionId(), connection.sessionId());
         assertEquals(binding.roomId(), connection.roomId());
-        assertNull(connection.joinedRoomId());
-        assertFalse(connection.offerMessage("authenticated-but-not-ready"));
-        assertFalse(connection.markReady());
-        assertTrue(connection.joinIfAuthenticated(binding.roomId(), () -> {}));
-        assertFalse(connection.joinIfAuthenticated(binding.roomId(), () -> fail("不能重复登记")));
         assertFalse(connection.offerMessage("joined-but-not-ready"));
+
         assertTrue(connection.markReady());
+        assertTrue(connection.isReady());
         assertTrue(connection.offerMessage("{\"messageId\":1}"));
+
         assertTrue(connection.markClosed());
-        assertTrue(connection.messageSnapshot().isEmpty());
+        assertFalse(connection.markClosed());
         assertTrue(connection.isClosed());
-        assertEquals(binding.roomId(), connection.joinedRoomId());
+        assertTrue(connection.messageSnapshot().isEmpty());
         assertFalse(connection.offerMessage("late"));
         assertFalse(connection.markReady());
     }
 
     @Test
+    void expirationRejectsLateFrameAndLateRedemption() throws Exception {
+        WebSocketConnection waiting = new WebSocketConnection(openSocket, 3, Duration.ofMillis(50));
+        WebSocketConnection redeeming = new WebSocketConnection(openSocket, 3, Duration.ofMillis(50));
+        assertTrue(redeeming.submitFrame("ticket"));
+        assertEquals("ticket", redeeming.awaitFrame());
+        Thread.sleep(80);
+        assertThrows(TimeoutException.class, waiting::awaitFrame);
+        assertFalse(waiting.submitFrame("late"));
+        assertFalse(redeeming.tryJoin(binding));
+    }
+
+    @Test
     void concurrentCloseAndOfferLeaveNoQueuedMessages() throws Exception {
-        try (ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             for (int i = 0; i < 300; i++) {
-                WebSocketConnection connection = new WebSocketConnection(socket, Duration.ofSeconds(5), 3, JsonMapper.builder().build(), 30, Duration.ofMillis(30), new RecordingConnectionListener());
-                assertTrue(connection.tryBeginAuthentication());
-                assertTrue(connection.tryCompleteAuthentication(binding));
-                assertTrue(connection.joinIfAuthenticated(binding.roomId(), () -> {}));
+                WebSocketConnection connection = createConnection();
+                assertTrue(connection.submitFrame("ticket"));
+                assertTrue(connection.tryJoin(binding));
                 assertTrue(connection.markReady());
                 CountDownLatch start = new CountDownLatch(1);
-                Future<Boolean> offer = executor.submit(() -> { start.await(); return connection.offerMessage("{}"); });
-                Future<Boolean> close = executor.submit(() -> { start.await(); return connection.markClosed(); });
+                Future<Boolean> offer = executor.submit(() -> {
+                    start.await();
+                    return connection.offerMessage("{}");
+                });
+                Future<Boolean> close = executor.submit(() -> {
+                    start.await();
+                    return connection.markClosed();
+                });
                 start.countDown();
                 offer.get(2, TimeUnit.SECONDS);
                 assertTrue(close.get(2, TimeUnit.SECONDS));
@@ -78,93 +93,36 @@ class WebSocketConnectionTest {
     }
 
     @Test
-    void wrongRoomNeverRegistersAndClosingBeforeJoinNeedsNoRoomCleanup() {
-        WebSocketConnection connection = createConnection(5000, new RecordingConnectionListener());
-        assertTrue(connection.tryBeginAuthentication());
-        assertTrue(connection.tryCompleteAuthentication(binding));
-        assertFalse(connection.joinIfAuthenticated(UUID.randomUUID(), () -> fail("不能进入其他房间")));
-        assertTrue(connection.markClosed());
-        assertNull(connection.joinedRoomId());
-        assertFalse(connection.joinIfAuthenticated(binding.roomId(), () -> fail("关闭后不能登记")));
-    }
-
-    @Test
-    void successCancelsTimeoutAndDoesNotAffectOtherConnections() throws Exception {
-        RecordingConnectionListener firstListener = new RecordingConnectionListener();
-        RecordingConnectionListener secondListener = new RecordingConnectionListener();
-        WebSocketConnection first = createConnection(200, firstListener);
-        WebSocketConnection second = createConnection(50, secondListener);
-        first.startAuthenticationTimeout();
-        second.startAuthenticationTimeout();
-        assertTrue(first.tryBeginAuthentication());
-        assertFalse(first.tryBeginAuthentication());
-        assertTrue(first.tryCompleteAuthentication(binding));
-        assertSame(second, secondListener.timedOut.get(2, TimeUnit.SECONDS));
-        assertFalse(second.tryBeginAuthentication());
-        // 等过第一条连接的截止时间，确认认证成功后等待订阅不会被认证线程关闭。
-        assertThrows(TimeoutException.class, () -> firstListener.timedOut.get(250, TimeUnit.MILLISECONDS));
-        assertFalse(first.isReady());
-        assertTrue(first.markClosed());
-        assertFalse(first.markClosed());
-    }
-
-    @Test
-    void timeoutPreventsLateSuccessAndEarlyCloseSuppressesTimeout() throws Exception {
-        RecordingConnectionListener listener = new RecordingConnectionListener();
-        WebSocketConnection pending = createConnection(100, listener);
-        // 模拟连接已登记，首帧先于启动计时的调用到达。
-        assertTrue(pending.tryBeginAuthentication());
-        pending.startAuthenticationTimeout();
-        pending.startAuthenticationTimeout();
-        assertSame(pending, listener.timedOut.get(2, TimeUnit.SECONDS));
-        assertTrue(pending.isClosed());
-        assertFalse(pending.tryCompleteAuthentication(binding));
-        assertNull(pending.userId());
-        assertFalse(pending.markClosed());
-
-        RecordingConnectionListener closedListener = new RecordingConnectionListener();
-        WebSocketConnection closed = createConnection(50, closedListener);
-        closed.startAuthenticationTimeout();
-        assertTrue(closed.markClosed());
-        assertThrows(TimeoutException.class, () -> closedListener.timedOut.get(150, TimeUnit.MILLISECONDS));
-    }
-
-    @Test
-    void expiredDeadlineIsRejectedEvenBeforeTimeoutThreadStarts() throws Exception {
-        RecordingConnectionListener listener = new RecordingConnectionListener();
-        WebSocketConnection pending = createConnection(10, listener);
-        Thread.sleep(30);
-        assertFalse(pending.tryBeginAuthentication());
-        assertTrue(pending.markClosed());
-        pending.startAuthenticationTimeout();
-        assertFalse(listener.timedOut.isDone());
-    }
-
-    @Test
-    void senderReportsFailedConnectionToListener() throws Exception {
-        WebSocketSession disconnected = (WebSocketSession) Proxy.newProxyInstance(
-                WebSocketSession.class.getClassLoader(), new Class<?>[] { WebSocketSession.class },
-                (proxy, method, args) -> {
-                    if (method.getName().equals("isOpen")) {
-                        return false;
-                    }
-                    return null;
-                });
-        RecordingConnectionListener listener = new RecordingConnectionListener();
-        WebSocketConnection connection = new WebSocketConnection(
-                disconnected, Duration.ofSeconds(5), 3, JsonMapper.builder().build(), 1, Duration.ZERO, listener);
-        assertTrue(connection.tryBeginAuthentication());
-        assertTrue(connection.tryCompleteAuthentication(binding));
-        assertTrue(connection.joinIfAuthenticated(binding.roomId(), () -> {}));
-        assertTrue(connection.markReady());
-        assertTrue(connection.offerMessage("{}"));
-        assertSame(connection, listener.sendFailed.get(2, TimeUnit.SECONDS));
-        assertFalse(listener.timedOut.isDone());
+    void closingInterruptsWorkerWaitingForFirstFrame() throws Exception {
+        WebSocketConnection connection = createConnection();
+        CompletableFuture<Boolean> interrupted = new CompletableFuture<>();
+        connection.start(() -> {
+            try {
+                connection.awaitFrame();
+            } catch (InterruptedException expected) {
+                interrupted.complete(Thread.currentThread().isVirtual());
+            } catch (TimeoutException failure) {
+                interrupted.completeExceptionally(failure);
+            }
+        });
         connection.markClosed();
+        assertTrue(connection.awaitExit(Duration.ofSeconds(1)));
+        assertTrue(interrupted.get(1, TimeUnit.SECONDS));
     }
 
-    private WebSocketConnection createConnection(long timeoutMillis, RecordingConnectionListener listener) {
-        return new WebSocketConnection(socket, Duration.ofMillis(timeoutMillis), 100,
-                JsonMapper.builder().build(), 30, Duration.ofMillis(30), listener);
+    private WebSocketConnection createConnection() {
+        return new WebSocketConnection(openSocket, 3, Duration.ofSeconds(5));
+    }
+
+    private static WebSocketSession proxySocket(String id, boolean open) {
+        return (WebSocketSession) Proxy.newProxyInstance(
+                WebSocketSession.class.getClassLoader(),
+                new Class<?>[] { WebSocketSession.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getId" -> id;
+                    case "isOpen" -> open;
+                    default -> null;
+                }
+        );
     }
 }

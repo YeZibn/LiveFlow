@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -16,7 +17,7 @@ import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/** 验证发送格式、慢连接的队列淘汰与发送失败回调。 */
+/** 验证发送格式、慢连接的队列淘汰与发送异常传播。 */
 class WebSocketMessageSenderTest {
     private final JsonMapper json = JsonMapper.builder().build();
 
@@ -29,14 +30,15 @@ class WebSocketMessageSenderTest {
         queue.offer("bad json");
         queue.offer("42");
         queue.offer("{\"id\":2}");
-        WebSocketMessageSender sender = new WebSocketMessageSender(socket, queue, json, 30, Duration.ofMillis(30), () -> fail("unexpected failure"));
-        sender.start();
+        WebSocketMessageSender sender = new WebSocketMessageSender(json, 30, Duration.ofMillis(30));
+        FutureTask<Void> sendingTask = send(sender, socket, queue);
         JsonNode frame = json.readTree(sent.poll(2, TimeUnit.SECONDS));
         assertEquals("messages", frame.get("type").asString());
         assertEquals(2, frame.get("messages").size());
         assertTrue(frame.get("messages").get(0).get("extra").get("key").asBoolean());
         assertEquals(2, frame.get("messages").get(1).get("id").asInt());
         queue.close();
+        sendingTask.get(2, TimeUnit.SECONDS);
     }
 
     @Test
@@ -48,8 +50,8 @@ class WebSocketMessageSenderTest {
             sending.countDown();
             try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException(e); }
         });
-        WebSocketMessageSender sender = new WebSocketMessageSender(socket, queue, json, 1, Duration.ZERO, () -> fail("unexpected failure"));
-        sender.start();
+        WebSocketMessageSender sender = new WebSocketMessageSender(json, 1, Duration.ZERO);
+        FutureTask<Void> sendingTask = send(sender, socket, queue);
         try {
             queue.offer("{\"id\":0}");
             assertTrue(sending.await(2, TimeUnit.SECONDS));
@@ -59,19 +61,25 @@ class WebSocketMessageSenderTest {
             assertTrue(queue.snapshot().isEmpty());
             assertFalse(queue.offer("late"));
         } finally { release.countDown(); queue.close(); }
+        sendingTask.get(2, TimeUnit.SECONDS);
     }
 
     @Test
-    void sendFailureInvokesCleanup() throws Exception {
+    void sendFailurePropagatesToConnectionThread() {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
-        CountDownLatch failed = new CountDownLatch(1);
         WebSocketSession socket = socket(message -> { throw new IOException("failed"); });
-        WebSocketMessageSender sender = new WebSocketMessageSender(socket, queue, json, 1, Duration.ZERO,
-                () -> { queue.close(); failed.countDown(); });
-        sender.start();
-        queue.offer("{\"id\":1}");
-        assertTrue(failed.await(2, TimeUnit.SECONDS));
-        assertTrue(queue.isClosed());
+        WebSocketMessageSender sender = new WebSocketMessageSender(json, 1, Duration.ZERO);
+        queue.offer("{}");
+        assertThrows(IOException.class, () -> sender.sendLoop(socket, queue));
+    }
+
+    private FutureTask<Void> send(WebSocketMessageSender sender, WebSocketSession socket, WebSocketMessageQueue queue) {
+        FutureTask<Void> task = new FutureTask<>(() -> {
+            sender.sendLoop(socket, queue);
+            return null;
+        });
+        Thread.startVirtualThread(task);
+        return task;
     }
 
     private interface SendAction { void send(TextMessage message) throws IOException; }

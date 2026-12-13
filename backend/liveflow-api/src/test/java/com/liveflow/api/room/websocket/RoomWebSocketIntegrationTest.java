@@ -3,7 +3,7 @@ package com.liveflow.api.room.websocket;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.liveflow.api.room.websocket.connection.WebSocketConnection;
-import com.liveflow.api.room.websocket.room.RoomMemberRegistry;
+import com.liveflow.api.room.websocket.room.RoomRegistry;
 import com.liveflow.LiveFlowApplication;
 import com.liveflow.core.auth.account.model.UserAccount;
 import com.liveflow.core.auth.account.service.AccountService;
@@ -40,11 +40,13 @@ class RoomWebSocketIntegrationTest {
     @Test
     void ticketAuthenticationSubscribesAndLastDisconnectUnsubscribes() throws Exception {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
-                .profiles("mysql", "redis").properties("server.port=0").run()) {
+                .profiles("mysql", "redis")
+                .properties("server.port=0", "liveflow.room.websocket.empty-room-retire-delay-ms=100")
+                .run()) {
             AccountService accounts = context.getBean(AccountService.class);
             SessionService sessions = context.getBean(SessionService.class);
             RoomService rooms = context.getBean(RoomService.class);
-            RoomMemberRegistry connections = context.getBean(RoomMemberRegistry.class);
+            RoomRegistry connections = context.getBean(RoomRegistry.class);
             RedisConnectionFactory redis = context.getBean(RedisConnectionFactory.class);
             JdbcTemplate jdbc = context.getBean(JdbcTemplate.class);
             JsonMapper json = context.getBean(JsonMapper.class);
@@ -106,7 +108,6 @@ class RoomWebSocketIntegrationTest {
                 assertEquals(user.id(), connectionState.userId());
                 assertEquals(login.session().sessionId(), connectionState.sessionId());
                 assertEquals(room.roomId(), connectionState.roomId());
-                assertEquals(room.roomId(), connectionState.joinedRoomId());
                 byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
                 try (RedisConnection connection = redis.getConnection()) {
                     String message = "{\"messageId\":\"test\",\"content\":\"测试弹幕\"}";
