@@ -2,6 +2,8 @@ package com.liveflow.api.room.websocket;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.liveflow.api.room.websocket.connection.WebSocketConnection;
+import com.liveflow.api.room.websocket.room.RoomMemberRegistry;
 import com.liveflow.LiveFlowApplication;
 import com.liveflow.core.auth.account.model.UserAccount;
 import com.liveflow.core.auth.account.service.AccountService;
@@ -42,7 +44,7 @@ class RoomWebSocketIntegrationTest {
             AccountService accounts = context.getBean(AccountService.class);
             SessionService sessions = context.getBean(SessionService.class);
             RoomService rooms = context.getBean(RoomService.class);
-            RoomConnections connections = context.getBean(RoomConnections.class);
+            RoomMemberRegistry connections = context.getBean(RoomMemberRegistry.class);
             RedisConnectionFactory redis = context.getBean(RedisConnectionFactory.class);
             JdbcTemplate jdbc = context.getBean(JdbcTemplate.class);
             JsonMapper json = context.getBean(JsonMapper.class);
@@ -67,6 +69,28 @@ class RoomWebSocketIntegrationTest {
                 assertEquals(30, body.get("expiresInSeconds").asInt());
 
                 URI uri = URI.create("ws://127.0.0.1:" + port + "/ws/rooms");
+                // 握手后始终不提交首帧，等待服务端触发 5 秒认证超时。
+                Listener idle = new Listener();
+                long started = System.nanoTime();
+                WebSocket idleSocket = client.newWebSocketBuilder().buildAsync(uri, idle).get(5, TimeUnit.SECONDS);
+                try {
+                    assertEquals(1008, idle.closed.get(8, TimeUnit.SECONDS));
+                    assertTrue(System.nanoTime() - started >= Duration.ofSeconds(5).toNanos());
+                    assertTrue(idle.text.isEmpty());
+                    assertTrue(connections.isEmpty(room.roomId()));
+                } finally {
+                    idleSocket.abort();
+                }
+
+                // 非法首帧不能消费有效 Ticket。随后使用同一 Ticket 正常认证。
+                Listener malformed = new Listener();
+                WebSocket invalidSocket = client.newWebSocketBuilder()
+                        .buildAsync(uri, malformed).get(5, TimeUnit.SECONDS);
+                invalidSocket.sendText("{\"type\":\"auth\",\"ticket\":\"" + ticket
+                        + "\",\"roomId\":\"" + room.roomId() + "\"}", true).join();
+                assertEquals(1008, malformed.closed.get(5, TimeUnit.SECONDS));
+                assertTrue(connections.isEmpty(room.roomId()));
+
                 Listener first = new Listener();
                 WebSocket socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
                         .buildAsync(uri, first).get(5, TimeUnit.SECONDS);
@@ -74,11 +98,15 @@ class RoomWebSocketIntegrationTest {
                 JsonNode authenticated = json.readTree(first.text.poll(5, TimeUnit.SECONDS));
                 assertEquals("authenticated", authenticated.get("type").asString());
                 assertEquals(room.roomId().toString(), authenticated.get("roomId").asString());
-                assertEquals(1, connections.snapshot(room.roomId()).size());
+                assertEquals(1, connections.getConnectionCount(room.roomId()));
                 WebSocketConnection connectionState = connections.snapshot(room.roomId()).getFirst();
                 long readyDeadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
                 while (!connectionState.isReady() && System.nanoTime() < readyDeadline) Thread.sleep(10);
                 assertTrue(connectionState.isReady());
+                assertEquals(user.id(), connectionState.userId());
+                assertEquals(login.session().sessionId(), connectionState.sessionId());
+                assertEquals(room.roomId(), connectionState.roomId());
+                assertEquals(room.roomId(), connectionState.joinedRoomId());
                 byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
                 try (RedisConnection connection = redis.getConnection()) {
                     String message = "{\"messageId\":\"test\",\"content\":\"测试弹幕\"}";
@@ -93,11 +121,12 @@ class RoomWebSocketIntegrationTest {
                     long subscribers;
                     do {
                         subscribers = connection.publish(channel, new byte[0]);
-                        if (subscribers != 0 || !connections.snapshot(room.roomId()).isEmpty()) Thread.sleep(10);
-                    } while ((subscribers != 0 || !connections.snapshot(room.roomId()).isEmpty())
+                        if (subscribers != 0 || !connections.isEmpty(room.roomId())) Thread.sleep(10);
+                    } while ((subscribers != 0 || !connections.isEmpty(room.roomId()))
                             && System.nanoTime() < deadline);
                     assertEquals(0L, subscribers);
-                    assertTrue(connections.snapshot(room.roomId()).isEmpty());
+                    assertTrue(connections.isEmpty(room.roomId()));
+                    assertTrue(connectionState.isClosed());
                     assertTrue(connectionState.messageSnapshot().isEmpty());
                     assertFalse(connectionState.offerMessage("late"));
                 }

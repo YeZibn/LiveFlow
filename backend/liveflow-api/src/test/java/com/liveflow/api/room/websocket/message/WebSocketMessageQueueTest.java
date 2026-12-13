@@ -1,4 +1,4 @@
-package com.liveflow.api.room.websocket;
+package com.liveflow.api.room.websocket.message;
 
 import static org.junit.jupiter.api.Assertions.*;
 

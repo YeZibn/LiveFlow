@@ -1,7 +1,11 @@
-package com.liveflow.api.room.websocket;
+package com.liveflow.api.room.websocket.room;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.liveflow.api.room.websocket.connection.RecordingConnectionListener;
+import com.liveflow.api.room.websocket.connection.WebSocketConnection;
+import com.liveflow.api.room.websocket.subscription.RedisRoomSubscriptionManager;
+import com.liveflow.core.room.ticket.model.RoomTicketBinding;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -24,11 +28,14 @@ import org.springframework.data.redis.listener.Topic;
 import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.json.JsonMapper;
 
-class RoomSubscriptionsTest {
+class RoomManagerTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "LIVEFLOW_SUBSCRIPTION_REDIS_TEST", matches = "true")
     void realRedisConfirmsSharedSubscriptionAndUnsubscribe() throws Exception {
-        LettuceConnectionFactory factory = new LettuceConnectionFactory("127.0.0.1", 6379);
+        LettuceConnectionFactory factory = new LettuceConnectionFactory(
+                System.getenv().getOrDefault("LIVEFLOW_REDIS_HOST", "127.0.0.1"),
+                Integer.parseInt(System.getenv().getOrDefault("LIVEFLOW_REDIS_PORT", "6379"))
+        );
         factory.afterPropertiesSet();
         factory.start();
         RedisMessageListenerContainer redis = new RedisMessageListenerContainer();
@@ -36,17 +43,34 @@ class RoomSubscriptionsTest {
         redis.afterPropertiesSet();
         redis.start();
         try {
-            RoomSubscriptions subscriptions = new RoomSubscriptions(redis, new RoomConnections());
+            RoomMemberRegistry members = new RoomMemberRegistry();
+            RoomManager roomManager = createManager(redis, members);
             UUID room = UUID.randomUUID();
             byte[] channel = ("liveflow:room:messages:" + room).getBytes(StandardCharsets.UTF_8);
             WebSocketSession a = socket("a"), b = socket("b");
-            assertTrue(subscriptions.join(room, authenticated(a)));
-            assertTrue(subscriptions.join(room, authenticated(b)));
+            // 真实 Redis 下并发加入同一房间，两条连接应共享一份订阅。
+            try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+                CountDownLatch start = new CountDownLatch(1);
+                Future<Boolean> first = executor.submit(() -> {
+                    start.await();
+                    return roomManager.join(room, authenticated(a, room));
+                });
+                Future<Boolean> second = executor.submit(() -> {
+                    start.await();
+                    return roomManager.join(room, authenticated(b, room));
+                });
+                start.countDown();
+                assertTrue(first.get(6, TimeUnit.SECONDS));
+                assertTrue(second.get(6, TimeUnit.SECONDS));
+            }
+            assertEquals(2, members.getConnectionCount(room));
             try (RedisConnection connection = factory.getConnection()) {
                 assertEquals(1L, connection.publish(channel, new byte[0]));
-                subscriptions.leave(room, "a");
+                roomManager.leave(room, "a");
+                assertEquals(1, members.getConnectionCount(room));
                 assertEquals(1L, connection.publish(channel, new byte[0]));
-                subscriptions.leave(room, "b");
+                roomManager.leave(room, "b");
+                assertTrue(members.isEmpty(room));
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
                 long receivers;
                 do {
@@ -64,17 +88,17 @@ class RoomSubscriptionsTest {
     @Test
     void sharesSubscriptionUntilLastConnectionLeaves() {
         FakeContainer redis = new FakeContainer();
-        RoomConnections connections = new RoomConnections();
-        RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
+        RoomMemberRegistry connections = new RoomMemberRegistry();
+        RoomManager roomManager = createManager(redis, connections);
         UUID room = UUID.randomUUID();
         WebSocketSession a = socket("a"), b = socket("b");
-        assertTrue(subscriptions.join(room, authenticated(a)));
-        assertTrue(subscriptions.join(room, authenticated(b)));
+        assertTrue(roomManager.join(room, authenticated(a, room)));
+        assertTrue(roomManager.join(room, authenticated(b, room)));
         assertEquals(1, redis.adds.get());
-        subscriptions.leave(room, "a");
+        roomManager.leave(room, "a");
         assertEquals(0, redis.removes.get());
-        subscriptions.leave(room, "b");
-        subscriptions.leave(room, "b");
+        roomManager.leave(room, "b");
+        roomManager.leave(room, "b");
         assertEquals(1, redis.removes.get());
         assertTrue(connections.snapshot(room).isEmpty());
     }
@@ -83,11 +107,11 @@ class RoomSubscriptionsTest {
     void failedSubscriptionDoesNotRegisterConnection() {
         FakeContainer redis = new FakeContainer();
         redis.fail = true;
-        RoomConnections connections = new RoomConnections();
-        RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
+        RoomMemberRegistry connections = new RoomMemberRegistry();
+        RoomManager roomManager = createManager(redis, connections);
         WebSocketSession socket = socket("a");
         UUID room = UUID.randomUUID();
-        assertThrows(IllegalStateException.class, () -> subscriptions.join(room, authenticated(socket)));
+        assertThrows(IllegalStateException.class, () -> roomManager.join(room, authenticated(socket, room)));
         assertTrue(connections.snapshot(room).isEmpty());
         assertEquals(1, redis.removes.get());
     }
@@ -96,17 +120,19 @@ class RoomSubscriptionsTest {
     void closedDuringSubscriptionIsNotRegisteredAndSubscriptionIsRemoved() throws Exception {
         FakeContainer redis = new FakeContainer();
         redis.proceed = new CountDownLatch(1);
-        RoomConnections connections = new RoomConnections();
-        RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
+        RoomMemberRegistry connections = new RoomMemberRegistry();
+        RoomManager roomManager = createManager(redis, connections);
         WebSocketSession socket = socket("a");
-        WebSocketConnection pending = authenticated(socket);
         UUID room = UUID.randomUUID();
+        WebSocketConnection pending = authenticated(socket, room);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            Future<Boolean> result = executor.submit(() -> subscriptions.join(room, pending));
+            Future<Boolean> result = executor.submit(() -> roomManager.join(room, pending));
             assertTrue(redis.started.await(1, TimeUnit.SECONDS));
             pending.markClosed();
             redis.proceed.countDown();
             assertFalse(result.get(2, TimeUnit.SECONDS));
+            assertEquals(room, pending.roomId());
+            assertNull(pending.joinedRoomId());
         }
         assertTrue(connections.snapshot(room).isEmpty());
         assertEquals(1, redis.removes.get());
@@ -115,17 +141,17 @@ class RoomSubscriptionsTest {
     @Test
     void differentStripesCanJoinWhileAnotherRoomIsSubscribing() throws Exception {
         BlockingContainer redis = new BlockingContainer();
-        RoomConnections connections = new RoomConnections();
-        RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
+        RoomMemberRegistry connections = new RoomMemberRegistry();
+        RoomManager roomManager = createManager(redis, connections);
         UUID slowRoom = new UUID(0, 1);
         UUID otherRoom = new UUID(0, 2);
         redis.blockedChannel = "liveflow:room:messages:" + slowRoom;
         WebSocketSession slow = socket("slow"), other = socket("other");
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-            Future<Boolean> slowJoin = executor.submit(() -> subscriptions.join(slowRoom, authenticated(slow)));
+            Future<Boolean> slowJoin = executor.submit(() -> roomManager.join(slowRoom, authenticated(slow, slowRoom)));
             try {
                 assertTrue(redis.started.await(1, TimeUnit.SECONDS));
-                Future<Boolean> otherJoin = executor.submit(() -> subscriptions.join(otherRoom, authenticated(other)));
+                Future<Boolean> otherJoin = executor.submit(() -> roomManager.join(otherRoom, authenticated(other, otherRoom)));
                 assertTrue(otherJoin.get(1, TimeUnit.SECONDS));
                 assertFalse(slowJoin.isDone());
             } finally {
@@ -140,19 +166,19 @@ class RoomSubscriptionsTest {
     @Test
     void concurrentJoinsToSameRoomShareOneSubscription() throws Exception {
         BlockingContainer redis = new BlockingContainer();
-        RoomConnections connections = new RoomConnections();
-        RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
+        RoomMemberRegistry connections = new RoomMemberRegistry();
+        RoomManager roomManager = createManager(redis, connections);
         UUID room = new UUID(0, 1);
         redis.blockedChannel = "liveflow:room:messages:" + room;
         WebSocketSession first = socket("first"), second = socket("second");
         CountDownLatch secondStarted = new CountDownLatch(1);
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
-            Future<Boolean> firstJoin = executor.submit(() -> subscriptions.join(room, authenticated(first)));
+            Future<Boolean> firstJoin = executor.submit(() -> roomManager.join(room, authenticated(first, room)));
             try {
                 assertTrue(redis.started.await(1, TimeUnit.SECONDS));
                 Future<Boolean> secondJoin = executor.submit(() -> {
                     secondStarted.countDown();
-                    return subscriptions.join(room, authenticated(second));
+                    return roomManager.join(room, authenticated(second, room));
                 });
                 assertTrue(secondStarted.await(1, TimeUnit.SECONDS));
                 redis.proceed.countDown();
@@ -169,32 +195,42 @@ class RoomSubscriptionsTest {
     @Test
     void lastLeaveRacingWithJoinKeepsNewConnectionSubscribed() throws Exception {
         FakeContainer redis = new FakeContainer();
-        RoomConnections connections = new RoomConnections();
-        RoomSubscriptions subscriptions = new RoomSubscriptions(redis, connections);
+        RoomMemberRegistry connections = new RoomMemberRegistry();
+        RoomManager roomManager = createManager(redis, connections);
         UUID room = UUID.randomUUID();
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             for (int i = 0; i < 200; i++) {
                 WebSocketSession oldSocket = socket("old"), newSocket = socket("new");
-                assertTrue(subscriptions.join(room, authenticated(oldSocket)));
+                assertTrue(roomManager.join(room, authenticated(oldSocket, room)));
                 CountDownLatch start = new CountDownLatch(1);
-                Future<Object> leave = executor.submit(() -> { start.await(); subscriptions.leave(room, "old"); return null; });
-                Future<Boolean> join = executor.submit(() -> { start.await(); return subscriptions.join(room, authenticated(newSocket)); });
+                Future<Object> leave = executor.submit(() -> { start.await(); roomManager.leave(room, "old"); return null; });
+                Future<Boolean> join = executor.submit(() -> { start.await(); return roomManager.join(room, authenticated(newSocket, room)); });
                 start.countDown();
                 leave.get(2, TimeUnit.SECONDS);
                 assertTrue(join.get(2, TimeUnit.SECONDS));
                 assertEquals(1, connections.snapshot(room).size());
                 assertEquals("new", connections.snapshot(room).getFirst().connectionId());
                 assertEquals(1, redis.adds.get() - redis.removes.get());
-                subscriptions.leave(room, "new");
+                roomManager.leave(room, "new");
                 assertEquals(redis.adds.get(), redis.removes.get());
             }
         }
     }
 
-    private static WebSocketConnection authenticated(WebSocketSession socket) {
-        WebSocketConnection pending = new WebSocketConnection(socket, Duration.ofSeconds(5), 100, JsonMapper.builder().build(), 30, Duration.ofMillis(30), ignored -> {}, ignored -> {});
+    /** 两个管理器共享同一份本地成员注册表，与实际 Spring 装配一致。 */
+    private static RoomManager createManager(
+            RedisMessageListenerContainer redis,
+            RoomMemberRegistry members
+    ) {
+        RedisRoomSubscriptionManager subscriptions = new RedisRoomSubscriptionManager(redis, members);
+        return new RoomManager(members, subscriptions);
+    }
+
+    private static WebSocketConnection authenticated(WebSocketSession socket, UUID room) {
+        WebSocketConnection pending = new WebSocketConnection(socket, Duration.ofSeconds(5), 100, JsonMapper.builder().build(), 30, Duration.ofMillis(30), new RecordingConnectionListener());
         assertTrue(pending.tryBeginAuthentication());
-        assertTrue(pending.tryCompleteAuthentication());
+        RoomTicketBinding binding = new RoomTicketBinding(1L, UUID.randomUUID(), room);
+        assertTrue(pending.tryCompleteAuthentication(binding));
         return pending;
     }
 

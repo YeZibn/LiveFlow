@@ -1,4 +1,4 @@
-package com.liveflow.api.room.websocket;
+package com.liveflow.api.room.websocket.message;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -37,7 +37,7 @@ public final class WebSocketMessageSender {
     private final int maxBatchMessages;
     /** 从空队列等到首条弹幕后，允许继续合批的最长时间。 */
     private final Duration maxBatchWait;
-    /** 通知 Handler 清理异常连接及其房间登记。 */
+    /** 通知连接管理器清理异常连接及其房间登记。 */
     private final Runnable failureAction;
     /** 认证响应写出成功后才启动，避免弹幕抢在认证响应之前写出。 */
     private final Thread senderThread;
@@ -99,7 +99,7 @@ public final class WebSocketMessageSender {
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            // 队列已关闭说明清理已经开始，只有意外中断才需要通知 Handler。
+            // 队列已关闭说明清理已经开始，只有意外中断才需要通知连接管理器。
             if (!queue.isClosed()) {
                 failureAction.run();
             }

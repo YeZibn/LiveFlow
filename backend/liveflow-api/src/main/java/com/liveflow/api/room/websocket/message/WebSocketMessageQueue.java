@@ -1,4 +1,4 @@
-package com.liveflow.api.room.websocket;
+package com.liveflow.api.room.websocket.message;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
