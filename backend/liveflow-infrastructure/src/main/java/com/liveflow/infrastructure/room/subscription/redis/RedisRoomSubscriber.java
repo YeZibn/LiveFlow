@@ -24,6 +24,11 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.stereotype.Component;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectReader;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Redis 房间频道订阅操作。
@@ -44,6 +49,8 @@ public class RedisRoomSubscriber implements RoomSubscriber {
     private final RedisMessageListenerContainer redisMessageListenerContainer;
     /** 只分发普通弹幕，确认和断线通知在底层回调中直接处理。 */
     private final RoomMessageDispatcher roomMessageDispatcher;
+    /** 复用严格解析配置，在入队前校验每条弹幕必须是单个合法 JSON 对象。 */
+    private final ObjectReader messageReader;
     /** 断线后旧连接上排队的弹幕失效，防止重连后向新观众补发旧内容。 */
     private final AtomicLong generation = new AtomicLong();
 
@@ -59,13 +66,19 @@ public class RedisRoomSubscriber implements RoomSubscriber {
      *
      * @param redisMessageListenerContainer 所有房间共用的 Spring Redis 消息监听容器
      * @param roomMessageDispatcher 按房间分片串行投递弹幕的有界分发器
+     * @param jsonMapper 用于创建严格的弹幕 JSON 对象校验读取器
      */
     public RedisRoomSubscriber(
             @Qualifier("roomRedisListenerContainer") RedisMessageListenerContainer redisMessageListenerContainer,
-            @Qualifier("roomMessageDispatcher") RoomMessageDispatcher roomMessageDispatcher
+            @Qualifier("roomMessageDispatcher") RoomMessageDispatcher roomMessageDispatcher,
+            JsonMapper jsonMapper
     ) {
         this.roomMessageDispatcher = Objects.requireNonNull(roomMessageDispatcher, "弹幕分发器不能为空");
         this.redisMessageListenerContainer = Objects.requireNonNull(redisMessageListenerContainer, "Redis 监听容器不能为空");
+        Objects.requireNonNull(jsonMapper, "JSON 映射器不能为空");
+        this.messageReader = jsonMapper.readerFor(JsonNode.class)
+                .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
         AbstractRedisClient abstractRedisClient = null;
         RedisConnectionStateListener redisConnectionStateListener = null;
@@ -166,16 +179,22 @@ public class RedisRoomSubscriber implements RoomSubscriber {
             }
         }
 
-        /** 解码后交给房间服务入队，不在 Redis 回调中写 WebSocket。 */
+        /** 解码并校验为合法 JSON 对象后交给房间服务入队，不在 Redis 回调中写 WebSocket。 */
         @Override
         public void onMessage(Message message, byte[] pattern) {
             long receivedGeneration = generation.get();
             try {
                 roomMessageDispatcher.dispatch(roomId, () -> {
                     Consumer<String> callback = onMessage;
-                    if (callback != null && generation.get() == receivedGeneration) {
-                        callback.accept(new String(message.getBody(), StandardCharsets.UTF_8));
+                    if (callback == null || generation.get() != receivedGeneration) {
+                        return;
                     }
+                    String payload = new String(message.getBody(), StandardCharsets.UTF_8);
+                    if (!isValidJsonObject(payload)) {
+                        log.warn("跳过格式无效的房间广播弹幕，channel={}", topic.getTopic());
+                        return;
+                    }
+                    callback.accept(payload);
                 });
             } catch (RejectedExecutionException overloaded) {
                 // 实时广播不重试。队满不能退回网络线程同步执行，否则会乱序或阻塞确认。
@@ -201,6 +220,16 @@ public class RedisRoomSubscriber implements RoomSubscriber {
                     log.warn("频道 {} 第 {} 次移除监听器失败", topic.getTopic(), attempt, failure);
                 }
             }
+        }
+    }
+
+    /** 校验载荷为单个合法 JSON 对象（拒绝重复键、尾随内容与非对象类型），不打印原文。 */
+    private boolean isValidJsonObject(String payload) {
+        try {
+            JsonNode node = messageReader.readValue(payload);
+            return node != null && node.isObject();
+        } catch (JacksonException failure) {
+            return false;
         }
     }
 }

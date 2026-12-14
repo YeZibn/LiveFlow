@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -13,25 +14,36 @@ import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/** 验证 Spring 传输适配器的批量 JSON 协议。 */
+/** 验证 Spring 传输适配器的批量 JSON 拼帧协议。 */
 class SpringWebSocketTransportTest {
     /** 复用应用配置的 JSON 映射器，保持协议字段编码一致。 */
     private final JsonMapper jsonMapper = JsonMapper.builder().build();
 
-    /** 非法 JSON 和非对象消息被跳过，其余弹幕保序并保留扩展字段。 */
+    /** 已校验的单条弹幕 JSON 按原顺序直接拼装为 messages 数组，并保留全部扩展字段。 */
     @Test
-    void sendsBatchAndSkipsInvalidItems() throws Exception {
+    void buildsBatchFrameInOrderPreservingExtensionFields() throws Exception {
         BlockingQueue<String> sent = new LinkedBlockingQueue<>();
         WebSocketSession webSocketSession = socket(message -> sent.add(message.getPayload()));
         SpringWebSocketTransport springWebSocketTransport =
                 new SpringWebSocketTransport(webSocketSession, jsonMapper);
-        springWebSocketTransport.sendMessages(java.util.List.of(
-                "{\"id\":1,\"extra\":{\"key\":true}}", "bad json", "42", "{\"id\":2}"));
+        springWebSocketTransport.sendMessages(List.of(
+                "{\"id\":1,\"extra\":{\"key\":true}}", "{\"id\":2}"));
         JsonNode frame = jsonMapper.readTree(sent.poll(2, TimeUnit.SECONDS));
         assertEquals("messages", frame.get("type").asString());
         assertEquals(2, frame.get("messages").size());
+        assertEquals(1, frame.get("messages").get(0).get("id").asInt());
         assertTrue(frame.get("messages").get(0).get("extra").get("key").asBoolean());
         assertEquals(2, frame.get("messages").get(1).get("id").asInt());
+    }
+
+    /** 空批次不触发 WebSocket 写入。 */
+    @Test
+    void skipsEmptyBatchWithoutSending() throws Exception {
+        BlockingQueue<String> sent = new LinkedBlockingQueue<>();
+        SpringWebSocketTransport transport = new SpringWebSocketTransport(
+                socket(message -> sent.add(message.getPayload())), jsonMapper);
+        transport.sendMessages(List.of());
+        assertTrue(sent.isEmpty());
     }
 
     /** 注入写入行为，用同一会话替身模拟成功、阻塞和异常。 */

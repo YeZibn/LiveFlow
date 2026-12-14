@@ -15,8 +15,6 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.json.JsonMapper;
-import tools.jackson.databind.node.ArrayNode;
-import tools.jackson.databind.node.ObjectNode;
 
 /** 将单个 Spring 会话适配为 Core 的连接通道，集中处理 JSON 协议和关闭状态码。 */
 public final class SpringWebSocketTransport implements WebSocketTransport {
@@ -24,15 +22,12 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
     private static final Logger log = LoggerFactory.getLogger(SpringWebSocketTransport.class);
     /** 当前握手建立的 Spring 会话。 */
     private final WebSocketSession webSocketSession;
-    /** 复用应用配置的 JSON 映射器，保持协议字段编码一致。 */
-    private final JsonMapper jsonMapper;
-    /** 复用严格解析配置，拒绝重复字段与尾随内容。 */
+    /** 复用严格解析配置，用于首帧认证解析（拒绝重复字段与尾随内容）。 */
     private final ObjectReader objectReader;
 
-    /** 每条连接独立绑定一个会话，首帧和弹幕都拒绝重复字段及尾随内容。 */
+    /** 每条连接独立绑定一个会话，首帧拒绝重复字段及尾随内容。 */
     public SpringWebSocketTransport(WebSocketSession webSocketSession, JsonMapper jsonMapper) {
         this.webSocketSession = webSocketSession;
-        this.jsonMapper = jsonMapper;
         this.objectReader = jsonMapper.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -115,31 +110,29 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
     }
 
     /**
-     * 将有效的弹幕对象按原顺序放入 messages 数组，保留对象中的全部字段。
-     * 单条解析失败只跳过该条，日志中不记录消息正文。
+     * 将已在上游校验过的单条弹幕 JSON 按原顺序直接拼装为 messages 数组帧，
+     * 避免每条连接重复反序列化和重新序列化。
      *
      * @param batch 已从队列取出的单条弹幕 JSON 列表
-     * @return 合并后的文本消息，整批都无效时返回 null
+     * @return 合并后的文本消息，批次为空时返回 null
      */
     private String buildFrame(List<String> batch) {
-        ObjectNode frame = jsonMapper.createObjectNode();
-        frame.put("type", "messages");
-        ArrayNode messages = frame.putArray("messages");
-        for (String payload : batch) {
-            try {
-                JsonNode message = objectReader.readValue(payload);
-                if (message == null || !message.isObject()) {
-                    log.warn("跳过非对象格式的 WebSocket 弹幕");
-                    continue;
-                }
-                messages.add(message);
-            } catch (JacksonException failure) {
-                log.warn("跳过格式无效的 WebSocket 弹幕");
-            }
-        }
-        if (messages.isEmpty()) {
+        if (batch.isEmpty()) {
             return null;
         }
-        return jsonMapper.writeValueAsString(frame);
+        int estimatedLength = 32;
+        for (String payload : batch) {
+            estimatedLength += payload.length() + 1;
+        }
+        StringBuilder frame = new StringBuilder(estimatedLength);
+        frame.append("{\"type\":\"messages\",\"messages\":[");
+        for (int i = 0; i < batch.size(); i++) {
+            if (i > 0) {
+                frame.append(',');
+            }
+            frame.append(batch.get(i));
+        }
+        frame.append("]}");
+        return frame.toString();
     }
 }

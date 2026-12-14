@@ -32,6 +32,7 @@ import org.springframework.data.redis.connection.SubscriptionListener;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.data.redis.listener.Topic;
+import tools.jackson.databind.json.JsonMapper;
 
 /** 用受控回调复现房间并发时序，并通过真实 Redis 验证共享订阅。 */
 class RoomAudienceServiceTest {
@@ -55,7 +56,7 @@ class RoomAudienceServiceTest {
         redisMessageListenerContainer.afterPropertiesSet();
         redisMessageListenerContainer.start();
         RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(
-                redisMessageListenerContainer, (roomId, task) -> task.run());
+                redisMessageListenerContainer, (roomId, task) -> task.run(), JsonMapper.builder().build());
         RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
         try {
             UUID room = UUID.randomUUID();
@@ -353,7 +354,8 @@ class RoomAudienceServiceTest {
     @Test
     void connectionLostRevokesReadinessUntilResubscribeConfirms() throws Exception {
         FakeContainer fakeContainer = new FakeContainer();
-        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(fakeContainer, (roomId, task) -> task.run());
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(
+                fakeContainer, (roomId, task) -> task.run(), JsonMapper.builder().build());
         RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             UUID room = UUID.randomUUID();
@@ -385,22 +387,23 @@ class RoomAudienceServiceTest {
     void reconnectDropsMessagesQueuedByPreviousConnection() {
         FakeContainer fakeContainer = new FakeContainer();
         var pending = new java.util.ArrayDeque<Runnable>();
-        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(fakeContainer, (roomId, task) -> pending.add(task));
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(
+                fakeContainer, (roomId, task) -> pending.add(task), JsonMapper.builder().build());
         RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
         UUID room = UUID.randomUUID();
         WebSocketConnection connection = authenticating("a");
         try {
             assertTrue(roomAudienceService.join(binding(room), connection, TIMEOUT));
             assertTrue(connection.markReady());
-            fakeContainer.publish(room, "old");
+            fakeContainer.publish(room, "{\"tag\":\"old\"}");
             redisRoomSubscriber.notifyConnectionLost();
             assertFalse(roomAudienceService.hasActiveSubscription(room));
             SubscriptionListener listener = (SubscriptionListener) fakeContainer.lastAddedListener;
             listener.onChannelSubscribed(RoomMessageChannel.of(room).getBytes(StandardCharsets.UTF_8), 1);
             assertTrue(roomAudienceService.hasActiveSubscription(room));
-            fakeContainer.publish(room, "new");
+            fakeContainer.publish(room, "{\"tag\":\"new\"}");
             pending.forEach(Runnable::run);
-            assertEquals(List.of("new"), connection.messageSnapshot());
+            assertEquals(List.of("{\"tag\":\"new\"}"), connection.messageSnapshot());
         } finally {
             roomAudienceService.shutdown();
             redisRoomSubscriber.shutdown();
@@ -411,7 +414,8 @@ class RoomAudienceServiceTest {
     @Test
     void lostSubscriptionExpiresWithoutNewJoins() {
         FakeContainer fakeContainer = new FakeContainer();
-        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(fakeContainer, (roomId, task) -> task.run());
+        RedisRoomSubscriber redisRoomSubscriber = new RedisRoomSubscriber(
+                fakeContainer, (roomId, task) -> task.run(), JsonMapper.builder().build());
         RoomAudienceService roomAudienceService = new RoomAudienceService(redisRoomSubscriber);
         UUID room = UUID.randomUUID();
         WebSocketConnection connection = authenticating("a");
@@ -419,7 +423,7 @@ class RoomAudienceServiceTest {
             assertTrue(roomAudienceService.join(binding(room), connection, TIMEOUT));
             assertTrue(connection.markReady());
             redisRoomSubscriber.notifyConnectionLost();
-            fakeContainer.publish(room, "offline");
+            fakeContainer.publish(room, "{\"tag\":\"offline\"}");
             assertTrue(connection.messageSnapshot().isEmpty());
             awaitUntil(() -> roomAudienceService.isEmpty(room), Duration.ofSeconds(8));
             assertTrue(connection.isClosed());
@@ -466,7 +470,8 @@ class RoomAudienceServiceTest {
 
     /** 保留真实 Redis 监听适配，替换底层容器以控制事件时序。 */
     private static RoomAudienceService createService(FakeContainer fakeContainer) {
-        return new RoomAudienceService(new RedisRoomSubscriber(fakeContainer, (roomId, task) -> task.run()));
+        return new RoomAudienceService(new RedisRoomSubscriber(
+                fakeContainer, (roomId, task) -> task.run(), JsonMapper.builder().build()));
     }
 
     /** 构造指向指定房间的已兑换身份。 */
