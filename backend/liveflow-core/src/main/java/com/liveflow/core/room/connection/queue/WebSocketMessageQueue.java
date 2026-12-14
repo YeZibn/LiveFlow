@@ -28,20 +28,10 @@ public final class WebSocketMessageQueue {
     private final int capacity;
     /** 按入队顺序保存单条弹幕的原始 JSON 及入队单调时间戳。 */
     private final Deque<Entry> messages = new ArrayDeque<>();
-    /** 仅保护本连接的队列、等待阈值和关闭状态；网络写出在释放锁后执行。 */
+    /** 仅保护本连接的队列和关闭状态；网络写出在释放锁后执行。 */
     private final ReentrantLock lock = new ReentrantLock();
     /** 发送线程用同一个条件等待首条消息、凑满批次或关闭通知。 */
     private final Condition changed = lock.newCondition();
-    /**
-     * 发送线程当前等待唤醒的消息数量阈值：
-     * <ul>
-     *     <li>{@code 0}：当前没有发送线程在条件变量上等待；</li>
-     *     <li>{@code 1}：空队列等待首条消息；</li>
-     *     <li>{@code targetCount}：合批窗口内等待凑满整批。</li>
-     * </ul>
-     * 仅在持有 {@link #lock} 时读写。
-     */
-    private int waitThreshold;
     /** 关闭后拒绝入队，等待中的取批操作返回空列表。 */
     private boolean closed;
 
@@ -59,10 +49,6 @@ public final class WebSocketMessageQueue {
      * <p>例如容量为 3、队列依次存有 A、B、C，收到 D 时移除 A，队列变为 B、C、D。
      * 淘汰、记录入队时间与追加在同一把锁下原子完成。
      *
-     * <p>只有队列长度达到发送线程当前的 {@link #waitThreshold} 时才触发 {@code signal()}：
-     * 例如凑满 30 条时，第 1 条唤醒一次启动计时，第 2~29 条零唤醒，第 30 条精准唤醒，
-     * 避免凑批期间产生大量无效唤醒与锁争抢。
-     *
      * @param payload 单条弹幕的 JSON 字符串
      * @return 队列未关闭且加入成功时为 true
      */
@@ -79,10 +65,8 @@ public final class WebSocketMessageQueue {
             }
             // 使用单调时钟记录入队时刻，不受系统日历时间回拨或校时影响。
             messages.addLast(new Entry(payload, System.nanoTime()));
-            // 仅在达到发送线程当前期望的数量阈值时唤醒，减少无意义的线程切换。
-            if (waitThreshold > 0 && messages.size() >= waitThreshold) {
-                changed.signal();
-            }
+            // 每条连接只有一个发送线程，唤醒后由它检查数量或队头时间是否已满足出队条件。
+            changed.signal();
             return true;
         } finally {
             lock.unlock();
@@ -124,32 +108,24 @@ public final class WebSocketMessageQueue {
         lock.lockInterruptibly();
         try {
             // 1. 空队列阶段：挂起等待第 1 条消息到达（空闲期间不计入 maxWait）。
-            waitThreshold = 1;
             while (!closed && messages.isEmpty()) {
-                // await 会释放锁并在醒来后重新持锁；用 while 防止虚假唤醒。
+                // await 会释放锁并在醒来后重新竞争持锁；用 while 防止虚假唤醒。
                 changed.await();
             }
             if (closed) {
                 return List.of();
             }
 
-            // 2. 合批阶段：数量尚未达到有效上限且允许等待时，按队头入队时刻补足剩余窗口。
-            // 若队列已有 >= targetCount 条积压，直接跳过等待立刻出队。
-            if (messages.size() < targetCount && maxWaitNanos > 0) {
-                // 截止时间锚定在队头（最老）消息的入队时刻，只计算一次，避免多次唤醒引起窗口漂移。
-                long deadlineNanos = messages.peekFirst().enqueuedAtNanos() + maxWaitNanos;
-                waitThreshold = targetCount;
-                while (!closed && messages.size() < targetCount) {
-                    // 采用差值比较而非直接比较时间戳大小，正确处理 System.nanoTime() 溢出回绕。
-                    long remainingNanos = deadlineNanos - System.nanoTime();
-                    if (remainingNanos <= 0) {
-                        break;
-                    }
-                    changed.awaitNanos(remainingNanos);
-                }
-                if (closed) {
-                    return List.of();
-                }
+            // 2. 合批阶段：数量未达有效上限时，按队头入队时刻补足剩余窗口。
+            // 若已有 >= targetCount 条积压，短路跳过；差值比较正确处理 System.nanoTime() 回绕。
+            long deadlineNanos = messages.peekFirst().enqueuedAtNanos() + maxWaitNanos;
+            long remainingNanos;
+            while (!closed && messages.size() < targetCount
+                    && (remainingNanos = deadlineNanos - System.nanoTime()) > 0) {
+                changed.awaitNanos(remainingNanos);
+            }
+            if (closed) {
+                return List.of();
             }
 
             // 3. 出队阶段：最多取出 targetCount 条，超出部分留在队列中供下一轮继续发送。
@@ -160,8 +136,6 @@ public final class WebSocketMessageQueue {
             }
             return batch;
         } finally {
-            // 离开取批状态后归零阈值，避免后续 offer() 在没有等待线程时做无效唤醒。
-            waitThreshold = 0;
             lock.unlock();
         }
     }
@@ -200,7 +174,7 @@ public final class WebSocketMessageQueue {
         try {
             closed = true;
             messages.clear();
-            // 无论 waitThreshold 为何值、发送线程处于等首条还是等合批，都无条件唤醒使其退出。
+            // 无论发送线程处于等首条还是等合批，都唤醒使其退出。
             changed.signalAll();
         } finally {
             lock.unlock();

@@ -61,7 +61,7 @@ public class WebSocketConnectionService {
      * @param roomAudienceService 保存当前实例的房间及其成员
      * @param capacity 单连接可缓存的弹幕条数
      * @param batchSize 单个下行文本帧允许包含的最大弹幕条数
-     * @param batchWaitMillis 从空队列拿到第一条消息后，最多继续等待的毫秒数
+     * @param batchWaitMillis 队头消息允许等待合批的最长毫秒数
      * @throws IllegalArgumentException 容量或批次条数不为正数，或等待时间为负数
      */
     public WebSocketConnectionService(
@@ -245,13 +245,13 @@ public class WebSocketConnectionService {
      * 直接在连接线程中串行发送。队列关闭时返回，网络故障和中断交给调用方统一清理。
      * 队列锁在取批后就释放，慢客户端不会阻塞 Redis 回调入队。
      *
-     * <p>调用前应已写出认证响应。上一批写入期间产生的积压会在下一轮直接取出，
-     * 无需额外等满一个时间窗口。发送失败时不把旧批次重新塞回队列。
+     * <p>调用前应已写出认证响应。队列达到单批上限或队头消息等待满 {@code maxBatchWait}
+     * 时立即取出；上一批写入期间已入队的消息按其入队时间补足剩余窗口。发送失败时不把旧批次重新塞回队列。
      *
      * @param webSocketTransport 当前连接独占写入的 WebSocket 会话
      * @param webSocketMessageQueue 当前连接独立维护的弹幕队列
      * @param maxBatchMessages 单帧数量上限
-     * @param maxBatchWait 首条到达后最多等待的时长
+     * @param maxBatchWait 队头消息允许等待合批的最长时长
      * @throws IOException 会话已关闭或同步写入失败
      * @throws InterruptedException 等待取批时线程被中断
      */

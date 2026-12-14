@@ -10,7 +10,6 @@ import jakarta.annotation.PreDestroy;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -44,7 +43,7 @@ public class RedisRoomSubscriber implements RoomSubscriber {
     /** 各本地房间共享的订阅容器。 */
     private final RedisMessageListenerContainer redisMessageListenerContainer;
     /** 只分发普通弹幕，确认和断线通知在底层回调中直接处理。 */
-    private final Executor roomMessageDispatcher;
+    private final RoomMessageDispatcher roomMessageDispatcher;
     /** 断线后旧连接上排队的弹幕失效，防止重连后向新观众补发旧内容。 */
     private final AtomicLong generation = new AtomicLong();
 
@@ -58,14 +57,14 @@ public class RedisRoomSubscriber implements RoomSubscriber {
     /**
      * 复用房间监听容器。使用 Lettuce 时额外监听 Pub/Sub 断线，便于通知房间重新等待确认。
      *
-     * @param roomMessageDispatcher 串行投递弹幕的有界执行器
      * @param redisMessageListenerContainer 所有房间共用的 Spring Redis 消息监听容器
+     * @param roomMessageDispatcher 按房间分片串行投递弹幕的有界分发器
      */
     public RedisRoomSubscriber(
             @Qualifier("roomRedisListenerContainer") RedisMessageListenerContainer redisMessageListenerContainer,
-            @Qualifier("roomMessageDispatcher") Executor roomMessageDispatcher
+            @Qualifier("roomMessageDispatcher") RoomMessageDispatcher roomMessageDispatcher
     ) {
-        this.roomMessageDispatcher = roomMessageDispatcher;
+        this.roomMessageDispatcher = Objects.requireNonNull(roomMessageDispatcher, "弹幕分发器不能为空");
         this.redisMessageListenerContainer = Objects.requireNonNull(redisMessageListenerContainer, "Redis 监听容器不能为空");
 
         AbstractRedisClient abstractRedisClient = null;
@@ -114,7 +113,7 @@ public class RedisRoomSubscriber implements RoomSubscriber {
     @Override
     public Subscription subscribe(UUID roomId, Runnable onSubscribed, Consumer<String> onMessage) {
         ChannelTopic topic = new ChannelTopic(RoomMessageChannel.of(roomId));
-        ChannelAdapter adapter = new ChannelAdapter(topic, onSubscribed, onMessage);
+        ChannelAdapter adapter = new ChannelAdapter(roomId, topic, onSubscribed, onMessage);
         try {
             redisMessageListenerContainer.addMessageListener(adapter, topic);
             return adapter;
@@ -142,6 +141,8 @@ public class RedisRoomSubscriber implements RoomSubscriber {
 
     /** 句柄本身也是 Spring 监听器，退订无需另建监听器索引。 */
     private final class ChannelAdapter implements MessageListener, SubscriptionListener, Subscription {
+        /** 本次订阅对应的房间 ID，用于按房间分片分发弹幕。 */
+        private final UUID roomId;
         /** 本次注册使用的频道，注销时传回同一个对象。 */
         private final ChannelTopic topic;
         /** 退订前清空两个回调，避免移除失败后仍持有房间。 */
@@ -149,7 +150,8 @@ public class RedisRoomSubscriber implements RoomSubscriber {
         private volatile Consumer<String> onMessage;
 
         /** 保存本轮的回调，不跨代复用。 */
-        private ChannelAdapter(ChannelTopic topic, Runnable onSubscribed, Consumer<String> onMessage) {
+        private ChannelAdapter(UUID roomId, ChannelTopic topic, Runnable onSubscribed, Consumer<String> onMessage) {
+            this.roomId = roomId;
             this.topic = topic;
             this.onSubscribed = onSubscribed;
             this.onMessage = onMessage;
@@ -169,7 +171,7 @@ public class RedisRoomSubscriber implements RoomSubscriber {
         public void onMessage(Message message, byte[] pattern) {
             long receivedGeneration = generation.get();
             try {
-                roomMessageDispatcher.execute(() -> {
+                roomMessageDispatcher.dispatch(roomId, () -> {
                     Consumer<String> callback = onMessage;
                     if (callback != null && generation.get() == receivedGeneration) {
                         callback.accept(new String(message.getBody(), StandardCharsets.UTF_8));
@@ -177,7 +179,7 @@ public class RedisRoomSubscriber implements RoomSubscriber {
                 });
             } catch (RejectedExecutionException overloaded) {
                 // 实时广播不重试。队满不能退回网络线程同步执行，否则会乱序或阻塞确认。
-                log.debug("频道 {} 消息分发队列已满或正在关闭", topic.getTopic());
+                log.warn("频道 {} 消息分发队列已满或正在关闭", topic.getTopic());
             }
         }
 

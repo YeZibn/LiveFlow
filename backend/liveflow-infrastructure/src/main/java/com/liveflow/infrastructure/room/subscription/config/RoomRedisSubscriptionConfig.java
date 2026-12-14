@@ -1,8 +1,6 @@
 package com.liveflow.infrastructure.room.subscription.config;
 
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
+import com.liveflow.infrastructure.room.subscription.redis.ShardedRoomMessageDispatcher;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -10,21 +8,20 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 
-/** 房间频道复用一个 Redis 监听容器。 */
+/** 房间频道复用一个 Redis 监听容器，并按房间 ID 分片串行分发弹幕。 */
 @Configuration(proxyBeanMethods = false)
 @Profile("mysql & redis")
 public class RoomRedisSubscriptionConfig {
     /**
-     * 单线程按提交顺序分发弹幕。频道确认不进入该队列，以免断线后收到积压的旧确认。
-     * 使用有界队列，过载时拒绝新任务，避免在 Redis 网络线程中插队执行。
+     * 按 roomId 哈希分片的弹幕分发器：默认 8 分片，每分片 4096 有界队列。
+     * 频道确认与断线事件不进入该队列，以免断线后收到积压的旧确认。
+     * 过载时拒绝新任务，避免退回 Lettuce 网络线程插队执行。
      */
-    @Bean(defaultCandidate = false, destroyMethod = "shutdownNow")
-    ThreadPoolExecutor roomMessageDispatcher(
-            @Value("${liveflow.room.websocket.dispatch-capacity:4096}") int capacity) {
-        return new ThreadPoolExecutor(
-                1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(capacity),
-                Thread.ofPlatform().name("room-message-dispatch").factory(),
-                new ThreadPoolExecutor.AbortPolicy());
+    @Bean(destroyMethod = "shutdownNow")
+    ShardedRoomMessageDispatcher roomMessageDispatcher(
+            @Value("${liveflow.room.websocket.dispatch-shards:8}") int shardCount,
+            @Value("${liveflow.room.websocket.dispatch-capacity:4096}") int capacityPerShard) {
+        return new ShardedRoomMessageDispatcher(shardCount, capacityPerShard);
     }
 
     /**
@@ -38,7 +35,7 @@ public class RoomRedisSubscriptionConfig {
             RedisConnectionFactory redisConnectionFactory) {
         RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
         redisMessageListenerContainer.setConnectionFactory(redisConnectionFactory);
-        // Lettuce 依次交付确认和断线事件。监听器直接更新确认状态，仅将弹幕投递给分发线程。
+        // Lettuce 依次交付确认和断线事件。监听器直接更新确认状态，仅将弹幕投递给分片分发器。
         redisMessageListenerContainer.setTaskExecutor(Runnable::run);
         // 阻塞式订阅任务不能占用 Lettuce 的网络回调线程。
         redisMessageListenerContainer.setSubscriptionExecutor(Thread::startVirtualThread);
