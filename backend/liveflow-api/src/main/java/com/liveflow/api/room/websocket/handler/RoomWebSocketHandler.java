@@ -7,6 +7,7 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.BinaryMessage;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.PongMessage;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
@@ -71,6 +72,17 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
     @Override
     protected void handleBinaryMessage(WebSocketSession webSocketSession, BinaryMessage message) {
         webSocketConnectionService.close(webSocketSession.getId(), CloseReason.POLICY_VIOLATION);
+    }
+
+    /**
+     * 收到客户端自动回复的 Pong 控制帧，无锁刷新连接最近存活时间。
+     *
+     * @param socket 当前会话
+     * @param message 协议层 Pong 控制帧
+     */
+    @Override
+    protected void handlePongMessage(WebSocketSession socket, PongMessage message) {
+        webSocketConnectionService.onPong(socket.getId());
     }
 
     /**

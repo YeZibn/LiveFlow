@@ -9,7 +9,9 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.springframework.web.socket.PingMessage;
 import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -44,6 +46,27 @@ class SpringWebSocketTransportTest {
                 socket(message -> sent.add(message.getPayload())), jsonMapper);
         transport.sendMessages(List.of());
         assertTrue(sent.isEmpty());
+    }
+
+    /** sendPing 写出协议层 PingMessage 控制帧。 */
+    @Test
+    void sendsProtocolPingMessage() throws Exception {
+        BlockingQueue<WebSocketMessage<?>> sent = new LinkedBlockingQueue<>();
+        WebSocketSession session = (WebSocketSession) Proxy.newProxyInstance(
+                WebSocketSession.class.getClassLoader(),
+                new Class<?>[] {WebSocketSession.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("getId")) return "test";
+                    if (method.getName().equals("isOpen")) return true;
+                    if (method.getName().equals("sendMessage")) {
+                        sent.add((WebSocketMessage<?>) args[0]);
+                        return null;
+                    }
+                    return null;
+                });
+        SpringWebSocketTransport transport = new SpringWebSocketTransport(session, jsonMapper);
+        transport.sendPing();
+        assertInstanceOf(PingMessage.class, sent.poll(1, TimeUnit.SECONDS));
     }
 
     /** 注入写入行为，用同一会话替身模拟成功、阻塞和异常。 */

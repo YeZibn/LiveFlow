@@ -38,6 +38,9 @@ public interface WebSocketTransport {
     /** 按传入顺序组帧并同步发送，单条格式错误不影响其余消息。 */
     void sendMessages(List<String> batch) throws IOException;
 
+    /** 同步写出协议层 Ping 控制帧，用于空闲保活与半开连接探测。 */
+    void sendPing() throws IOException;
+
     /** 关闭底层通道。对端已经断开时无需重复关闭。 */
     void close(CloseReason reason);
 }

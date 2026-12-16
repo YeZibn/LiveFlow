@@ -43,10 +43,14 @@ public class WebSocketConnectionService {
     private final RoomTicketService roomTicketService;
     /** 管理本实例成员登记、频道就绪等待和离房。 */
     private final RoomAudienceService roomAudienceService;
-    /** 按数量和时间上限取批并串行写入。 */
+    /** 单个下行文本帧允许包含的最大弹幕条数。 */
     private final int maxBatchMessages;
-    /** 空队列收到首条弹幕后可继续等待的时长。 */
+    /** 队头消息允许等待合批的最长时长。 */
     private final Duration maxBatchWait;
+    /** 服务端向客户端发送协议层 Ping 控制帧的周期（避开代理 60s 空闲断连）。 */
+    private final Duration pingInterval;
+    /** 超过该时长未收到任何 Pong 控制帧则判定为半开/死连接并主动断开。 */
+    private final Duration pongTimeout;
     /** 每个连接最多缓存的待发弹幕条数。 */
     private final int capacity;
     /** 按底层连接 ID 索引所有连接，包括尚未鉴权、还未登记到房间的连接。 */
@@ -62,14 +66,18 @@ public class WebSocketConnectionService {
      * @param capacity 单连接可缓存的弹幕条数
      * @param batchSize 单个下行文本帧允许包含的最大弹幕条数
      * @param batchWaitMillis 队头消息允许等待合批的最长毫秒数
-     * @throws IllegalArgumentException 容量或批次条数不为正数，或等待时间为负数
+     * @param pingIntervalMillis 服务端发送协议层 Ping 的间隔毫秒数
+     * @param pongTimeoutMillis 允许未收到 Pong 的最长毫秒数（须大于 pingIntervalMillis）
+     * @throws IllegalArgumentException 容量、批次条数或心跳参数不合法
      */
     public WebSocketConnectionService(
             RoomTicketService roomTicketService,
             RoomAudienceService roomAudienceService,
-            @Value("${liveflow.room.websocket.queue-capacity:100}") int capacity,
+            @Value("${liveflow.room.websocket.queue-capacity:512}") int capacity,
             @Value("${liveflow.room.websocket.batch-max-messages:30}") int batchSize,
-            @Value("${liveflow.room.websocket.batch-max-wait-ms:30}") long batchWaitMillis
+            @Value("${liveflow.room.websocket.batch-max-wait-ms:60}") long batchWaitMillis,
+            @Value("${liveflow.room.websocket.ping-interval-ms:25000}") long pingIntervalMillis,
+            @Value("${liveflow.room.websocket.pong-timeout-ms:60000}") long pongTimeoutMillis
     ) {
         if (capacity <= 0) {
             throw new IllegalArgumentException("弹幕队列容量必须大于 0");
@@ -80,8 +88,13 @@ public class WebSocketConnectionService {
         if (batchSize <= 0 || batchWaitMillis < 0) {
             throw new IllegalArgumentException("批次大小必须为正，等待时间不能为负");
         }
+        if (pingIntervalMillis <= 0 || pongTimeoutMillis <= pingIntervalMillis) {
+            throw new IllegalArgumentException("心跳间隔必须大于 0，且 Pong 超时必须大于心跳间隔");
+        }
         this.maxBatchMessages = batchSize;
         this.maxBatchWait = Duration.ofMillis(batchWaitMillis);
+        this.pingInterval = Duration.ofMillis(pingIntervalMillis);
+        this.pongTimeout = Duration.ofMillis(pongTimeoutMillis);
     }
 
     /**
@@ -156,7 +169,7 @@ public class WebSocketConnectionService {
             }
             webSocketTransport.sendAuthenticated(binding.roomId());
             if (connection.markReady()) {
-                sendMessages(webSocketTransport, connection.webSocketMessageQueue(), maxBatchMessages, maxBatchWait);
+                sendMessages(connection);
             }
         } catch (TimeoutException | RoomTicketFailure failure) {
             status = CloseReason.POLICY_VIOLATION;
@@ -194,6 +207,14 @@ public class WebSocketConnectionService {
                     Thread.currentThread().interrupt();
                 }
             }
+        }
+    }
+
+    /** 收到客户端响应的 Pong 控制帧，无锁刷新对应连接的存活时间戳。 */
+    public void onPong(String connectionId) {
+        WebSocketConnection connection = connections.get(connectionId);
+        if (connection != null) {
+            connection.recordPong();
         }
     }
 
@@ -242,35 +263,55 @@ public class WebSocketConnectionService {
     }
 
     /**
-     * 直接在连接线程中串行发送。队列关闭时返回，网络故障和中断交给调用方统一清理。
-     * 队列锁在取批后就释放，慢客户端不会阻塞 Redis 回调入队。
+     * 认证响应写出后，由连接专属的虚拟线程串行发送 Ping 和弹幕，避免并发写同一会话。
      *
-     * <p>调用前应已写出认证响应。队列达到单批上限或队头消息等待满 {@code maxBatchWait}
-     * 时立即取出；上一批写入期间已入队的消息按其入队时间补足剩余窗口。发送失败时不把旧批次重新塞回队列。
+     * <p>只在下一次 Ping 到期时检查最近的 Pong。空闲时由取批超时唤醒线程，
+     * 持续有弹幕时每发完一批就回到循环顶部。合批或同步写入可能推迟检查，
+     * 因此 Pong 超时是判断阈值，实际关闭时间取决于下一次检查。
      *
-     * @param webSocketTransport 当前连接独占写入的 WebSocket 会话
-     * @param webSocketMessageQueue 当前连接独立维护的弹幕队列
-     * @param maxBatchMessages 单帧数量上限
-     * @param maxBatchWait 队头消息允许等待合批的最长时长
-     * @throws IOException 会话已关闭或同步写入失败
-     * @throws InterruptedException 等待取批时线程被中断
+     * <p>取批返回时已经释放队列锁，慢连接写入期间仍可入队并淘汰旧消息。
+     * 关闭队列会唤醒等待中的线程。写入失败不重发，由外层 finally 统一清理连接。
+     *
+     * @param connection 已完成鉴权的连接
+     * @throws IOException 会话已关闭、写入失败或心跳超时
+     * @throws InterruptedException 等待消息期间线程被中断
      */
-    static void sendMessages(WebSocketTransport webSocketTransport,
-            WebSocketMessageQueue webSocketMessageQueue, int maxBatchMessages, Duration maxBatchWait)
-            throws IOException, InterruptedException {
-        while (!webSocketMessageQueue.isClosed()) {
-            List<String> batch = webSocketMessageQueue.takeBatch(maxBatchMessages, maxBatchWait);
-            if (batch.isEmpty()) {
-                return;
+    void sendMessages(WebSocketConnection connection) throws IOException, InterruptedException {
+        WebSocketTransport webSocketTransport = connection.webSocketTransport();
+        WebSocketMessageQueue messageQueue = connection.webSocketMessageQueue();
+        long nextPingNanos = System.nanoTime() + pingInterval.toNanos();
+
+        while (!messageQueue.isClosed()) {
+            // 首次检查从鉴权成功开始计时，之后由客户端的 Pong 刷新存活时间。
+            long now = System.nanoTime();
+            if (now - nextPingNanos >= 0) {
+                if (now - connection.lastPongNanos() >= pongTimeout.toNanos()) {
+                    throw new IOException("WebSocket 心跳超时");
+                }
+                if (!webSocketTransport.isOpen()) {
+                    throw new IOException("WebSocket 已关闭");
+                }
+                webSocketTransport.sendPing();
+                // 从实际写完 Ping 开始计算下一周期，避免慢写结束后连续补发。
+                nextPingNanos = System.nanoTime() + pingInterval.toNanos();
             }
 
+            // 空队列最多等到下一次心跳。已有弹幕时仍按队头入队时间合批。
+            long remainingNanos = nextPingNanos - System.nanoTime();
+            Duration maxIdleWait = Duration.ofNanos(Math.max(remainingNanos, 0));
+            List<String> messages = messageQueue.takeBatch(maxBatchMessages, maxBatchWait, maxIdleWait);
+            if (messageQueue.isClosed()) {
+                return;
+            }
+            if (messages.isEmpty()) {
+                continue;
+            }
+
+            // 等待合批期间客户端可能已断开。
             if (!webSocketTransport.isOpen()) {
                 throw new IOException("WebSocket 已关闭");
             }
-            // 取批期间房间可能已经退出。写入前再检查一次，尽量避免发送已作废的批次。
-            if (!webSocketMessageQueue.isClosed()) {
-                webSocketTransport.sendMessages(batch);
-            }
+            webSocketTransport.sendMessages(messages);
         }
     }
 }

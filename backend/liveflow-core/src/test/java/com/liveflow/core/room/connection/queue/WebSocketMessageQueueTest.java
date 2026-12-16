@@ -22,7 +22,7 @@ class WebSocketMessageQueueTest {
         assertEquals(List.of("3", "4", "5"), queue.snapshot());
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
             assertEquals(List.of("3", "4"),
-                    executor.submit(() -> queue.takeBatch(2, Duration.ofSeconds(5))).get(1, TimeUnit.SECONDS));
+                    executor.submit(() -> queue.takeBatch(2, Duration.ofSeconds(5), Duration.ofSeconds(10))).get(1, TimeUnit.SECONDS));
             assertEquals(List.of("5"), queue.snapshot());
         }
         queue.close();
@@ -35,7 +35,7 @@ class WebSocketMessageQueueTest {
     void waitsForFirstMessageThenFlushesOnCountOrTimeout() throws Exception {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(10);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            Future<List<String>> fullBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
+            Future<List<String>> fullBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5), Duration.ofSeconds(10)));
             Thread.sleep(40);
             queue.offer("1");
             queue.offer("2");
@@ -43,7 +43,7 @@ class WebSocketMessageQueueTest {
             queue.offer("3");
             assertEquals(List.of("1", "2", "3"), fullBatch.get(1, TimeUnit.SECONDS));
 
-            Future<List<String>> timeoutBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofMillis(80)));
+            Future<List<String>> timeoutBatch = executor.submit(() -> queue.takeBatch(3, Duration.ofMillis(80), Duration.ofSeconds(10)));
             Thread.sleep(40);
             long start = System.nanoTime();
             queue.offer("4");
@@ -64,7 +64,7 @@ class WebSocketMessageQueueTest {
             // 模拟上一轮网络写出耗时 60ms，此时队头已等待 60ms，距离 120ms 窗口还剩约 60ms。
             Thread.sleep(60);
 
-            Future<List<String>> batch = executor.submit(() -> queue.takeBatch(5, Duration.ofMillis(120)));
+            Future<List<String>> batch = executor.submit(() -> queue.takeBatch(5, Duration.ofMillis(120), Duration.ofSeconds(10)));
             Thread.sleep(20);
             // 在剩余窗口内继续到达的消息应被合并到同一批。
             queue.offer("b");
@@ -87,7 +87,7 @@ class WebSocketMessageQueueTest {
             queue.offer("old");
             Thread.sleep(70);
             long start = System.nanoTime();
-            List<String> result = executor.submit(() -> queue.takeBatch(5, Duration.ofMillis(40)))
+            List<String> result = executor.submit(() -> queue.takeBatch(5, Duration.ofMillis(40), Duration.ofSeconds(10)))
                     .get(1, TimeUnit.SECONDS);
             long waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             assertEquals(List.of("old"), result);
@@ -102,7 +102,7 @@ class WebSocketMessageQueueTest {
     void flushesImmediatelyWhenQueueCapacityReachedBelowMaxMessages() throws Exception {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(2);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            Future<List<String>> batch = executor.submit(() -> queue.takeBatch(10, Duration.ofSeconds(5)));
+            Future<List<String>> batch = executor.submit(() -> queue.takeBatch(10, Duration.ofSeconds(5), Duration.ofSeconds(10)));
             Thread.sleep(30);
             queue.offer("1");
             assertFalse(batch.isDone());
@@ -113,12 +113,30 @@ class WebSocketMessageQueueTest {
         }
     }
 
+    /** 空闲等待到期时返回空列表且不关闭队列，供心跳周期检查使用。 */
+    @Test
+    void idleWaitReturnsEmptyWithoutClosingQueue() throws Exception {
+        WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            long start = System.nanoTime();
+            List<String> batch = executor.submit(
+                    () -> queue.takeBatch(3, Duration.ofMillis(30), Duration.ofMillis(50))
+            ).get(1, TimeUnit.SECONDS);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(batch.isEmpty());
+            assertFalse(queue.isClosed());
+            assertTrue(elapsedMs >= 35, "空闲等待应接近设定时长，实际：" + elapsedMs + "ms");
+        } finally {
+            queue.close();
+        }
+    }
+
     /** 关闭时唤醒等待取批的线程并清空残留消息。 */
     @Test
     void closeWakesWaitingConsumerAndClearsPendingMessages() throws Exception {
         WebSocketMessageQueue queue = new WebSocketMessageQueue(3);
         try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
-            Future<List<String>> waiting = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5)));
+            Future<List<String>> waiting = executor.submit(() -> queue.takeBatch(3, Duration.ofSeconds(5), Duration.ofSeconds(10)));
             Thread.sleep(40);
             queue.offer("pending");
             queue.close();

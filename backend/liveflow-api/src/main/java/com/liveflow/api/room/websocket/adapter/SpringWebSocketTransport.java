@@ -8,6 +8,7 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.PingMessage;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.core.JacksonException;
@@ -58,6 +59,14 @@ public final class SpringWebSocketTransport implements WebSocketTransport {
         String payload = buildFrame(batch);
         if (payload != null && webSocketSession.isOpen()) {
             webSocketSession.sendMessage(new TextMessage(payload));
+        }
+    }
+
+    /** 同步写出协议层 Ping 控制帧；空载荷仅占 2 字节帧头，由对端浏览器自动回复 Pong。 */
+    @Override
+    public void sendPing() throws IOException {
+        if (webSocketSession.isOpen()) {
+            webSocketSession.sendMessage(new PingMessage());
         }
     }
 

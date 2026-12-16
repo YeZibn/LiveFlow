@@ -74,25 +74,19 @@ public final class WebSocketMessageQueue {
     }
 
     /**
-     * 取出一批待发弹幕。满足“队列数量达到有效上限”或“队头消息距离入队满 maxWait”任意条件时返回；
-     * 队列关闭时返回空列表。
+     * 按入队顺序取出一批弹幕。凑满一批或队头等待达到 {@code maxWait} 时返回。
      *
-     * <p>典型场景（以 {@code maxMessages = 30, maxWait = 30ms} 为例）：
-     * <ul>
-     *     <li><b>空队列偶发消息</b>：等到第 1 条后锁定 {@code enqueuedAt + 30ms}，到期或凑满 30 条即返回。</li>
-     *     <li><b>写网络期间有少量新消息</b>：如写网络花 3ms、第 1ms 进了 2 条，下轮只补足剩余 28ms，
-     *     既不会跳过合批导致帧数暴涨，也不会重头再等 30ms。</li>
-     *     <li><b>慢网络已超时</b>：如写网络花 40ms、第 5ms 进了 10 条，下轮队头已等 35ms，0ms 立即发出。</li>
-     *     <li><b>高并发积压</b>：队列已有 80 条（≥ 30），0ms 立即取出前 30 条，剩余 50 条下轮继续立即取出。</li>
-     * </ul>
-     *
-     * @param maxMessages 单批最多条数，必须大于零
-     * @param maxWait 队头消息允许等待的最长时间，不能为负（为 0 时不等待合批）
-     * @return 按入队顺序取出的弹幕；关闭时为空
-     * @throws InterruptedException 等待期间线程被中断
-     * @throws IllegalArgumentException 单批条数不为正数或等待时间为负数
+     * @param maxMessages 单批条数上限，实际不超过队列容量
+     * @param maxWait 从队头入队开始计算的合批时长，为零时立即取出已有消息
+     * @param maxIdleWait 空队列等待首条弹幕的时长，由发送线程按距离下次心跳检查的时间计算
+     * @return 本批弹幕。空闲到期仍无消息或队列已关闭时返回空列表
+     * @throws InterruptedException 获取锁或等待消息时线程被中断
+     * @throws NullPointerException 任一等待时长为空
+     * @throws ArithmeticException 等待时长换算为纳秒后超出 {@code long} 范围
+     * @throws IllegalArgumentException 单批条数不为正或等待时长为负
      */
-    public List<String> takeBatch(int maxMessages, Duration maxWait) throws InterruptedException {
+    public List<String> takeBatch(int maxMessages, Duration maxWait, Duration maxIdleWait)
+            throws InterruptedException {
         if (maxMessages <= 0) {
             throw new IllegalArgumentException("单批弹幕数量必须大于 0");
         }
@@ -100,35 +94,43 @@ public final class WebSocketMessageQueue {
         if (maxWait.isNegative()) {
             throw new IllegalArgumentException("微批等待时间不能小于 0");
         }
+        Objects.requireNonNull(maxIdleWait, "空闲等待时间不能为空");
+        if (maxIdleWait.isNegative()) {
+            throw new IllegalArgumentException("空闲等待时间不能小于 0");
+        }
 
-        // 有效上限不超过队列容量，避免 capacity < maxMessages 时队满仍死等导致新消息淘汰旧消息。
         int targetCount = Math.min(maxMessages, capacity);
         long maxWaitNanos = maxWait.toNanos();
 
         lock.lockInterruptibly();
         try {
-            // 1. 空队列阶段：挂起等待第 1 条消息到达（空闲期间不计入 maxWait）。
-            while (!closed && messages.isEmpty()) {
-                // await 会释放锁并在醒来后重新竞争持锁；用 while 防止虚假唤醒。
-                changed.await();
+            // 空队列最多等到下次心跳检查，已有弹幕时直接进入合批阶段。
+            long remainingIdleNanos = maxIdleWait.toNanos();
+            while (!closed && messages.isEmpty() && remainingIdleNanos > 0) {
+                // 沿用剩余时间，避免虚假唤醒推迟心跳检查。
+                remainingIdleNanos = changed.awaitNanos(remainingIdleNanos);
             }
-            if (closed) {
+
+            // 发送线程收到空列表后，队列已关闭就退出，否则回到循环顶部检查心跳。
+            if (closed || messages.isEmpty()) {
                 return List.of();
             }
 
-            // 2. 合批阶段：数量未达有效上限时，按队头入队时刻补足剩余窗口。
-            // 若已有 >= targetCount 条积压，短路跳过；差值比较正确处理 System.nanoTime() 回绕。
+            // 按队头入队时间固定合批截止时间。即使心跳临近，也会先发完本批再检查。
             long deadlineNanos = messages.peekFirst().enqueuedAtNanos() + maxWaitNanos;
+
             long remainingNanos;
             while (!closed && messages.size() < targetCount
                     && (remainingNanos = deadlineNanos - System.nanoTime()) > 0) {
                 changed.awaitNanos(remainingNanos);
             }
+
+            // 合批等待期间会释放锁，队列可能已被关闭。
             if (closed) {
                 return List.of();
             }
 
-            // 3. 出队阶段：最多取出 targetCount 条，超出部分留在队列中供下一轮继续发送。
+            // 只取本批所需的消息，其余留给下一轮。
             int count = Math.min(targetCount, messages.size());
             List<String> batch = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {

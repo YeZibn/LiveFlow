@@ -46,6 +46,8 @@ public final class WebSocketConnection {
     private String firstFrame;
     /** 本对象绑定的唯一虚拟线程，启动前完成登记。 */
     private Thread worker;
+    /** 最近一次收到客户端 Pong 控制帧的单调时钟读数；无锁更新，供心跳循环判活。 */
+    private volatile long lastPongNanos = System.nanoTime();
 
     /** 从握手完成开始计算鉴权期限，首帧等待和 Ticket 兑换共用该期限。 */
     public WebSocketConnection(WebSocketTransport webSocketTransport, int capacity, Duration authTimeout) {
@@ -76,6 +78,10 @@ public final class WebSocketConnection {
     public synchronized boolean isReady() { return state == State.READY; }
     /** 判断是否已经进入终态，底层资源可能仍在释放。 */
     public synchronized boolean isClosed() { return state == State.CLOSED; }
+    /** 返回最近一次收到 Pong 的单调时钟读数。 */
+    public long lastPongNanos() { return lastPongNanos; }
+    /** 收到 Pong 或进入就绪态时无锁刷新存活时间戳。 */
+    public void recordPong() { lastPongNanos = System.nanoTime(); }
     /** 按单调时钟计算剩余鉴权时间，非正值表示期限已到。 */
     public long remainingNanos() { return authDeadlineNanos - System.nanoTime(); }
 
@@ -126,6 +132,7 @@ public final class WebSocketConnection {
             return false;
         }
         state = State.READY;
+        recordPong();
         return true;
     }
 

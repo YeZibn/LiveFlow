@@ -39,7 +39,8 @@ class RoomWebSocketIntegrationTest {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(LiveFlowApplication.class)
                 .profiles("mysql", "redis")
                 .properties("server.port=0")
-                .run()) {
+                .run("--liveflow.room.websocket.ping-interval-ms=200",
+                        "--liveflow.room.websocket.pong-timeout-ms=1500")) {
             AccountService accountService = context.getBean(AccountService.class);
             SessionService sessionService = context.getBean(SessionService.class);
             RoomService roomService = context.getBean(RoomService.class);
@@ -105,6 +106,14 @@ class RoomWebSocketIntegrationTest {
                 assertEquals(user.id(), connectionState.userId());
                 assertEquals(login.session().sessionId(), connectionState.sessionId());
                 assertEquals(room.roomId(), connectionState.roomId());
+
+                // JDK 客户端会自动回复协议层 Ping。保持房间空闲超过一个超时窗口，
+                // 验证真实 Pong 已经通过 Handler 刷新连接，随后仍能正常接收弹幕。
+                long initialPongNanos = connectionState.lastPongNanos();
+                Thread.sleep(1800);
+                assertTrue(connectionState.lastPongNanos() > initialPongNanos);
+                assertTrue(connectionState.isReady());
+                assertFalse(first.closed.isDone());
                 byte[] channel = ("liveflow:room:messages:" + room.roomId()).getBytes(StandardCharsets.UTF_8);
                 try (RedisConnection connection = redisConnectionFactory.getConnection()) {
                     String message = "{\"messageId\":\"test\",\"content\":\"测试弹幕\"}";
