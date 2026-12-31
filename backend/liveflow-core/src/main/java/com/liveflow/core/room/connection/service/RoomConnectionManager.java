@@ -15,6 +15,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
 
 import com.liveflow.core.auth.session.exception.SessionFailure;
+import com.liveflow.core.room.audience.service.LocalRoomManager;
 import com.liveflow.core.room.connection.model.RoomConnection;
 import com.liveflow.core.room.ticket.exception.RoomTicketFailure;
 import com.liveflow.core.room.ticket.model.RoomTicketBinding;
@@ -45,6 +46,9 @@ public class RoomConnectionManager {
     /** 负责一次性消费房间 Ticket 并复查关联登录会话与房间。 */
     private final RoomTicketService roomTicketService;
 
+    /** 负责管理本实例当前已加入的全部房间。 */
+    private final LocalRoomManager localRoomManager;
+
     /** 专用于执行首帧超时检查的单线程守护调度器。 */
     private final ScheduledExecutorService authTimeoutScheduler = Executors.newScheduledThreadPool(
             2,
@@ -56,8 +60,9 @@ public class RoomConnectionManager {
      *
      * @param roomTicketService 房间 Ticket 兑换服务
      */
-    public RoomConnectionManager(RoomTicketService roomTicketService) {
+    public RoomConnectionManager(RoomTicketService roomTicketService, LocalRoomManager localRoomManager) {
         this.roomTicketService = Objects.requireNonNull(roomTicketService, "Ticket 服务不能为空");
+        this.localRoomManager = Objects.requireNonNull(localRoomManager, "LocalRoom 管理服务不能为空");
     }
 
     /**
@@ -201,7 +206,10 @@ public class RoomConnectionManager {
                 return;
             }
 
-            // 5. TODO：后续在此接入进房、消息队列发送循环与心跳保活；
+            // 5. 用户进房
+            localRoomManager.joinRoom(roomConnection, binding.roomId());
+
+            // 6. TODO：后续在此接入进房、消息队列发送循环与心跳保活；
             //    当前阶段尚未阻塞等待消息，流程结束时先以 NORMAL 关闭而非 SERVER_ERROR
             closeStatus = CloseStatus.NORMAL;
         } catch (RoomTicketFailure failure) {
@@ -218,6 +226,8 @@ public class RoomConnectionManager {
             // 唯一收尾点：幂等关闭底层会话，并使用双参数 remove 防止误删同 ID 新连接
             roomConnection.closeWebSocketSession(closeStatus);
             connectionMap.remove(roomConnection.getConnectionId(), roomConnection);
+            RoomTicketBinding binging = roomConnection.getBinding();
+            localRoomManager.leaveRoom(roomConnection, binging.roomId());
         }
     }
 

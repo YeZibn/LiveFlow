@@ -35,7 +35,7 @@ class RedisRoomSubscriberTest {
                 container, (roomId, task) -> task.run(), JsonMapper.builder().build());
         UUID roomId = UUID.randomUUID();
         List<String> received = new ArrayList<>();
-        var subscription = subscriber.subscribe(roomId, () -> {}, received::add);
+        subscriber.subscribe(roomId, () -> {}, received::add);
         try {
             assertEquals(1, registered.size());
             MessageListener listener = registered.getFirst();
@@ -55,8 +55,7 @@ class RedisRoomSubscriberTest {
 
             assertEquals(List.of("{\"id\":1,\"extra\":{\"key\":true}}", "{\"id\":2}"), received);
         } finally {
-            subscription.unsubscribe();
-            subscriber.shutdown();
+            subscriber.unsubscribe(roomId);
         }
     }
 }

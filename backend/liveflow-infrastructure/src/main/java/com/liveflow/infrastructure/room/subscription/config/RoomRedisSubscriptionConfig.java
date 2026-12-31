@@ -14,8 +14,8 @@ import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 public class RoomRedisSubscriptionConfig {
     /**
      * 按 roomId 哈希分片的弹幕分发器：默认 8 分片，每分片 4096 有界队列。
-     * 频道确认与断线事件不进入该队列，以免断线后收到积压的旧确认。
-     * 过载时拒绝新任务，避免退回 Lettuce 网络线程插队执行。
+     * 频道确认回调不进入该队列，避免被积压的弹幕延迟。
+     * 过载时拒绝新任务，避免退回 Redis 网络回调线程阻塞或乱序。
      */
     @Bean(destroyMethod = "shutdownNow")
     ShardedRoomMessageDispatcher roomMessageDispatcher(
@@ -35,9 +35,9 @@ public class RoomRedisSubscriptionConfig {
             RedisConnectionFactory redisConnectionFactory) {
         RedisMessageListenerContainer redisMessageListenerContainer = new RedisMessageListenerContainer();
         redisMessageListenerContainer.setConnectionFactory(redisConnectionFactory);
-        // Lettuce 依次交付确认和断线事件。监听器直接更新确认状态，仅将弹幕投递给分片分发器。
+        // 订阅确认回调直接执行，仅将弹幕投递给分片分发器。
         redisMessageListenerContainer.setTaskExecutor(Runnable::run);
-        // 阻塞式订阅任务不能占用 Lettuce 的网络回调线程。
+        // 阻塞式订阅任务使用虚拟线程，避免占用 Redis 网络回调线程。
         redisMessageListenerContainer.setSubscriptionExecutor(Thread::startVirtualThread);
         redisMessageListenerContainer.setMaxSubscriptionRegistrationWaitingTime(5000);
         return redisMessageListenerContainer;
