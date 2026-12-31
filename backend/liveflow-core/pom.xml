@@ -13,10 +13,15 @@
     <artifactId>liveflow-core</artifactId>
 
     <dependencies>
-        <!-- 仅用于将核心用例交给 Spring 管理，不引入 Web 或具体存储实现。 -->
+        <!-- 仅用于将核心用例交给 Spring 管理，不引入 Web 容器或具体存储实现。 -->
         <dependency>
             <groupId>org.springframework</groupId>
             <artifactId>spring-context</artifactId>
+        </dependency>
+        <!-- 用于连接模型直接引用 WebSocketSession / CloseStatus，不引入容器 Starter。 -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-websocket</artifactId>
         </dependency>
         <!-- 房间生命周期只依赖标准销毁注解和日志门面，具体实现由应用提供。 -->
         <dependency>
